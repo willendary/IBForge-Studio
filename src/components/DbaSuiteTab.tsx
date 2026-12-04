@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Sparkles,
@@ -16,7 +16,6 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { DbEnvironment, FirebirdDatabase, QueryResult, SqlHistoryItem } from '../engine/types';
-import { executeSql } from '../engine/sqlEngine';
 import { analyzeIndexRecommendations, computeTableFragmentation } from '../engine/proFeatures';
 import { downloadTextFile } from '../utils/exportUtils';
 
@@ -27,6 +26,7 @@ interface DbaSuiteTabProps {
   history: SqlHistoryItem[];
   initialSubTab?: DbaSubTab;
   onUpdateDb: (updater: (db: FirebirdDatabase) => FirebirdDatabase, traceMsg: string) => void;
+  onExecuteQuery: (sql: string) => Promise<QueryResult>;
 }
 
 interface MonSession {
@@ -62,21 +62,46 @@ export const DbaSuiteTab: React.FC<DbaSuiteTabProps> = ({
   history,
   initialSubTab = 'TRANSACTIONS',
   onUpdateDb,
+  onExecuteQuery,
 }) => {
   const [subTab, setSubTab] = useState<DbaSubTab>(initialSubTab);
 
   // 1. Live MON$ Sessions
-  const [sessions, setSessions] = useState<MonSession[]>([
-    { attachmentId: 101, user: 'SYSDBA', remoteAddress: '127.0.0.1', process: 'IBForgeStudio.exe', state: 'ACTIVE', txId: db.nextTransaction, txAge: 2 },
-    { attachmentId: 102, user: 'APP_ERP', remoteAddress: '10.0.10.18', process: 'ErpFaturamento.exe', state: 'ACTIVE', txId: db.oldestActive, txAge: 18 },
-    { attachmentId: 103, user: 'BI_RELATORIO', remoteAddress: '10.0.10.52', process: 'PowerBI_Gateway.exe', state: 'IDLE', txId: db.oldestTransaction, txAge: 45 },
-  ]);
+  const [sessions, setSessions] = useState<MonSession[]>([]);
+  useEffect(() => {
+    if (!db.connected) {
+      setSessions([]);
+      return;
+    }
+    let active = true;
+    void onExecuteQuery(
+      `SELECT MON$ATTACHMENT_ID, MON$USER, MON$REMOTE_ADDRESS, MON$REMOTE_PROCESS,
+              MON$STATE
+       FROM MON$ATTACHMENTS`
+    ).then((result) => {
+      if (!active || !result.success) return;
+      setSessions(
+        result.rows.map((row) => ({
+          attachmentId: Number(row['MON$ATTACHMENT_ID'] || 0),
+          user: String(row['MON$USER'] || ''),
+          remoteAddress: String(row['MON$REMOTE_ADDRESS'] || 'local'),
+          process: String(row['MON$REMOTE_PROCESS'] || ''),
+          state: Number(row['MON$STATE']) === 1 ? 'ACTIVE' : 'IDLE',
+          txId: 0,
+          txAge: 0,
+        }))
+      );
+    });
+    return () => {
+      active = false;
+    };
+  }, [db.connected, db.id, onExecuteQuery]);
 
   // 2. Plan Comparator A vs B
   const [sqlA, setSqlA] = useState(`SELECT * FROM PEDIDOS WHERE STATUS = 'FATURADO' ORDER BY VALOR_TOTAL DESC;`);
   const [sqlB, setSqlB] = useState(`SELECT ID, CLIENTE_ID, VALOR_TOTAL FROM PEDIDOS WHERE CLIENTE_ID = 1;`);
-  const [resA, setResA] = useState<QueryResult | null>(() => executeSql(db, `SELECT * FROM PEDIDOS WHERE STATUS = 'FATURADO' ORDER BY VALOR_TOTAL DESC;`));
-  const [resB, setResB] = useState<QueryResult | null>(() => executeSql(db, `SELECT ID, CLIENTE_ID, VALOR_TOTAL FROM PEDIDOS WHERE CLIENTE_ID = 1;`));
+  const [resA, setResA] = useState<QueryResult | null>(null);
+  const [resB, setResB] = useState<QueryResult | null>(null);
 
   // 3. Firebird Log Analyzer
   const [logText, setLogText] = useState(DEFAULT_FIREBIRD_LOG);
@@ -397,8 +422,8 @@ export const DbaSuiteTab: React.FC<DbaSuiteTabProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  setResA(executeSql(db, sqlA));
-                  setResB(executeSql(db, sqlB));
+                  void onExecuteQuery(sqlA).then(setResA);
+                  void onExecuteQuery(sqlB).then(setResB);
                 }}
                 className="px-3 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded flex items-center gap-1.5"
               >

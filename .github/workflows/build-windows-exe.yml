@@ -27,11 +27,11 @@ jobs:
       - name: Install project dependencies
         run: npm install --legacy-peer-deps
 
+      - name: Run Firebird engine unit tests
+        run: npm run test:engine
+
       - name: Build frontend bundle
         run: npm run build
-
-      - name: Install Electron & electron-builder
-        run: npm install -D electron electron-builder --legacy-peer-deps
 
       - name: Package Windows EXE (Portable + Installer)
         env:
@@ -50,3 +50,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: release/*.exe
+          generate_release_notes: true

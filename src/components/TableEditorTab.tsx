@@ -15,11 +15,13 @@ import {
   ColumnDef,
   FirebirdDatabase,
   GrantDef,
+  QueryResult,
   RowRecord,
   SqlValue,
   TableDef,
 } from '../engine/types';
 import { generateTableDDL, getTableDependencies } from '../engine/ddlGenerator';
+import { quoteSqlName, sqlLiteral } from '../engine/sqlUtils';
 import { SqlCodeEditor } from './SqlCodeEditor';
 import { downloadTextFile, rowsToCsv, rowsToSqlInserts } from '../utils/exportUtils';
 
@@ -29,6 +31,7 @@ interface TableEditorTabProps {
   onUpdateDb: (updater: (db: FirebirdDatabase) => FirebirdDatabase, traceMsg: string) => void;
   onOpenInSql: (sql: string) => void;
   onOpenBlob: (title: string, value: string, onSave?: (next: string) => void) => void;
+  onRunSql: (sql: string) => Promise<QueryResult>;
 }
 
 type TableSubTab = 'FIELDS' | 'CONSTRAINTS' | 'INDICES' | 'TRIGGERS' | 'DATA' | 'DEPS' | 'GRANTS' | 'DDL';
@@ -39,10 +42,30 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
   onUpdateDb,
   onOpenInSql,
   onOpenBlob,
+  onRunSql,
 }) => {
   const [activeTab, setActiveTab] = useState<TableSubTab>('FIELDS');
   const [dataSearch, setDataSearch] = useState('');
   const [copiedDdl, setCopiedDdl] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const runSqlOrReport = async (sql: string): Promise<boolean> => {
+    const result = await onRunSql(sql);
+    if (!result.success) {
+      setActionError(result.error || 'Falha ao executar o comando no Firebird.');
+      return false;
+    }
+    setActionError(null);
+    return true;
+  };
+
+  const primaryKeyColumns = table.columns.filter((column) => column.primaryKey);
+  const rowWhere = (row: RowRecord): string | null => {
+    if (primaryKeyColumns.length === 0) return null;
+    return primaryKeyColumns
+      .map((column) => `${quoteSqlName(column.name)} = ${sqlLiteral(row[column.name] ?? null)}`)
+      .join(' AND ');
+  };
 
   // Add Column form
   const [addingCol, setAddingCol] = useState(false);
@@ -82,7 +105,7 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
       );
   }, [table.rows, dataSearch]);
 
-  const handleAddColumn = (e: React.FormEvent) => {
+  const handleAddColumn = async (e: React.FormEvent) => {
     e.preventDefault();
     const name = newColName.trim().toUpperCase().replace(/\s+/g, '_');
     if (!name || table.columns.some((c) => c.name === name)) return;
@@ -94,6 +117,10 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
       notNull: newColNotNull || Boolean(dom?.notNull),
       defaultValue: newColDefault.trim() || dom?.defaultValue,
     };
+    const ddl = `ALTER TABLE ${quoteSqlName(table.name)} ADD ${quoteSqlName(name)} ${
+      col.domain ? quoteSqlName(col.domain) : col.dataType
+    }${col.notNull ? ' NOT NULL' : ''}${col.defaultValue ? ` DEFAULT ${col.defaultValue}` : ''}`;
+    if (!(await runSqlOrReport(ddl))) return;
     onUpdateDb((prev) => {
       const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
       const t = next.tables.find((x) => x.name === table.name)!;
@@ -102,13 +129,15 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
         r[name] = null;
       });
       return next;
-    }, `ALTER TABLE ${table.name} ADD ${name} ${col.domain || col.dataType};`);
+    }, ddl);
     setNewColName('');
     setNewColDefault('');
     setAddingCol(false);
   };
 
-  const handleDropColumn = (colName: string) => {
+  const handleDropColumn = async (colName: string) => {
+    const ddl = `ALTER TABLE ${quoteSqlName(table.name)} DROP ${quoteSqlName(colName)}`;
+    if (!(await runSqlOrReport(ddl))) return;
     onUpdateDb((prev) => {
       const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
       const t = next.tables.find((x) => x.name === table.name)!;
@@ -117,13 +146,15 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
         delete r[colName];
       });
       return next;
-    }, `ALTER TABLE ${table.name} DROP ${colName};`);
+    }, ddl);
   };
 
-  const handleAddIndex = (e: React.FormEvent) => {
+  const handleAddIndex = async (e: React.FormEvent) => {
     e.preventDefault();
     const idxName = (newIdxName.trim() || `IDX_${table.name}_${newIdxCol}`).toUpperCase();
     if (!newIdxCol || table.indices.some((i) => i.name === idxName)) return;
+    const ddl = `CREATE ${newIdxUnique ? 'UNIQUE ' : ''}${newIdxDesc ? 'DESCENDING ' : ''}INDEX ${quoteSqlName(idxName)} ON ${quoteSqlName(table.name)} (${quoteSqlName(newIdxCol)})`;
+    if (!(await runSqlOrReport(ddl))) return;
     onUpdateDb((prev) => {
       const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
       const t = next.tables.find((x) => x.name === table.name)!;
@@ -137,22 +168,24 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
         selectivity: Number((1 / Math.max(1, t.rows.length)).toFixed(4)),
       });
       return next;
-    }, `CREATE ${newIdxUnique ? 'UNIQUE ' : ''}${newIdxDesc ? 'DESCENDING ' : ''}INDEX ${idxName} ON ${table.name} (${newIdxCol});`);
+    }, ddl);
     setNewIdxName('');
     setAddingIdx(false);
   };
 
-  const handleToggleIndex = (idxName: string) => {
+  const handleToggleIndex = async (idxName: string) => {
+    const ddl = `ALTER INDEX ${quoteSqlName(idxName)} TOGGLE ACTIVE`;
+    if (!(await runSqlOrReport(ddl))) return;
     onUpdateDb((prev) => {
       const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
       const t = next.tables.find((x) => x.name === table.name)!;
       const idx = t.indices.find((i) => i.name === idxName);
       if (idx) idx.active = !idx.active;
       return next;
-    }, `ALTER INDEX ${idxName} TOGGLE ACTIVE;`);
+    }, ddl);
   };
 
-  const handleInsertRow = (e: React.FormEvent) => {
+  const handleInsertRow = async (e: React.FormEvent) => {
     e.preventDefault();
     const row: RowRecord = {};
     for (const col of table.columns) {
@@ -170,48 +203,84 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
         row[col.name] = raw;
       }
     }
+    const targetColumns = table.columns.filter((column) => row[column.name] !== null);
+    const ddl = `INSERT INTO ${quoteSqlName(table.name)} (${targetColumns
+      .map((column) => quoteSqlName(column.name))
+      .join(', ')}) VALUES (${targetColumns
+      .map((column) => sqlLiteral(row[column.name]))
+      .join(', ')})`;
+    if (!(await runSqlOrReport(ddl))) return;
     onUpdateDb((prev) => {
       const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
       const t = next.tables.find((x) => x.name === table.name)!;
       t.rows.push(row);
       return next;
-    }, `INSERT INTO ${table.name} (...) VALUES (...);`);
+    }, ddl);
     setDraftRow({});
     setInsertingRow(false);
   };
 
-  const handleCommitCellEdit = () => {
+  const handleCommitCellEdit = async () => {
     if (!editingCell) return;
     const { rowIndex, colName, value } = editingCell;
     const colDef = table.columns.find((c) => c.name === colName);
+    const currentRow = table.rows[rowIndex];
+    if (!currentRow) return;
     let parsed: SqlValue = value;
     if (value === '' || value.toUpperCase() === 'NULL') parsed = null;
     else if (colDef && (colDef.dataType.includes('INT') || colDef.dataType.includes('NUMERIC'))) {
       const num = Number(value);
       parsed = Number.isNaN(num) ? value : num;
     }
+    const where = rowWhere(currentRow);
+    if (!where) {
+      setActionError('A tabela não possui chave primária. Use o Editor SQL com uma condição WHERE explícita.');
+      return;
+    }
+    const ddl = `UPDATE ${quoteSqlName(table.name)} SET ${quoteSqlName(colName)} = ${sqlLiteral(parsed)} WHERE ${where}`;
+    if (!(await runSqlOrReport(ddl))) return;
     onUpdateDb((prev) => {
       const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
       const t = next.tables.find((x) => x.name === table.name)!;
       if (t.rows[rowIndex]) t.rows[rowIndex][colName] = parsed;
       return next;
-    }, `UPDATE ${table.name} SET ${colName} = ...;`);
+    }, ddl);
     setEditingCell(null);
   };
 
-  const handleDeleteRow = (rowIndex: number) => {
+  const handleDeleteRow = async (rowIndex: number) => {
+    const currentRow = table.rows[rowIndex];
+    if (!currentRow) return;
+    const where = rowWhere(currentRow);
+    if (!where) {
+      setActionError('A tabela não possui chave primária. Use o Editor SQL com uma condição WHERE explícita.');
+      return;
+    }
+    const ddl = `DELETE FROM ${quoteSqlName(table.name)} WHERE ${where}`;
+    if (!(await runSqlOrReport(ddl))) return;
     onUpdateDb((prev) => {
       const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
       const t = next.tables.find((x) => x.name === table.name)!;
       t.rows.splice(rowIndex, 1);
       return next;
-    }, `DELETE FROM ${table.name} (linha #${rowIndex + 1});`);
+    }, ddl);
   };
 
-  const toggleGrantPrivilege = (
+  const toggleGrantPrivilege = async (
     grantee: string,
     priv: 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE' | 'REFERENCES'
   ) => {
+    const existing = db.grants.find(
+      (grant) =>
+        grant.objectType === 'TABLE' &&
+        grant.objectName === table.name &&
+        grant.grantee === grantee
+    );
+    const hasPrivilege = Boolean(existing?.privileges.includes(priv));
+    const ddl = `${hasPrivilege ? 'REVOKE' : 'GRANT'} ${priv} ON TABLE ${quoteSqlName(table.name)} ${
+      hasPrivilege ? 'FROM' : 'TO'
+    } ${quoteSqlName(grantee)}`;
+    if (!(await runSqlOrReport(ddl))) return;
     onUpdateDb((prev) => {
       const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
       let g = next.grants.find((x) => x.objectType === 'TABLE' && x.objectName === table.name && x.grantee === grantee);
@@ -231,7 +300,7 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
         g.privileges.push(priv);
       }
       return next;
-    }, `GRANT/REVOKE ${priv} ON ${table.name} TO ${grantee};`);
+    }, ddl);
   };
 
   const grantees = [...db.roles.map((r) => r.name), ...db.users.map((u) => u.username)];
@@ -262,6 +331,15 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
           Consultar no Editor SQL
         </button>
       </div>
+
+      {actionError && (
+        <div role="alert" className="mx-4 mt-2 px-3 py-2 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded text-xs text-red-800 dark:text-red-200 flex items-center justify-between gap-2">
+          <span>{actionError}</span>
+          <button type="button" onClick={() => setActionError(null)} className="underline shrink-0">
+            Fechar
+          </button>
+        </div>
+      )}
 
       {/* IBExpert Classic Table Editor Tabs */}
       <div role="tablist" aria-label={`Abas da tabela ${table.name}`} className="px-4 flex items-center gap-1 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 overflow-x-auto shrink-0">

@@ -1,0 +1,998 @@
+'use strict';
+
+const Firebird = require('node-firebird');
+
+const connections = new Map();
+
+class FirebirdEngineError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.name = 'FirebirdEngineError';
+    this.sqlState = details.sqlState;
+    this.iscErrorCode = details.iscErrorCode;
+  }
+}
+
+function formatError(err) {
+  if (!err) return { message: 'Erro desconhecido no motor Firebird.' };
+  const parts = [];
+  parts.push(err.message || String(err));
+  if (err.sqlState) parts.push(`SQLSTATE: ${err.sqlState}`);
+  if (err.gdscode) parts.push(`GDS: ${err.gdscode}`);
+  if (Array.isArray(err.gdsparams) && err.gdsparams.length > 0) {
+    const extra = err.gdsparams
+      .map((p) => (typeof p === 'string' ? p : p && p.message ? p.message : ''))
+      .filter(Boolean)
+      .join(' ');
+    if (extra && !parts[0].includes(extra)) parts.push(extra);
+  }
+  return {
+    message: parts.join(' · '),
+    sqlState: err.sqlState ? String(err.sqlState) : undefined,
+    iscErrorCode: err.gdscode ? String(err.gdscode) : undefined,
+  };
+}
+
+function makeError(err) {
+  const info = formatError(err);
+  return new FirebirdEngineError(info.message, info);
+}
+
+function sqlLiteral(value) {
+  if (value === null || value === undefined) return 'NULL';
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return 'NULL';
+    return String(value);
+  }
+  if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+function quoteIdentifier(name) {
+  return `"${String(name).replace(/"/g, '""')}"`;
+}
+
+function normalizeValue(value) {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return value.toISOString();
+  if (Buffer.isBuffer(value)) return value.toString('base64');
+  if (typeof value === 'bigint') return value.toString();
+  if (typeof value === 'object') {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+  return value;
+}
+
+function normalizeRows(rows) {
+  if (!Array.isArray(rows)) return rows ? [rows] : [];
+  return rows.map((row) => {
+    const next = {};
+    for (const [key, value] of Object.entries(row)) {
+      next[key] = normalizeValue(value);
+    }
+    return next;
+  });
+}
+
+function detectStatementType(sql) {
+  const clean = String(sql).trim().replace(/^\(+/, '');
+  const first = (clean.match(/^([A-Za-z]+)/) || [])[1] || '';
+  const word = first.toUpperCase();
+  if (['SELECT', 'WITH'].includes(word)) return 'SELECT';
+  if (['INSERT'].includes(word)) return 'INSERT';
+  if (['UPDATE'].includes(word)) return 'UPDATE';
+  if (['DELETE', 'MERGE'].includes(word)) return 'DELETE';
+  if (['EXECUTE'].includes(word)) return 'EXEC_PROC';
+  if (['COMMIT', 'ROLLBACK', 'SET'].includes(word)) return 'TRANSACTION';
+  return 'DDL';
+}
+
+function describeColumns(fields, rows) {
+  if (Array.isArray(fields) && fields.length > 0) {
+    return fields.map((field) => {
+      const name = field.alias || field.field || 'COLUMN';
+      let type = field.typeName || '';
+      if (field.length && /^(CHAR|VARCHAR|VARYING|TEXT|BLOB)$/i.test(type)) {
+        if (/^VARYING$/i.test(type)) type = `VARCHAR(${field.length})`;
+        else if (/^CHAR$/i.test(type)) type = `CHAR(${field.length})`;
+        else if (/^BLOB$/i.test(type)) type = 'BLOB';
+        else if (/^TEXT$/i.test(type)) type = 'BLOB SUB_TYPE TEXT';
+      }
+      return { name, dataType: type || 'UNKNOWN' };
+    });
+  }
+  if (Array.isArray(rows) && rows.length > 0) {
+    return Object.keys(rows[0]).map((name) => {
+      const value = rows[0][name];
+      let dataType = 'VARCHAR';
+      if (typeof value === 'number') dataType = Number.isInteger(value) ? 'INTEGER' : 'NUMERIC(18,2)';
+      else if (typeof value === 'boolean') dataType = 'BOOLEAN';
+      else if (typeof value === 'string') dataType = 'VARCHAR';
+      return { name, dataType };
+    });
+  }
+  return [];
+}
+
+/** Split a Firebird script honoring strings, comments and SET TERM. */
+function splitFirebirdScript(script) {
+  const statements = [];
+  let current = '';
+  let index = 0;
+  let terminator = ';';
+  let state = 'normal';
+
+  const flush = () => {
+    const sql = current.trim();
+    if (sql) statements.push(sql);
+    current = '';
+  };
+
+  while (index < script.length) {
+    const char = script[index];
+    const next = script[index + 1];
+
+    if (state === 'line-comment') {
+      current += char;
+      if (char === '\n') state = 'normal';
+      index += 1;
+      continue;
+    }
+    if (state === 'block-comment') {
+      current += char;
+      if (char === '*' && next === '/') {
+        current += next;
+        index += 2;
+        state = 'normal';
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+    if (state === 'single-quote') {
+      current += char;
+      if (char === "'" && next === "'") {
+        current += next;
+        index += 2;
+        continue;
+      }
+      if (char === "'") state = 'normal';
+      index += 1;
+      continue;
+    }
+    if (state === 'double-quote') {
+      current += char;
+      if (char === '"' && next === '"') {
+        current += next;
+        index += 2;
+        continue;
+      }
+      if (char === '"') state = 'normal';
+      index += 1;
+      continue;
+    }
+
+    if (char === '-' && next === '-') {
+      state = 'line-comment';
+      current += char + next;
+      index += 2;
+      continue;
+    }
+    if (char === '/' && next === '*') {
+      state = 'block-comment';
+      current += char + next;
+      index += 2;
+      continue;
+    }
+    if (char === "'") {
+      state = 'single-quote';
+      current += char;
+      index += 1;
+      continue;
+    }
+    if (char === '"') {
+      state = 'double-quote';
+      current += char;
+      index += 1;
+      continue;
+    }
+
+    const isTerminator =
+      terminator === ';' ? char === ';' : script.startsWith(terminator, index);
+    if (isTerminator) {
+      const setTermMatch = current.trim().match(/^SET\s+TERM\s+(\S+)$/i);
+      if (setTermMatch) {
+        terminator = setTermMatch[1];
+        current = '';
+      } else {
+        flush();
+      }
+      index += char === ';' ? 1 : terminator.length;
+      continue;
+    }
+
+    current += char;
+    index += 1;
+  }
+  flush();
+  return statements;
+}
+
+function buildOptions(profile, credentials, createIfMissing) {
+  const charset = profile.charset && profile.charset !== 'NONE' ? profile.charset : 'UTF8';
+  const wireCrypt =
+    profile.wireCrypt === 'Disabled'
+      ? Firebird.WIRE_CRYPT_DISABLE
+      : Firebird.WIRE_CRYPT_ENABLE;
+  return {
+    host: profile.server || 'localhost',
+    port: Number(profile.port) || 3050,
+    database: profile.filePath,
+    user: credentials.username || profile.username || 'SYSDBA',
+    password: credentials.password || '',
+    role: credentials.role || profile.role || undefined,
+    encoding: charset,
+    lowercase_keys: false,
+    blobAsText: true,
+    wireCrypt,
+    connectTimeout: 20000,
+    createIfMissing,
+  };
+}
+
+async function attachDatabase(profile, credentials) {
+  const createIfMissing = Boolean(credentials.createIfMissing);
+  const options = buildOptions(profile, credentials, createIfMissing);
+  const attach = createIfMissing ? Firebird.attachOrCreateAsync : Firebird.attachAsync;
+  try {
+    return await attach(options);
+  } catch (err) {
+    const text = String(err && err.message ? err.message : err);
+    if (options.role && /role|RDB\$ADMIN/i.test(text)) {
+      delete options.role;
+      return await attach(options);
+    }
+    throw err;
+  }
+}
+
+async function readConnectionInfo(db) {
+  const info = {
+    serverVersion: '',
+    odsVersion: '',
+    pageSize: 0,
+    databaseName: '',
+  };
+  try {
+    const rows = await db.queryAsync(
+      `SELECT rdb$get_context('SYSTEM','ENGINE_VERSION') AS ENGINE_VERSION,
+              rdb$get_context('SYSTEM','DB_NAME') AS DB_NAME
+       FROM RDB$DATABASE`
+    );
+    if (rows && rows[0]) {
+      info.serverVersion = String(rows[0].ENGINE_VERSION || '').trim();
+      info.databaseName = String(rows[0].DB_NAME || '').trim();
+    }
+  } catch {
+    // Older servers may not expose every context variable.
+  }
+  try {
+    const rows = await db.queryAsync(
+      'SELECT MON$PAGE_SIZE, MON$ODS_MAJOR, MON$ODS_MINOR FROM MON$DATABASE'
+    );
+    if (rows && rows[0]) {
+      info.pageSize = Number(rows[0].MON$PAGE_SIZE) || 0;
+      const major = rows[0].MON$ODS_MAJOR;
+      const minor = rows[0].MON$ODS_MINOR;
+      if (major !== undefined && major !== null) info.odsVersion = `${major}.${minor ?? 0}`;
+    }
+  } catch {
+    // MON$DATABASE is unavailable on very old servers.
+  }
+  return info;
+}
+
+function enqueue(connection, task) {
+  const run = connection.queue.then(task, task);
+  connection.queue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+function requireConnection(id) {
+  const connection = connections.get(String(id || ''));
+  if (!connection) {
+    throw new FirebirdEngineError('Conexão não está aberta. Conecte o banco novamente.');
+  }
+  return connection;
+}
+
+function buildQueryResult(statementType, meta, startedAt) {
+  const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
+  const rows = meta && Array.isArray(meta.rows) ? normalizeRows(meta.rows) : [];
+  const fields = meta && Array.isArray(meta.fields) ? meta.fields : [];
+  const affected = meta && typeof meta.affectedRows === 'number' ? meta.affectedRows : rows.length;
+  const prettyType = statementType === 'SELECT' || statementType === 'EXEC_PROC' ? statementType : statementType;
+  return {
+    success: true,
+    statementType: prettyType,
+    columns: describeColumns(fields, rows),
+    rows,
+    rowsAffected: affected,
+    message:
+      statementType === 'SELECT'
+        ? `${rows.length} registro(s) retornado(s).`
+        : `${affected} registro(s) afetado(s).`,
+    durationMs: Math.max(0.01, Number(durationMs.toFixed(2))),
+    prepareMs: 0,
+    perfStats: [],
+  };
+}
+
+function isCommit(sql) {
+  return /^(COMMIT|ROLLBACK)(\s+WORK)?(\s+RETAINING)?\s*$/i.test(sql.trim());
+}
+
+async function ensureTransaction(connection) {
+  if (connection.autoCommit) return null;
+  if (!connection.tx) connection.tx = await connection.db.transactionAsync();
+  return connection.tx;
+}
+
+async function executeOne(connection, sql, autoCommit) {
+  const statementType = detectStatementType(sql);
+  const startedAt = process.hrtime.bigint();
+
+  if (/^SET\s+TRANSACTION\b/i.test(sql)) {
+    return {
+      success: true,
+      statementType: 'TRANSACTION',
+      columns: [],
+      rows: [],
+      rowsAffected: 0,
+      message: 'Isolamento da transação controlado pela conexão.',
+      durationMs: 0.1,
+      prepareMs: 0,
+      perfStats: [],
+    };
+  }
+
+  if (isCommit(sql)) {
+    if (/^ROLLBACK/i.test(sql)) await rollbackConnection(connection);
+    else await commitConnection(connection);
+    return {
+      success: true,
+      statementType: 'TRANSACTION',
+      columns: [],
+      rows: [],
+      rowsAffected: 0,
+      message: sql.trim().toUpperCase(),
+      durationMs: 0.1,
+      prepareMs: 0,
+      perfStats: [],
+    };
+  }
+
+  if (autoCommit && connection.tx) await commitConnection(connection);
+  connection.autoCommit = Boolean(autoCommit);
+  const tx = await ensureTransaction(connection);
+  const runner = tx || connection.db;
+  const meta = await runner.queryAsync(sql, [], { withMeta: true });
+
+  if (connection.autoCommit && !tx) {
+    // queryAsync already commits each statement.
+  }
+
+  return buildQueryResult(statementType, meta, startedAt);
+}
+
+async function commitConnection(connection) {
+  if (connection.tx) {
+    const tx = connection.tx;
+    connection.tx = null;
+    await tx.commitAsync();
+  }
+}
+
+async function rollbackConnection(connection) {
+  if (connection.tx) {
+    const tx = connection.tx;
+    connection.tx = null;
+    await tx.rollbackAsync();
+  }
+}
+
+async function connect({ id, profile, credentials }) {
+  if (!profile || !profile.filePath) {
+    throw new FirebirdEngineError('Informe o caminho do banco de dados (.FDB/.GDB).');
+  }
+  if (connections.has(String(id))) {
+    await disconnect(String(id));
+  }
+  const db = await attachDatabase(profile, credentials || {});
+  const connection = {
+    id: String(id),
+    db,
+    profile,
+    tx: null,
+    autoCommit: false,
+    queue: Promise.resolve(),
+  };
+  connections.set(connection.id, connection);
+  const info = await readConnectionInfo(db);
+  return {
+    ok: true,
+    info: {
+      ...info,
+      username: (credentials && credentials.username) || profile.username || 'SYSDBA',
+    },
+  };
+}
+
+async function disconnect(id) {
+  const key = String(id || '');
+  const connection = connections.get(key);
+  if (!connection) return { ok: true };
+  connections.delete(key);
+  try {
+    await rollbackConnection(connection);
+  } catch {
+    // ignore rollback failures while closing
+  }
+  try {
+    await connection.db.detachAsync();
+  } catch {
+    // ignore detach failures
+  }
+  return { ok: true };
+}
+
+async function query({ id, sql, autoCommit }) {
+  const connection = requireConnection(id);
+  return enqueue(connection, async () => {
+    try {
+      return await executeOne(connection, String(sql || ''), autoCommit);
+    } catch (err) {
+      const info = formatError(err);
+      return {
+        success: false,
+        statementType: detectStatementType(String(sql || '')),
+        columns: [],
+        rows: [],
+        rowsAffected: 0,
+        message: '',
+        error: info.message,
+        sqlState: info.sqlState,
+        iscErrorCode: info.iscErrorCode,
+        durationMs: 0,
+        prepareMs: 0,
+        perfStats: [],
+      };
+    }
+  });
+}
+
+async function executeScript({ id, sql, stopOnError, autoCommit }) {
+  const connection = requireConnection(id);
+  return enqueue(connection, async () => {
+    const statements = splitFirebirdScript(String(sql || ''));
+    const steps = [];
+    let success = true;
+    for (let index = 0; index < statements.length; index += 1) {
+      const statement = statements[index];
+      const startedAt = process.hrtime.bigint();
+      try {
+        const result = await executeOne(connection, statement, autoCommit);
+        steps.push({
+          index: index + 1,
+          sql: statement,
+          success: true,
+          message: result.message,
+          durationMs: result.durationMs,
+        });
+      } catch (err) {
+        const info = formatError(err);
+        steps.push({
+          index: index + 1,
+          sql: statement,
+          success: false,
+          message: info.message,
+          durationMs: Math.max(
+            0.01,
+            Number((Number(process.hrtime.bigint() - startedAt) / 1_000_000).toFixed(2))
+          ),
+        });
+        success = false;
+        if (stopOnError) break;
+      }
+    }
+    return { success, steps };
+  });
+}
+
+function typeNameFromField(field) {
+  const type = Number(field.RDB$FIELD_TYPE);
+  const subType = Number(field.RDB$FIELD_SUB_TYPE || 0);
+  const scale = Number(field.RDB$FIELD_SCALE || 0);
+  const precision = Number(field.RDB$FIELD_PRECISION || 0);
+  const charLength = Number(field.RDB$CHARACTER_LENGTH || field.RDB$FIELD_LENGTH || 0);
+
+  if (scale < 0 && [7, 8, 16, 24, 25, 26, 27].includes(type)) {
+    const digits = precision > 0 ? precision : type === 7 ? 4 : type === 8 ? 9 : 18;
+    return `NUMERIC(${digits},${-scale})`;
+  }
+
+  switch (type) {
+    case 7:
+      return 'SMALLINT';
+    case 8:
+      return 'INTEGER';
+    case 9:
+      return 'QUAD';
+    case 10:
+      return 'FLOAT';
+    case 11:
+      return 'D_FLOAT';
+    case 12:
+      return 'DATE';
+    case 13:
+      return 'TIME';
+    case 14:
+      return `CHAR(${charLength})`;
+    case 16:
+      if (scale < 0) return `NUMERIC(${precision || 18},${-scale})`;
+      return 'BIGINT';
+    case 23:
+      return 'BOOLEAN';
+    case 24:
+    case 25:
+    case 26:
+      if (scale < 0) return `DECIMAL(${precision || 18},${-scale})`;
+      return 'INT128';
+    case 27:
+      return 'DOUBLE PRECISION';
+    case 35:
+      return 'TIMESTAMP';
+    case 37:
+      return `VARCHAR(${charLength})`;
+    case 261:
+      return subType === 1 ? 'BLOB SUB_TYPE TEXT' : 'BLOB';
+    default:
+      if (scale < 0) return `NUMERIC(${precision || 18},${-scale})`;
+      return `TYPE_${type}`;
+  }
+}
+
+function cleanName(value) {
+  return value === null || value === undefined ? '' : String(value).trim();
+}
+
+function cleanDefault(value) {
+  const text = cleanName(value);
+  return text.replace(/^DEFAULT\s+/i, '');
+}
+
+async function readRows(connection, sql) {
+  const runner = connection.tx || connection.db;
+  return runner.queryAsync(sql, []);
+}
+
+async function readOptional(connection, sql) {
+  try {
+    return await readRows(connection, sql);
+  } catch {
+    return [];
+  }
+}
+
+async function loadMetadata(id) {
+  const connection = requireConnection(id);
+  return enqueue(connection, async () => {
+    const [
+      domainRows,
+      relationRows,
+      columnRows,
+      constraintRows,
+      indexSegmentRows,
+      indexRows,
+      refRows,
+      procedureRows,
+      procedureParamRows,
+      triggerRows,
+      generatorRows,
+      exceptionRows,
+      functionRows,
+      packageRows,
+      roleRows,
+      grantRows,
+      info,
+    ] = await Promise.all([
+      readOptional(
+        connection,
+        `SELECT TRIM(f.RDB$FIELD_NAME) AS NAME, f.RDB$FIELD_TYPE, f.RDB$FIELD_SUB_TYPE,
+                f.RDB$FIELD_LENGTH, f.RDB$CHARACTER_LENGTH, f.RDB$FIELD_PRECISION,
+                f.RDB$FIELD_SCALE, f.RDB$NULL_FLAG, f.RDB$DEFAULT_SOURCE,
+                f.RDB$DESCRIPTION, cs.RDB$CHARACTER_SET_NAME AS CHARSET
+         FROM RDB$FIELDS f
+         LEFT JOIN RDB$CHARACTER_SETS cs ON cs.RDB$CHARACTER_SET_ID = f.RDB$CHARACTER_SET_ID
+         WHERE COALESCE(f.RDB$SYSTEM_FLAG, 0) = 0
+           AND f.RDB$FIELD_NAME NOT STARTING WITH 'RDB$'`
+      ),
+      readOptional(
+        connection,
+        `SELECT TRIM(r.RDB$RELATION_NAME) AS NAME, r.RDB$DESCRIPTION,
+                r.RDB$VIEW_SOURCE AS VIEW_SOURCE, r.RDB$VIEW_BLR AS VIEW_BLR
+         FROM RDB$RELATIONS r
+         WHERE COALESCE(r.RDB$SYSTEM_FLAG, 0) = 0`
+      ),
+      readOptional(
+        connection,
+        `SELECT TRIM(rf.RDB$RELATION_NAME) AS TABLE_NAME, TRIM(rf.RDB$FIELD_NAME) AS NAME,
+                TRIM(rf.RDB$FIELD_SOURCE) AS FIELD_SOURCE, rf.RDB$NULL_FLAG,
+                rf.RDB$DEFAULT_SOURCE, rf.RDB$DESCRIPTION,
+                f.RDB$COMPUTED_SOURCE, f.RDB$FIELD_TYPE, f.RDB$FIELD_SUB_TYPE, f.RDB$FIELD_LENGTH,
+                f.RDB$CHARACTER_LENGTH, f.RDB$FIELD_PRECISION, f.RDB$FIELD_SCALE,
+                cs.RDB$CHARACTER_SET_NAME AS CHARSET
+         FROM RDB$RELATION_FIELDS rf
+         JOIN RDB$FIELDS f ON f.RDB$FIELD_NAME = rf.RDB$FIELD_SOURCE
+         LEFT JOIN RDB$CHARACTER_SETS cs ON cs.RDB$CHARACTER_SET_ID = f.RDB$CHARACTER_SET_ID
+         WHERE COALESCE(rf.RDB$SYSTEM_FLAG, 0) = 0
+         ORDER BY rf.RDB$RELATION_NAME, rf.RDB$FIELD_POSITION`
+      ),
+      readOptional(
+        connection,
+        `SELECT TRIM(rc.RDB$CONSTRAINT_NAME) AS NAME, TRIM(rc.RDB$RELATION_NAME) AS TABLE_NAME,
+                TRIM(rc.RDB$CONSTRAINT_TYPE) AS CONSTRAINT_TYPE, TRIM(rc.RDB$INDEX_NAME) AS INDEX_NAME
+         FROM RDB$RELATION_CONSTRAINTS rc
+         WHERE rc.RDB$RELATION_NAME NOT STARTING WITH 'RDB$'`
+      ),
+      readOptional(
+        connection,
+        `SELECT TRIM(s.RDB$INDEX_NAME) AS INDEX_NAME, TRIM(s.RDB$FIELD_NAME) AS FIELD_NAME,
+                s.RDB$FIELD_POSITION AS FIELD_POSITION
+         FROM RDB$INDEX_SEGMENTS s
+         ORDER BY s.RDB$INDEX_NAME, s.RDB$FIELD_POSITION`
+      ),
+      readOptional(
+        connection,
+        `SELECT TRIM(i.RDB$INDEX_NAME) AS NAME, TRIM(i.RDB$RELATION_NAME) AS TABLE_NAME,
+                i.RDB$UNIQUE_FLAG, i.RDB$INDEX_INACTIVE, i.RDB$STATISTICS,
+                i.RDB$INDEX_TYPE, i.RDB$DESCRIPTION
+         FROM RDB$INDICES i
+         WHERE COALESCE(i.RDB$SYSTEM_FLAG, 0) = 0`
+      ),
+      readOptional(
+        connection,
+        `SELECT TRIM(rc.RDB$CONSTRAINT_NAME) AS NAME, TRIM(rc2.RDB$RELATION_NAME) AS REF_TABLE,
+                TRIM(rc.RDB$UPDATE_RULE) AS UPDATE_RULE, TRIM(rc.RDB$DELETE_RULE) AS DELETE_RULE,
+                TRIM(rc.RDB$CONST_NAME_UQ) AS REF_CONSTRAINT
+         FROM RDB$REF_CONSTRAINTS rc
+         JOIN RDB$RELATION_CONSTRAINTS rc2 ON rc2.RDB$CONSTRAINT_NAME = rc.RDB$CONST_NAME_UQ`
+      ),
+      readOptional(
+        connection,
+        `SELECT TRIM(p.RDB$PROCEDURE_NAME) AS NAME, p.RDB$PROCEDURE_SOURCE AS BODY,
+                p.RDB$DESCRIPTION
+         FROM RDB$PROCEDURES p
+         WHERE COALESCE(p.RDB$SYSTEM_FLAG, 0) = 0`
+      ),
+      readOptional(
+        connection,
+        `SELECT TRIM(pp.RDB$PROCEDURE_NAME) AS PROCEDURE_NAME, TRIM(pp.RDB$PARAMETER_NAME) AS NAME,
+                pp.RDB$PARAMETER_TYPE AS PARAMETER_TYPE, pp.RDB$PARAMETER_NUMBER AS PARAMETER_POSITION,
+                f.RDB$FIELD_TYPE, f.RDB$FIELD_SUB_TYPE, f.RDB$FIELD_LENGTH,
+                f.RDB$CHARACTER_LENGTH, f.RDB$FIELD_PRECISION, f.RDB$FIELD_SCALE
+         FROM RDB$PROCEDURE_PARAMETERS pp
+         JOIN RDB$FIELDS f ON f.RDB$FIELD_NAME = pp.RDB$FIELD_SOURCE
+         WHERE COALESCE(pp.RDB$SYSTEM_FLAG, 0) = 0
+         ORDER BY pp.RDB$PROCEDURE_NAME, pp.RDB$PARAMETER_TYPE, pp.RDB$PARAMETER_NUMBER`
+      ),
+      readOptional(
+        connection,
+        `SELECT TRIM(t.RDB$TRIGGER_NAME) AS NAME, TRIM(t.RDB$RELATION_NAME) AS TABLE_NAME,
+                t.RDB$TRIGGER_TYPE AS TRIGGER_TYPE, t.RDB$TRIGGER_INACTIVE AS INACTIVE,
+                t.RDB$TRIGGER_SOURCE AS BODY, t.RDB$DESCRIPTION
+         FROM RDB$TRIGGERS t
+         WHERE COALESCE(t.RDB$SYSTEM_FLAG, 0) = 0`
+      ),
+      readOptional(
+        connection,
+        `SELECT TRIM(g.RDB$GENERATOR_NAME) AS NAME, g.RDB$DESCRIPTION
+         FROM RDB$GENERATORS g
+         WHERE COALESCE(g.RDB$SYSTEM_FLAG, 0) = 0`
+      ),
+      readOptional(
+        connection,
+        `SELECT TRIM(e.RDB$EXCEPTION_NAME) AS NAME, e.RDB$MESSAGE AS MESSAGE, e.RDB$DESCRIPTION
+         FROM RDB$EXCEPTIONS e`
+      ),
+      readOptional(
+        connection,
+        `SELECT TRIM(f.RDB$FUNCTION_NAME) AS NAME, f.RDB$DESCRIPTION,
+                f.RDB$FUNCTION_SOURCE AS BODY
+         FROM RDB$FUNCTIONS f
+         WHERE COALESCE(f.RDB$SYSTEM_FLAG, 0) = 0`
+      ),
+      readOptional(
+        connection,
+        `SELECT TRIM(p.RDB$PACKAGE_NAME) AS NAME, p.RDB$DESCRIPTION,
+                p.RDB$PACKAGE_HEADER_SOURCE AS HEADER_SOURCE,
+                p.RDB$PACKAGE_BODY_SOURCE AS BODY_SOURCE
+         FROM RDB$PACKAGES p
+         WHERE COALESCE(p.RDB$SYSTEM_FLAG, 0) = 0`
+      ),
+      readOptional(
+        connection,
+        `SELECT TRIM(r.RDB$ROLE_NAME) AS NAME, TRIM(r.RDB$OWNER_NAME) AS OWNER
+         FROM RDB$ROLES r`
+      ),
+      readOptional(
+        connection,
+        `SELECT TRIM(p.RDB$USER) AS GRANTEE, TRIM(p.RDB$RELATION_NAME) AS OBJECT_NAME,
+                TRIM(p.RDB$PRIVILEGE) AS PRIVILEGE, p.RDB$GRANT_OPTION,
+                p.RDB$OBJECT_TYPE
+         FROM RDB$USER_PRIVILEGES p`
+      ),
+      readConnectionInfo(connection.db),
+    ]);
+
+    const indexColumns = new Map();
+    for (const row of indexSegmentRows) {
+      const key = cleanName(row.INDEX_NAME);
+      if (!indexColumns.has(key)) indexColumns.set(key, []);
+      indexColumns.get(key).push(cleanName(row.FIELD_NAME));
+    }
+
+    const tableColumns = new Map();
+    for (const row of columnRows) {
+      const tableName = cleanName(row.TABLE_NAME);
+      if (!tableColumns.has(tableName)) tableColumns.set(tableName, []);
+      const source = cleanName(row.FIELD_SOURCE);
+      const isDomain = source && !source.startsWith('RDB$');
+      tableColumns.get(tableName).push({
+        name: cleanName(row.NAME),
+        domain: isDomain ? source : undefined,
+        dataType: typeNameFromField(row),
+        notNull: Number(row.RDB$NULL_FLAG) === 1,
+        defaultValue: row.RDB$DEFAULT_SOURCE ? cleanDefault(row.RDB$DEFAULT_SOURCE) : undefined,
+        computedBy: row.RDB$COMPUTED_SOURCE ? cleanName(row.RDB$COMPUTED_SOURCE) : undefined,
+        description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
+      });
+    }
+
+    const refsByConstraint = new Map();
+    for (const row of refRows) {
+      refsByConstraint.set(cleanName(row.NAME), row);
+    }
+
+    const constraintIndexByName = new Map();
+    for (const row of constraintRows) {
+      constraintIndexByName.set(cleanName(row.NAME), cleanName(row.INDEX_NAME));
+    }
+
+    const constraintsByTable = new Map();
+    for (const row of constraintRows) {
+      const tableName = cleanName(row.TABLE_NAME);
+      if (!constraintsByTable.has(tableName)) constraintsByTable.set(tableName, []);
+      const type = cleanName(row.CONSTRAINT_TYPE);
+      if (!['PRIMARY KEY', 'FOREIGN KEY', 'UNIQUE', 'CHECK'].includes(type)) continue;
+      const name = cleanName(row.NAME);
+      const constraint = {
+        name,
+        type,
+        columns: indexColumns.get(cleanName(row.INDEX_NAME)) || [],
+      };
+      const ref = refsByConstraint.get(name);
+      if (ref) {
+        constraint.refTable = cleanName(ref.REF_TABLE);
+        const refIndex = constraintIndexByName.get(cleanName(ref.REF_CONSTRAINT));
+        const refCols = indexColumns.get(refIndex) || [];
+        if (refCols.length > 0) constraint.refColumns = refCols;
+        constraint.onUpdate = cleanName(ref.UPDATE_RULE) || 'NO ACTION';
+        constraint.onDelete = cleanName(ref.DELETE_RULE) || 'NO ACTION';
+      }
+      constraintsByTable.get(tableName).push(constraint);
+    }
+
+    const constraintNames = new Set(constraintRows.map((row) => cleanName(row.INDEX_NAME)).filter(Boolean));
+    const indicesByTable = new Map();
+    for (const row of indexRows) {
+      const name = cleanName(row.NAME);
+      if (constraintNames.has(name)) continue;
+      const tableName = cleanName(row.TABLE_NAME);
+      if (!indicesByTable.has(tableName)) indicesByTable.set(tableName, []);
+      indicesByTable.get(tableName).push({
+        name,
+        tableName,
+        columns: indexColumns.get(name) || [],
+        unique: Number(row.RDB$UNIQUE_FLAG) === 1,
+        descending: Number(row.RDB$INDEX_TYPE) === 1,
+        active: Number(row.RDB$INDEX_INACTIVE) !== 1,
+        selectivity: Number(row.RDB$STATISTICS) || 0,
+      });
+    }
+
+    const tables = [];
+    const views = [];
+    for (const row of relationRows) {
+      const name = cleanName(row.NAME);
+      if (!name) continue;
+      if (row.VIEW_BLR) {
+        views.push({
+          name,
+          sql: row.VIEW_SOURCE ? cleanName(row.VIEW_SOURCE) : '',
+          columns: (tableColumns.get(name) || []).map((column) => column.name),
+          description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
+        });
+        continue;
+      }
+      const constraints = constraintsByTable.get(name) || [];
+      const primaryKey = constraints.find((constraint) => constraint.type === 'PRIMARY KEY');
+      const columns = (tableColumns.get(name) || []).map((column) => ({
+        ...column,
+        primaryKey: Boolean(primaryKey && primaryKey.columns.includes(column.name)),
+      }));
+      tables.push({
+        name,
+        description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
+        columns,
+        constraints,
+        indices: indicesByTable.get(name) || [],
+        rows: [],
+      });
+    }
+
+    const paramMap = new Map();
+    for (const row of procedureParamRows) {
+      const procName = cleanName(row.PROCEDURE_NAME);
+      if (!paramMap.has(procName)) paramMap.set(procName, []);
+      paramMap.get(procName).push({
+        name: cleanName(row.NAME),
+        dataType: typeNameFromField(row),
+        direction: Number(row.PARAMETER_TYPE) === 1 ? 'OUT' : 'IN',
+        defaultValue: undefined,
+      });
+    }
+
+    const triggerTypeMap = {
+      1: { timing: 'BEFORE', events: ['INSERT'] },
+      2: { timing: 'BEFORE', events: ['UPDATE'] },
+      3: { timing: 'BEFORE', events: ['DELETE'] },
+      4: { timing: 'AFTER', events: ['INSERT'] },
+      5: { timing: 'AFTER', events: ['UPDATE'] },
+      6: { timing: 'AFTER', events: ['DELETE'] },
+      7: { timing: 'BEFORE', events: ['INSERT', 'UPDATE'] },
+      8: { timing: 'BEFORE', events: ['INSERT', 'DELETE'] },
+      9: { timing: 'BEFORE', events: ['UPDATE', 'DELETE'] },
+      10: { timing: 'BEFORE', events: ['INSERT', 'UPDATE', 'DELETE'] },
+      11: { timing: 'AFTER', events: ['INSERT', 'UPDATE'] },
+      12: { timing: 'AFTER', events: ['INSERT', 'DELETE'] },
+      13: { timing: 'AFTER', events: ['UPDATE', 'DELETE'] },
+      14: { timing: 'AFTER', events: ['INSERT', 'UPDATE', 'DELETE'] },
+      8192: { timing: 'ON', events: ['CONNECT'] },
+      8193: { timing: 'ON', events: ['DISCONNECT'] },
+      8194: { timing: 'ON', events: ['TRANSACTION START'] },
+      8195: { timing: 'ON', events: ['TRANSACTION COMMIT'] },
+      8196: { timing: 'ON', events: ['TRANSACTION ROLLBACK'] },
+    };
+
+    const grants = grantRows.map((row, index) => {
+      const objectTypeMap = { 0: 'TABLE', 5: 'PROCEDURE', 7: 'GENERATOR', 9: 'FUNCTION', 13: 'PACKAGE' };
+      return {
+        id: `grant-${index + 1}`,
+        objectType: objectTypeMap[Number(row.RDB$OBJECT_TYPE)] || 'TABLE',
+        objectName: cleanName(row.OBJECT_NAME),
+        grantee: cleanName(row.GRANTEE),
+        privileges: [cleanName(row.PRIVILEGE)].filter(Boolean),
+        withGrantOption: Number(row.RDB$GRANT_OPTION) === 1,
+      };
+    });
+
+    return {
+      ok: true,
+      metadata: {
+        serverVersion: info.serverVersion,
+        odsVersion: info.odsVersion,
+        pageSize: info.pageSize,
+        databaseName: info.databaseName,
+        domains: domainRows.map((row) => ({
+          name: cleanName(row.NAME),
+          dataType: typeNameFromField(row),
+          notNull: Number(row.RDB$NULL_FLAG) === 1,
+          defaultValue: row.RDB$DEFAULT_SOURCE ? cleanDefault(row.RDB$DEFAULT_SOURCE) : undefined,
+          charset: row.CHARSET ? cleanName(row.CHARSET) : undefined,
+          description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
+        })),
+        tables,
+        views,
+        procedures: procedureRows.map((row) => ({
+          name: cleanName(row.NAME),
+          params: paramMap.get(cleanName(row.NAME)) || [],
+          body: row.BODY ? cleanName(row.BODY) : '',
+          description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
+        })),
+        triggers: triggerRows.map((row) => {
+          const typeInfo = triggerTypeMap[Number(row.TRIGGER_TYPE)] || {
+            timing: 'BEFORE',
+            events: ['INSERT'],
+          };
+          return {
+            name: cleanName(row.NAME),
+            tableName: cleanName(row.TABLE_NAME) || undefined,
+            active: Number(row.INACTIVE) !== 1,
+            timing: typeInfo.timing,
+            events: typeInfo.events,
+            position: 0,
+            body: row.BODY ? cleanName(row.BODY) : '',
+            description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
+          };
+        }),
+        generators: generatorRows.map((row) => ({
+          name: cleanName(row.NAME),
+          value: 0,
+          increment: 1,
+          description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
+        })),
+        exceptions: exceptionRows.map((row) => ({
+          name: cleanName(row.NAME),
+          message: row.MESSAGE ? cleanName(row.MESSAGE) : '',
+          description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
+        })),
+        functions: functionRows.map((row) => ({
+          name: cleanName(row.NAME),
+          kind: 'PSQL',
+          params: [],
+          returnType: '',
+          body: row.BODY ? cleanName(row.BODY) : '',
+          description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
+        })),
+        packages: packageRows.map((row) => ({
+          name: cleanName(row.NAME),
+          header: row.HEADER_SOURCE ? cleanName(row.HEADER_SOURCE) : '',
+          body: row.BODY_SOURCE ? cleanName(row.BODY_SOURCE) : '',
+          description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
+        })),
+        roles: roleRows.map((row) => ({
+          name: cleanName(row.NAME),
+          owner: cleanName(row.OWNER),
+        })),
+        users: [],
+        grants,
+      },
+    };
+  });
+}
+
+module.exports = {
+  connect,
+  disconnect,
+  query,
+  executeScript,
+  loadMetadata,
+  commit: async ({ id }) => {
+    const connection = requireConnection(id);
+    return enqueue(connection, async () => {
+      await commitConnection(connection);
+      return { ok: true };
+    });
+  },
+  rollback: async ({ id }) => {
+    const connection = requireConnection(id);
+    return enqueue(connection, async () => {
+      await rollbackConnection(connection);
+      return { ok: true };
+    });
+  },
+  // Exported for tests.
+  splitFirebirdScript,
+  typeNameFromField,
+  sqlLiteral,
+  quoteIdentifier,
+  makeError,
+};

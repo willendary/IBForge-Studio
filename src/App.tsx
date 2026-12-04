@@ -26,8 +26,25 @@ import {
   TraceEvent,
   TransactionState,
 } from './engine/types';
-import { createInitialDatabases } from './engine/seedData';
-import { executeSql } from './engine/sqlEngine';
+import {
+  desktopCommit,
+  desktopConnect,
+  desktopDisconnect,
+  desktopLoadMetadata,
+  desktopQuery,
+  desktopRollback,
+  desktopRunScript,
+  emptyQueryResult,
+  getDesktopFirebird,
+} from './engine/desktopFirebird';
+import {
+  clearDatabaseMetadata,
+  createEmptyDatabaseProfile,
+  isPlaceholderDatabase,
+  mergeMetadataIntoDatabase,
+  normalizeStoredDatabases,
+  quoteSqlIdentifier,
+} from './engine/databaseProfile';
 import {
   APP_VERSION,
   ReleaseInfo,
@@ -54,8 +71,10 @@ import { DataEngineeringTab, EngineeringSubTab } from './components/DataEngineer
 import { UpdateModal } from './components/UpdateModal';
 import {
   BlobViewerModal,
+  ConnectDbModal,
   CreateObjectModal,
   DesktopInfoModal,
+  FirebirdCredentialsInput,
   RegisterDbModal,
 } from './components/Modals';
 
@@ -100,29 +119,26 @@ export default function App() {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed.databases) && parsed.databases.length > 0) {
-          return parsed.databases;
-        }
+        return normalizeStoredDatabases(parsed.databases);
       }
     } catch {
-      // fallback to deterministic seed data
+      // perfil vazio: o banco real deve ser registrado pelo usuário
     }
-    return createInitialDatabases();
+    return [createEmptyDatabaseProfile()];
   });
 
-  const [activeDbId, setActiveDbId] = useState<string>(() => databases[0]?.id || 'db-prod');
+  const [activeDbId, setActiveDbId] = useState<string>(() => databases[0]?.id || '');
 
   const [tabs, setTabs] = useState<WorkspaceTab[]>(() => {
-    const initialDb = databases[0];
-    const initialResult = initialDb ? executeSql(initialDb, INITIAL_SQL) : null;
+    const initialDb = databases[0] || createEmptyDatabaseProfile();
     return [
       {
         id: 'tab-sql-1',
         kind: 'SQL',
-        title: `SQL Editor (${initialDb?.alias || 'ERP_PRODUCAO.FDB'})`,
-        dbId: initialDb?.id || 'db-prod',
+        title: `SQL Editor (${initialDb.alias})`,
+        dbId: initialDb.id,
         sql: INITIAL_SQL,
-        result: initialResult,
+        result: null,
       },
     ];
   });
@@ -138,52 +154,19 @@ export default function App() {
     } catch {
       // ignore
     }
-    return [
-      {
-        id: 'hist-init',
-        databaseAlias: 'ERP_PRODUCAO.FDB',
-        sql: INITIAL_SQL,
-        executedAt: nowClock(),
-        durationMs: 1.4,
-        rowsAffected: 5,
-        success: true,
-      },
-    ];
+    return [];
   });
 
-  const [traceEvents, setTraceEvents] = useState<TraceEvent[]>([
-    {
-      id: 'tr-init',
-      timestamp: nowClock(),
-      databaseAlias: 'ERP_PRODUCAO.FDB',
-      user: 'SYSDBA',
-      txId: 14842,
-      eventType: 'STATEMENT_EXECUTE',
-      sql: 'SELECT c.ID, c.NOME, COUNT(p.ID) ... FROM CLIENTES c LEFT JOIN PEDIDOS p ...',
-      durationMs: 1.4,
-      rowsAffected: 5,
-    },
-  ]);
+  const [traceEvents, setTraceEvents] = useState<TraceEvent[]>([]);
 
-  const [txMap, setTxMap] = useState<Record<string, TransactionState>>({
-    'db-prod': {
-      active: true,
-      txId: 14842,
-      isolation: 'READ COMMITTED',
-      autoCommit: false,
-      pendingOps: 0,
-    },
-    'db-homolog': {
-      active: true,
-      txId: 4115,
-      isolation: 'READ COMMITTED',
-      autoCommit: false,
-      pendingOps: 0,
-    },
-  });
+  const [txMap, setTxMap] = useState<Record<string, TransactionState>>({});
 
   // Modals & Auto-Updater state
   const [showRegisterDb, setShowRegisterDb] = useState(false);
+  const [editingDb, setEditingDb] = useState<FirebirdDatabase | null>(null);
+  const [connectTarget, setConnectTarget] = useState<FirebirdDatabase | null>(null);
+  const [connectError, setConnectError] = useState<string | null>(null);
+  const [connectBusy, setConnectBusy] = useState(false);
   const [showDesktopInfo, setShowDesktopInfo] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [appVersion, setAppVersion] = useState(APP_VERSION);
@@ -192,52 +175,9 @@ export default function App() {
   const [systemClosedScreen, setSystemClosedScreen] = useState(false);
   const [updateBannerMsg, setUpdateBannerMsg] = useState<string | null>(null);
 
-  const [metadataVersions, setMetadataVersions] = useState<MetadataVersionEntry[]>([
-    {
-      id: 'ver-2',
-      databaseId: 'db-prod',
-      databaseAlias: 'ERP_PRODUCAO.FDB',
-      objectType: 'PROCEDURE',
-      objectName: 'SP_RESUMO_CLIENTE',
-      author: 'SYSDBA',
-      timestamp: '04/12/2026 10:15',
-      comment: 'Adicionado cálculo de limite disponível com COALESCE',
-      ddl: `CREATE OR ALTER PROCEDURE SP_RESUMO_CLIENTE (P_CLIENTE_ID INTEGER)\nRETURNS (O_NOME VARCHAR(120), O_TOTAL_PEDIDOS INTEGER, O_TOTAL_COMPRAS NUMERIC(15,2), O_LIMITE_DISPONIVEL NUMERIC(15,2))\nAS\nDECLARE VARIABLE V_LIMITE NUMERIC(15,2);\nBEGIN\n  SELECT NOME, LIMITE_CREDITO FROM CLIENTES WHERE ID = :P_CLIENTE_ID INTO :O_NOME, :V_LIMITE;\n  SELECT COUNT(ID), COALESCE(SUM(VALOR_TOTAL), 0) FROM PEDIDOS WHERE CLIENTE_ID = :P_CLIENTE_ID INTO :O_TOTAL_PEDIDOS, :O_TOTAL_COMPRAS;\n  O_LIMITE_DISPONIVEL = COALESCE(:V_LIMITE, 0) - COALESCE(:O_TOTAL_COMPRAS, 0);\n  SUSPEND;\nEND`,
-    },
-    {
-      id: 'ver-1',
-      databaseId: 'db-prod',
-      databaseAlias: 'ERP_PRODUCAO.FDB',
-      objectType: 'PROCEDURE',
-      objectName: 'SP_RESUMO_CLIENTE',
-      author: 'SYSDBA',
-      timestamp: '01/12/2026 16:40',
-      comment: 'Versão inicial da procedure de resumo financeiro',
-      ddl: `CREATE OR ALTER PROCEDURE SP_RESUMO_CLIENTE (P_CLIENTE_ID INTEGER)\nRETURNS (O_NOME VARCHAR(120), O_TOTAL_PEDIDOS INTEGER, O_TOTAL_COMPRAS NUMERIC(15,2))\nAS\nBEGIN\n  SELECT NOME FROM CLIENTES WHERE ID = :P_CLIENTE_ID INTO :O_NOME;\n  SELECT COUNT(ID), SUM(VALOR_TOTAL) FROM PEDIDOS WHERE CLIENTE_ID = :P_CLIENTE_ID INTO :O_TOTAL_PEDIDOS, :O_TOTAL_COMPRAS;\n  SUSPEND;\nEND`,
-    },
-  ]);
+  const [metadataVersions, setMetadataVersions] = useState<MetadataVersionEntry[]>([]);
 
-  const [scheduledTasks, setScheduledTasks] = useState<ScheduledTask[]>([
-    {
-      id: 'task-1',
-      name: 'Backup Noturno gbak (ERP_PRODUCAO)',
-      databaseId: 'db-prod',
-      taskType: 'GBAK_BACKUP',
-      cronLabel: 'Todo dia às 23:00',
-      enabled: true,
-      lastRunAt: '04/12 03:00',
-      lastStatus: 'SUCESSO',
-      lastLog: 'gbak: backup completo verificado sem erros.',
-    },
-    {
-      id: 'task-2',
-      name: 'Sweep Semanal gfix (Limpeza de Backversions)',
-      databaseId: 'db-prod',
-      taskType: 'GFIX_SWEEP',
-      cronLabel: 'Domingos às 04:00',
-      enabled: true,
-    },
-  ]);
+  const [scheduledTasks, setScheduledTasks] = useState<ScheduledTask[]>([]);
 
   const [createObjModal, setCreateObjModal] = useState<{ dbId: string; category: ObjectCategory } | null>(null);
   const [blobModal, setBlobModal] = useState<{
@@ -281,6 +221,7 @@ export default function App() {
           const parsed = parseGitHubRelease(rawRelease, currentVer);
           if (parsed.hasUpdate) {
             setDetectedRelease(parsed);
+            setShowUpdateModal(true);
           }
         }
       } catch {
@@ -298,8 +239,12 @@ export default function App() {
     fetch('/api/workspace')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (data && Array.isArray(data.databases) && data.databases.length > 0) {
-          setDatabases(data.databases);
+        if (data && Array.isArray(data.databases)) {
+          const normalized = normalizeStoredDatabases(data.databases);
+          setDatabases(normalized);
+          setActiveDbId((current) =>
+            normalized.some((db) => db.id === current) ? current : normalized[0]?.id || ''
+          );
           if (Array.isArray(data.sqlHistory)) setSqlHistory(data.sqlHistory);
         }
       })
@@ -334,7 +279,8 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [databases, sqlHistory]);
 
-  const activeDb = databases.find((d) => d.id === activeDbId) || databases[0];
+  // Keep the workspace renderable after the user removes the last saved connection.
+  const activeDb = databases.find((d) => d.id === activeDbId) || databases[0] || createEmptyDatabaseProfile();
 
   const getTxState = (dbId: string): TransactionState => {
     return (
@@ -442,9 +388,116 @@ export default function App() {
     [databases, txMap, pushTrace]
   );
 
-  const handleCommit = (dbId: string, retaining = false) => {
+  const applyMetadataSnapshot = useCallback(
+    (
+      dbId: string,
+      metadata: Parameters<typeof mergeMetadataIntoDatabase>[1],
+      info?: Parameters<typeof mergeMetadataIntoDatabase>[2]
+    ) => {
+      setDatabases((prev) =>
+        prev.map((db) => (db.id === dbId ? mergeMetadataIntoDatabase(db, metadata, info) : db))
+      );
+    },
+    []
+  );
+
+  const refreshMetadata = useCallback(
+    async (dbId: string): Promise<boolean> => {
+      const response = await desktopLoadMetadata(dbId);
+      if (response.ok && response.metadata) {
+        applyMetadataSnapshot(dbId, response.metadata);
+        return true;
+      }
+      if (response.error) setUpdateBannerMsg(response.error);
+      return false;
+    },
+    [applyMetadataSnapshot]
+  );
+
+  const connectProfile = useCallback(
+    async (profile: FirebirdDatabase, credentials: FirebirdCredentialsInput): Promise<boolean> => {
+      setConnectBusy(true);
+      setConnectError(null);
+      const response = await desktopConnect(
+        profile.id,
+        { ...profile, username: credentials.username, role: credentials.role },
+        credentials
+      );
+      if (!response.ok) {
+        setConnectBusy(false);
+        setConnectError(response.error || 'Não foi possível conectar ao Firebird.');
+        setConnectTarget(profile);
+        return false;
+      }
+      const metadata = await desktopLoadMetadata(profile.id);
+      if (!metadata.ok || !metadata.metadata) {
+        await desktopDisconnect(profile.id);
+        setConnectBusy(false);
+        setConnectError(metadata.error || 'Conexão aberta, mas os metadados não puderam ser lidos.');
+        setConnectTarget(profile);
+        return false;
+      }
+      const baseProfile: FirebirdDatabase = {
+        ...profile,
+        username: credentials.username,
+        role: credentials.role,
+      };
+      const merged = mergeMetadataIntoDatabase(baseProfile, metadata.metadata, response.info);
+      setDatabases((prev) => {
+        const hadProfile = prev.some((db) => db.id === profile.id);
+        const withoutPlaceholder = prev.filter((db) => !isPlaceholderDatabase(db));
+        return hadProfile
+          ? withoutPlaceholder.map((db) => (db.id === profile.id ? merged : db))
+          : [...withoutPlaceholder, merged];
+      });
+      setActiveDbId(profile.id);
+      setTxMap((prev) => ({
+        ...prev,
+        [profile.id]: prev[profile.id] || {
+          active: true,
+          txId: 1,
+          isolation: 'READ COMMITTED',
+          autoCommit: false,
+          pendingOps: 0,
+        },
+      }));
+      setConnectBusy(false);
+      setConnectTarget(null);
+      setConnectError(null);
+      return true;
+    },
+    []
+  );
+
+  const handleConnectSubmit = async (credentials: FirebirdCredentialsInput) => {
+    if (!connectTarget) return;
+    await connectProfile(connectTarget, credentials);
+  };
+
+  const handleToggleConnect = async (dbId: string) => {
+    const db = databases.find((item) => item.id === dbId);
+    if (!db) return;
+    if (db.connected) {
+      await desktopDisconnect(dbId);
+      setDatabases((prev) =>
+        prev.map((item) => (item.id === dbId ? { ...item, connected: false } : item))
+      );
+      return;
+    }
+    if (!getDesktopFirebird()) {
+      setUpdateBannerMsg(
+        'O motor real Firebird está disponível apenas no aplicativo desktop (IBForge Studio .exe).'
+      );
+      return;
+    }
+    setConnectError(null);
+    setConnectTarget(db);
+  };
+
+  const handleCommit = async (dbId: string, retaining = false) => {
     const db = databases.find((d) => d.id === dbId);
     const tx = getTxState(dbId);
+    await desktopCommit(dbId);
     setTxMap((prev) => ({
       ...prev,
       [dbId]: {
@@ -464,13 +517,11 @@ export default function App() {
     }
   };
 
-  const handleRollback = (dbId: string, retaining = false) => {
+  const handleRollback = async (dbId: string, retaining = false) => {
     const db = databases.find((d) => d.id === dbId);
     const tx = getTxState(dbId);
-    if (tx.snapshot) {
-      const restored = tx.snapshot;
-      setDatabases((prev) => prev.map((d) => (d.id === dbId ? restored : d)));
-    }
+    await desktopRollback(dbId);
+    await refreshMetadata(dbId);
     setTxMap((prev) => ({
       ...prev,
       [dbId]: {
@@ -490,82 +541,114 @@ export default function App() {
     }
   };
 
-  const handleExecuteSqlInTab = (tabId: string, dbId: string, sql: string, prepareOnly = false) => {
-    const db = databases.find((d) => d.id === dbId);
-    if (!db) return;
-    const tx = getTxState(dbId);
-    const res = executeSql(db, sql);
+  const handleExecuteSqlInTab = useCallback(
+    async (tabId: string, dbId: string, sql: string, prepareOnly = false) => {
+      const db = databases.find((d) => d.id === dbId);
+      if (!db) return;
+      const tx = getTxState(dbId);
+      const res = db.connected
+        ? await desktopQuery(dbId, sql, tx.autoCommit)
+        : emptyQueryResult(
+            'Conexão não está aberta. Use o botão Conectar no Database Explorer antes de executar comandos.'
+          );
 
-    setTabs((prev) =>
-      prev.map((t) => (t.id === tabId && t.kind === 'SQL' ? { ...t, sql, result: res } : t))
-    );
-
-    if (!prepareOnly) {
-      setSqlHistory((prev) => [
-        {
-          id: `h-${Date.now()}`,
-          databaseAlias: db.alias,
-          sql,
-          executedAt: nowClock(),
-          durationMs: res.durationMs,
-          rowsAffected: res.rowsAffected,
-          success: res.success,
-          error: res.error,
-        },
-        ...prev.slice(0, 59),
-      ]);
-
-      pushTrace(
-        db.alias,
-        tx.txId,
-        res.success ? 'STATEMENT_EXECUTE' : 'ERROR',
-        sql,
-        res.durationMs,
-        res.rowsAffected
+      setTabs((prev) =>
+        prev.map((t) => (t.id === tabId && t.kind === 'SQL' ? { ...t, sql, result: res } : t))
       );
 
-      if (res.success && res.mutatedDatabase) {
-        const mutated = res.mutatedDatabase;
-        if (!tx.autoCommit) {
+      if (!prepareOnly) {
+        setSqlHistory((prev) => [
+          {
+            id: `h-${Date.now()}`,
+            databaseAlias: db.alias,
+            sql,
+            executedAt: nowClock(),
+            durationMs: res.durationMs,
+            rowsAffected: res.rowsAffected,
+            success: res.success,
+            error: res.error,
+          },
+          ...prev.slice(0, 59),
+        ]);
+
+        pushTrace(
+          db.alias,
+          tx.txId,
+          res.success ? 'STATEMENT_EXECUTE' : 'ERROR',
+          sql,
+          res.durationMs,
+          res.rowsAffected
+        );
+
+        if (res.success && res.statementType === 'DDL') {
+          await refreshMetadata(dbId);
+        }
+        if (res.success && !tx.autoCommit && res.statementType !== 'SELECT') {
           setTxMap((prev) => {
-            const curTx = prev[dbId] || tx;
+            const current = prev[dbId] || tx;
             return {
               ...prev,
-              [dbId]: {
-                ...curTx,
-                pendingOps: curTx.pendingOps + 1,
-                snapshot: curTx.snapshot || JSON.parse(JSON.stringify(db)),
-              },
+              [dbId]: { ...current, pendingOps: current.pendingOps + 1 },
             };
           });
         }
-        setDatabases((prev) => prev.map((d) => (d.id === dbId ? mutated : d)));
       }
-    }
-  };
+    },
+    [databases, getTxState, pushTrace, refreshMetadata]
+  );
 
   const openNewSqlTab = useCallback(
     (dbId: string, initialSql = '', autoRun = false) => {
       const db = databases.find((d) => d.id === dbId) || activeDb;
       const count = tabs.filter((t) => t.kind === 'SQL').length + 1;
-      const id = `tab-sql-${Date.now()}`;
-      const result = autoRun && initialSql ? executeSql(db, initialSql) : null;
+      const id = `tab-sql-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const firstTable = db.tables[0]?.name;
       openOrFocusTab({
         id,
         kind: 'SQL',
         title: `SQL #${count} (${db.alias})`,
         dbId: db.id,
-        sql: initialSql || `SELECT FIRST 50 * FROM ${db.tables[0]?.name || 'RDB$RELATIONS'};`,
-        result,
+        sql:
+          initialSql ||
+          `SELECT FIRST 50 * FROM ${firstTable ? quoteSqlIdentifier(firstTable) : 'RDB$DATABASE'};`,
+        result: null,
       });
+      if (autoRun && initialSql) {
+        void handleExecuteSqlInTab(id, db.id, initialSql, false);
+      }
     },
-    [databases, activeDb, tabs, openOrFocusTab]
+    [databases, activeDb, tabs, openOrFocusTab, handleExecuteSqlInTab]
   );
 
   const handleOpenObject = useCallback(
     (dbId: string, category: ObjectCategory, objectName: string) => {
       setActiveDbId(dbId);
       if (category === 'TABLE') {
+        const db = databases.find((d) => d.id === dbId);
+        if (db?.connected) {
+          void desktopQuery(
+            dbId,
+            `SELECT FIRST 500 * FROM ${quoteSqlIdentifier(objectName)}`,
+            true
+          ).then((result) => {
+            if (result.success) {
+              setDatabases((prev) =>
+                prev.map((item) =>
+                  item.id === dbId
+                    ? {
+                        ...item,
+                        tables: item.tables.map((table) =>
+                          table.name === objectName ? { ...table, rows: result.rows } : table
+                        ),
+                      }
+                    : item
+                )
+              );
+            } else if (result.error) {
+              setUpdateBannerMsg(result.error);
+            }
+          });
+        }
         openOrFocusTab({
           id: `tbl-${dbId}-${objectName}`,
           kind: 'TABLE',
@@ -584,7 +667,85 @@ export default function App() {
         });
       }
     },
-    [openOrFocusTab]
+    [databases, openOrFocusTab]
+  );
+
+  const handleRunScript = useCallback(
+    async (dbId: string, script: string, stopOnError: boolean) => {
+      const db = databases.find((d) => d.id === dbId);
+      if (!db?.connected) {
+        return {
+          success: false,
+          steps: [
+            {
+              index: 1,
+              sql: script,
+              success: false,
+              message:
+                'Conexão não está aberta. Use o botão Conectar no Database Explorer antes de executar scripts.',
+              durationMs: 0,
+            },
+          ],
+        };
+      }
+      const tx = getTxState(dbId);
+      const response = await desktopRunScript(dbId, script, stopOnError, tx.autoCommit);
+      if (!response.ok && response.error) {
+        return {
+          success: false,
+          steps: [
+            {
+              index: 1,
+              sql: script,
+              success: false,
+              message: response.error,
+              durationMs: 0,
+            },
+          ],
+        };
+      }
+      if (response.steps?.some((step) => step.success)) {
+        await refreshMetadata(dbId);
+        if (!tx.autoCommit) {
+          setTxMap((prev) => {
+            const current = prev[dbId] || tx;
+            return {
+              ...prev,
+              [dbId]: { ...current, pendingOps: current.pendingOps + (response.steps?.length || 0) },
+            };
+          });
+        }
+      }
+      return {
+        success: Boolean(response.success),
+        steps: response.steps || [],
+      };
+    },
+    [databases, getTxState, refreshMetadata]
+  );
+
+  const runComponentSql = useCallback(
+    async (dbId: string, sql: string) => {
+      const db = databases.find((item) => item.id === dbId);
+      if (!db?.connected) {
+        return emptyQueryResult(
+          'Conexão não está aberta. Use o botão Conectar no Database Explorer antes de executar comandos.'
+        );
+      }
+      const tx = getTxState(dbId);
+      const result = await desktopQuery(dbId, sql, tx.autoCommit);
+      if (result.success) {
+        if (result.statementType === 'DDL') await refreshMetadata(dbId);
+        if (!tx.autoCommit && result.statementType !== 'SELECT') {
+          setTxMap((prev) => {
+            const current = prev[dbId] || tx;
+            return { ...prev, [dbId]: { ...current, pendingOps: current.pendingOps + 1 } };
+          });
+        }
+      }
+      return result;
+    },
+    [databases, getTxState, refreshMetadata]
   );
 
   const handleToolAction = useCallback(
@@ -797,77 +958,60 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleToolAction]);
 
-  const handleCreateObjectSubmit = (dbId: string, category: ObjectCategory, name: string, extra?: string) => {
-    updateDatabase(
-      dbId,
-      (prev) => {
-        const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
-        if (category === 'TABLE' && !next.tables.some((t) => t.name === name)) {
-          next.tables.push({
-            name,
-            columns: [
-              { name: 'ID', domain: 'DM_ID', dataType: 'INTEGER', notNull: true, primaryKey: true },
-              { name: 'DESCRICAO', dataType: 'VARCHAR(120)', notNull: true },
-            ],
-            constraints: [{ name: `PK_${name}`, type: 'PRIMARY KEY', columns: ['ID'] }],
-            indices: [
-              { name: `PK_${name}`, tableName: name, columns: ['ID'], unique: true, descending: false, active: true, selectivity: 1 },
-            ],
-            rows: [],
-          });
-          next.diagramPositions[name] = { x: 100 + next.tables.length * 40, y: 120 + next.tables.length * 30 };
-        } else if (category === 'DOMAIN' && !next.domains.some((d) => d.name === name)) {
-          next.domains.push({ name, dataType: extra || 'VARCHAR(100)', notNull: false });
-        } else if (category === 'GENERATOR' && !next.generators.some((g) => g.name === name)) {
-          next.generators.push({ name, value: 0, increment: 1 });
-        } else if (category === 'EXCEPTION' && !next.exceptions.some((e) => e.name === name)) {
-          next.exceptions.push({ name, message: extra || 'Erro de validação.' });
-        } else if (category === 'VIEW' && !next.views.some((v) => v.name === name)) {
-          next.views.push({
-            name,
-            columns: ['ID'],
-            sql: `SELECT ID FROM ${next.tables[0]?.name || 'RDB$DATABASE'}`,
-          });
-        } else if (category === 'PROCEDURE' && !next.procedures.some((p) => p.name === name)) {
-          next.procedures.push({
-            name,
-            params: [
-              { name: 'P_ID', dataType: 'INTEGER', direction: 'IN', defaultValue: '1' },
-              { name: 'O_RESULTADO', dataType: 'VARCHAR(100)', direction: 'OUT' },
-            ],
-            body: `BEGIN\n  O_RESULTADO = 'OK #' || P_ID;\n  SUSPEND;\nEND`,
-          });
-        } else if (category === 'TRIGGER' && !next.triggers.some((t) => t.name === name)) {
-          next.triggers.push({
-            name,
-            tableName: next.tables[0]?.name,
-            active: true,
-            timing: 'BEFORE',
-            events: ['INSERT'],
-            position: 0,
-            body: `BEGIN\n  /* Lógica da trigger */\nEND`,
-          });
-        } else if (category === 'FUNCTION' && !next.functions.some((f) => f.name === name)) {
-          next.functions.push({
-            name,
-            kind: 'PSQL',
-            params: [{ name: 'P_VAL', dataType: 'NUMERIC(15,2)', direction: 'IN' }],
-            returnType: 'NUMERIC(15,2)',
-            body: `BEGIN\n  RETURN COALESCE(P_VAL, 0);\nEND`,
-          });
-        } else if (category === 'PACKAGE' && !next.packages.some((p) => p.name === name)) {
-          next.packages.push({
-            name,
-            header: `CREATE OR ALTER PACKAGE ${name}\nAS\nBEGIN\n  FUNCTION PING RETURNS INTEGER;\nEND`,
-            body: `RECREATE PACKAGE BODY ${name}\nAS\nBEGIN\n  FUNCTION PING RETURNS INTEGER\n  AS\n  BEGIN\n    RETURN 1;\n  END\nEND`,
-          });
-        } else if (category === 'ROLE' && !next.roles.some((r) => r.name === name)) {
-          next.roles.push({ name, owner: next.username });
-        }
-        return next;
-      },
-      `CREATE ${category} ${name};`
-    );
+  const handleCreateObjectSubmit = async (
+    dbId: string,
+    category: ObjectCategory,
+    name: string,
+    extra?: string
+  ) => {
+    const db = databases.find((item) => item.id === dbId);
+    if (!db?.connected) {
+      setUpdateBannerMsg('Conecte o banco antes de criar objetos.');
+      return;
+    }
+
+    const firstTable = db.tables[0]?.name;
+    const complexTemplates: Partial<Record<ObjectCategory, string>> = {
+      VIEW: `CREATE VIEW ${name} AS\nSELECT * FROM ${firstTable ? quoteSqlIdentifier(firstTable) : 'RDB$DATABASE'};`,
+      PROCEDURE: `CREATE OR ALTER PROCEDURE ${name}\nAS\nBEGIN\n  /* Implemente a procedure e use SUSPEND para retornar linhas. */\nEND`,
+      TRIGGER: `CREATE OR ALTER TRIGGER ${name} FOR ${firstTable ? quoteSqlIdentifier(firstTable) : 'SUA_TABELA'}\nACTIVE BEFORE INSERT POSITION 0\nAS\nBEGIN\n  /* Implemente a trigger. */\nEND`,
+      FUNCTION: `CREATE OR ALTER FUNCTION ${name}\nRETURNS INTEGER\nAS\nBEGIN\n  RETURN 0;\nEND`,
+      PACKAGE: `CREATE OR ALTER PACKAGE ${name}\nAS\nBEGIN\n  FUNCTION PING RETURNS INTEGER;\nEND`,
+    };
+    const template = complexTemplates[category];
+    if (template) {
+      openNewSqlTab(dbId, template, false);
+      return;
+    }
+
+    const escapedExtra = (extra || '').replace(/'/g, "''");
+    const ddlByCategory: Partial<Record<ObjectCategory, string>> = {
+      TABLE: `CREATE TABLE ${name} (\n  ID INTEGER NOT NULL PRIMARY KEY,\n  DESCRICAO VARCHAR(120)\n)`,
+      DOMAIN: `CREATE DOMAIN ${name} AS ${extra || 'VARCHAR(100)'}`,
+      GENERATOR: `CREATE SEQUENCE ${name}`,
+      EXCEPTION: `CREATE EXCEPTION ${name} '${escapedExtra || 'Erro de validação.'}'`,
+      ROLE: `CREATE ROLE ${name}`,
+    };
+    const ddl = ddlByCategory[category];
+    if (!ddl) return;
+
+    const tx = getTxState(dbId);
+    const result = await desktopQuery(dbId, ddl, tx.autoCommit);
+    if (!result.success) {
+      setUpdateBannerMsg(result.error || `Falha ao criar ${category} ${name}.`);
+      return;
+    }
+    pushTrace(db.alias, tx.txId, 'DDL_CHANGE', ddl, result.durationMs, result.rowsAffected);
+    if (!tx.autoCommit) {
+      setTxMap((prev) => ({
+        ...prev,
+        [dbId]: {
+          ...(prev[dbId] || tx),
+          pendingOps: (prev[dbId] || tx).pendingOps + 1,
+        },
+      }));
+    }
+    await refreshMetadata(dbId);
     handleOpenObject(dbId, category, name);
   };
 
@@ -958,17 +1102,39 @@ export default function App() {
           databases={databases}
           activeDbId={activeDb.id}
           onSelectDb={setActiveDbId}
-          onToggleConnect={(dbId) =>
-            setDatabases((prev) =>
-              prev.map((d) => (d.id === dbId ? { ...d, connected: !d.connected } : d))
-            )
-          }
+          onToggleConnect={(dbId) => {
+            void handleToggleConnect(dbId);
+          }}
           onOpenObject={handleOpenObject}
           onOpenSystemQuery={(dbId, sysTable) =>
             openNewSqlTab(dbId, `SELECT * FROM ${sysTable};`, true)
           }
           onCreateObject={(dbId, category) => setCreateObjModal({ dbId, category })}
-          onRegisterDb={() => setShowRegisterDb(true)}
+          onRegisterDb={() => { setEditingDb(null); setShowRegisterDb(true); }}
+          onEditDb={(dbId) => { const db = databases.find((item) => item.id === dbId); if (db) { setEditingDb(db); setShowRegisterDb(true); } }}
+          onDeleteDb={(dbId) => {
+            const target = databases.find((item) => item.id === dbId);
+            if (!target || !window.confirm(`Remover a conexão "${target.alias}" do IBForge? O arquivo do banco não será apagado.`)) return;
+            void desktopDisconnect(dbId);
+            const remaining = databases.filter((item) => item.id !== dbId);
+            setDatabases(remaining);
+            setTabs((prev) => {
+              const next = prev.filter((tab) => !('dbId' in tab) || tab.dbId !== dbId);
+              if (next.length > 0) return next;
+              const emptyTab: WorkspaceTab = {
+                id: 'tab-sql-empty',
+                kind: 'SQL',
+                title: 'SQL Editor',
+                dbId: '',
+                sql: '',
+                result: null,
+              };
+              setActiveTabId(emptyTab.id);
+              return [emptyTab];
+            });
+            setTxMap((prev) => { const next = { ...prev }; delete next[dbId]; return next; });
+            if (activeDbId === dbId) setActiveDbId(remaining[0]?.id || '');
+          }}
         />
 
         {/* Center MDI Tabbed Workspace */}
@@ -1081,6 +1247,7 @@ export default function App() {
                     onUpdateDb={(fn, msg) => updateDatabase(tabDb.id, fn, msg, true)}
                     onOpenInSql={(sql) => openNewSqlTab(tabDb.id, sql, true)}
                     onOpenBlob={(title, value, onSave) => setBlobModal({ title, value, onSave })}
+                    onRunSql={(sql) => runComponentSql(tabDb.id, sql)}
                   />
                 );
               })()
@@ -1095,6 +1262,7 @@ export default function App() {
                     objectName={activeTab.objectName}
                     onUpdateDb={(fn, msg) => updateDatabase(tabDb.id, fn, msg, false)}
                     onOpenInSql={(sql) => openNewSqlTab(tabDb.id, sql, true)}
+                    onRunSql={(sql) => runComponentSql(tabDb.id, sql)}
                   />
                 );
               })()
@@ -1120,6 +1288,7 @@ export default function App() {
                   <QueryBuilderTab
                     db={tabDb}
                     onOpenInSql={(sql) => openNewSqlTab(tabDb.id, sql, true)}
+                    onExecuteQuery={(sql) => runComponentSql(tabDb.id, sql)}
                   />
                 );
               })()
@@ -1131,8 +1300,8 @@ export default function App() {
                     key={`${activeTab.id}-${activeTab.initialScript?.length || 0}`}
                     db={tabDb}
                     initialScript={activeTab.initialScript}
-                    onApplyDb={(nextDb, msg) =>
-                      updateDatabase(tabDb.id, () => nextDb, msg, false)
+                    onRunScript={(script, stopOnError) =>
+                      handleRunScript(tabDb.id, script, stopOnError)
                     }
                   />
                 );
@@ -1153,8 +1322,8 @@ export default function App() {
               <DatabaseComparerTab
                 databases={databases}
                 initialMode={activeTab.initialMode}
-                onApplyToTarget={(targetDbId, nextDb, msg) =>
-                  updateDatabase(targetDbId, () => nextDb, msg, false)
+                onRunScript={(dbId, script, stopOnError) =>
+                  handleRunScript(dbId, script, stopOnError)
                 }
                 onSendToScriptExecutive={(dbId, script) => {
                   const targetDb = databases.find((d) => d.id === dbId) || activeDb;
@@ -1215,6 +1384,7 @@ export default function App() {
                     history={sqlHistory}
                     initialSubTab={activeTab.initialSubTab}
                     onUpdateDb={(fn, msg) => updateDatabase(tabDb.id, fn, msg, false)}
+                    onExecuteQuery={(sql) => runComponentSql(tabDb.id, sql)}
                   />
                 );
               })()
@@ -1292,10 +1462,50 @@ export default function App() {
       {/* Modals */}
       {showRegisterDb && (
         <RegisterDbModal
-          onClose={() => setShowRegisterDb(false)}
-          onCreate={(newDb) => {
-            setDatabases((prev) => [...prev, newDb]);
-            setActiveDbId(newDb.id);
+          initialDb={editingDb || undefined}
+          onClose={() => { setShowRegisterDb(false); setEditingDb(null); }}
+          onCreate={(savedDb, credentials) => {
+            const wasEditing = editingDb;
+            if (wasEditing) {
+              void desktopDisconnect(wasEditing.id);
+              const cleared = clearDatabaseMetadata(savedDb);
+              setDatabases((prev) =>
+                prev.map((db) => (db.id === wasEditing.id ? cleared : db))
+              );
+              setShowRegisterDb(false);
+              setEditingDb(null);
+              if (credentials.password) void connectProfile(cleared, credentials);
+              return;
+            }
+            setDatabases((prev) => [
+              ...prev.filter((db) => !isPlaceholderDatabase(db)),
+              savedDb,
+            ]);
+            setActiveDbId(savedDb.id);
+            setShowRegisterDb(false);
+            setEditingDb(null);
+            if (credentials.password) {
+              void connectProfile(savedDb, credentials);
+            } else {
+              setConnectTarget(savedDb);
+            }
+          }}
+        />
+      )}
+
+      {connectTarget && (
+        <ConnectDbModal
+          db={connectTarget}
+          busy={connectBusy}
+          error={connectError}
+          onClose={() => {
+            if (!connectBusy) {
+              setConnectTarget(null);
+              setConnectError(null);
+            }
+          }}
+          onConnect={(credentials) => {
+            void handleConnectSubmit(credentials);
           }}
         />
       )}

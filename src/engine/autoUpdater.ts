@@ -1,4 +1,7 @@
-export const APP_VERSION = '1.0.0';
+import type { DesktopFirebirdBridge } from './desktopFirebird';
+
+export const APP_VERSION = '1.1.0';
+export const DEFAULT_GITHUB_REPO = 'willendary/IBForge-Studio';
 export const UPDATER_CONFIG_KEY = 'ibforge_updater_config_v1';
 
 export interface UpdaterConfig {
@@ -43,6 +46,7 @@ declare global {
       platform: string;
       versions: { electron: string; node: string };
       updater?: DesktopUpdaterBridge;
+      firebird?: DesktopFirebirdBridge;
     };
   }
 }
@@ -114,36 +118,13 @@ export function parseGitHubRelease(
   };
 }
 
-export function createSimulatedRelease(currentVersion = APP_VERSION): ReleaseInfo {
-  const parts = normalizeVersion(currentVersion).split('.').map((n) => parseInt(n, 10) || 0);
-  const nextVersion = `${parts[0] || 1}.${(parts[1] || 0) + 1}.0`;
-  return {
-    currentVersion: normalizeVersion(currentVersion),
-    latestVersion: nextVersion,
-    hasUpdate: true,
-    releaseName: `IBForge Studio v${nextVersion} — Release Oficial`,
-    releaseNotes: [
-      `Novidades da versão v${nextVersion}:`,
-      '- Atualização do motor Firebird SQL/PSQL com suporte a EXECUTE BLOCK parametrizado',
-      '- Consultor de Índices automático e Monitor Gráfico de Transações (OIT/OAT/OST)',
-      '- Proteção contra comandos destrutivos em bancos de Produção',
-      '- Correções de desempenho no empacotamento Windows Electron (.exe)',
-    ].join('\n'),
-    publishedAt: new Date().toISOString(),
-    htmlUrl: 'https://github.com',
-    assetName: `IBForge-Studio-${nextVersion}-Setup.exe`,
-    assetSizeBytes: 68_420_000,
-    simulated: true,
-  };
-}
-
 export function loadUpdaterConfig(): UpdaterConfig {
   try {
     const raw = localStorage.getItem(UPDATER_CONFIG_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       return {
-        githubRepo: typeof parsed.githubRepo === 'string' ? parsed.githubRepo : '',
+        githubRepo: typeof parsed.githubRepo === 'string' && parsed.githubRepo.trim() ? parsed.githubRepo : DEFAULT_GITHUB_REPO,
         autoCheckOnStart: parsed.autoCheckOnStart !== false,
         lastCheckedAt: typeof parsed.lastCheckedAt === 'string' ? parsed.lastCheckedAt : undefined,
       };
@@ -151,7 +132,7 @@ export function loadUpdaterConfig(): UpdaterConfig {
   } catch {
     // ignore
   }
-  return { githubRepo: '', autoCheckOnStart: true };
+  return { githubRepo: DEFAULT_GITHUB_REPO, autoCheckOnStart: true };
 }
 
 export function saveUpdaterConfig(cfg: UpdaterConfig): void {

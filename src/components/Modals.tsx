@@ -5,27 +5,39 @@ import { ObjectCategory } from './DatabaseExplorer';
 import { toHexDump } from '../utils/exportUtils';
 
 // --- 1. REGISTER / CREATE DATABASE MODAL ---
-interface RegisterDbModalProps {
-  onClose: () => void;
-  onCreate: (db: FirebirdDatabase) => void;
+export interface FirebirdCredentialsInput {
+  username: string;
+  password: string;
+  role?: string;
+  createIfMissing?: boolean;
 }
 
-export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({ onClose, onCreate }) => {
-  const [alias, setAlias] = useState('NOVO_SISTEMA.FDB');
-  const [server, setServer] = useState('localhost');
-  const [port, setPort] = useState(3050);
-  const [filePath, setFilePath] = useState('C:\\Firebird\\Dados\\NOVO_SISTEMA.FDB');
-  const [charset, setCharset] = useState<'UTF8' | 'WIN1252' | 'ISO8859_1' | 'NONE'>('UTF8');
-  const [dialect, setDialect] = useState<1 | 3>(3);
-  const [pageSize, setPageSize] = useState<4096 | 8192 | 16384 | 32768>(16384);
-  const [username, setUsername] = useState('SYSDBA');
+interface RegisterDbModalProps {
+  onClose: () => void;
+  onCreate: (db: FirebirdDatabase, credentials: FirebirdCredentialsInput) => void;
+  initialDb?: FirebirdDatabase;
+}
+
+export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({ onClose, onCreate, initialDb }) => {
+  const [alias, setAlias] = useState(initialDb?.alias || 'NOVO_SISTEMA.FDB');
+  const [server, setServer] = useState(initialDb?.server || 'localhost');
+  const [port, setPort] = useState(initialDb?.port || 3050);
+  const [filePath, setFilePath] = useState(initialDb?.filePath || 'C:\\Firebird\\Dados\\NOVO_SISTEMA.FDB');
+  const [charset, setCharset] = useState<'UTF8' | 'WIN1252' | 'ISO8859_1' | 'NONE'>(initialDb?.charset || 'UTF8');
+  const [dialect, setDialect] = useState<1 | 3>(initialDb?.dialect || 3);
+  const [pageSize, setPageSize] = useState<4096 | 8192 | 16384 | 32768>(initialDb?.pageSize || 4096);
+  const [username, setUsername] = useState(initialDb?.username || 'SYSDBA');
+  const [password, setPassword] = useState('');
+  const [role, setRole] = useState(initialDb?.role || '');
+  const [createIfMissing, setCreateIfMissing] = useState(false);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanAlias = alias.trim().toUpperCase();
     if (!cleanAlias) return;
     const newDb: FirebirdDatabase = {
-      id: `db-${Date.now()}`,
+      ...(initialDb || {} as FirebirdDatabase),
+      id: initialDb?.id || `db-${Date.now()}`,
       alias: cleanAlias,
       server: server.trim() || 'localhost',
       port,
@@ -33,47 +45,37 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({ onClose, onCre
       charset,
       dialect,
       pageSize,
-      odsVersion: '13.1',
-      serverVersion: 'Firebird 5.0.1',
+      odsVersion: initialDb?.odsVersion || '',
+      serverVersion: initialDb?.serverVersion || '',
       username: username.trim().toUpperCase() || 'SYSDBA',
-      role: 'RDB$ADMIN',
-      connected: true,
+      role: role.trim() || undefined,
+      connected: false,
       createdAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
       sweepInterval: 20000,
       pageBuffers: 2048,
       oldestTransaction: 1,
       oldestActive: 1,
       nextTransaction: 2,
-      domains: [{ name: 'DM_ID', dataType: 'INTEGER', notNull: true }],
-      tables: [
-        {
-          name: 'CONFIGURACOES',
-          description: 'Tabela inicial criada automaticamente',
-          columns: [
-            { name: 'ID', domain: 'DM_ID', dataType: 'INTEGER', notNull: true, primaryKey: true },
-            { name: 'CHAVE', dataType: 'VARCHAR(60)', notNull: true },
-            { name: 'VALOR', dataType: 'VARCHAR(255)', notNull: false },
-          ],
-          constraints: [{ name: 'PK_CONFIGURACOES', type: 'PRIMARY KEY', columns: ['ID'] }],
-          indices: [
-            { name: 'PK_CONFIGURACOES', tableName: 'CONFIGURACOES', columns: ['ID'], unique: true, descending: false, active: true, selectivity: 1 },
-          ],
-          rows: [{ ID: 1, CHAVE: 'CRIADO_POR', VALOR: 'IBForge Studio' }],
-        },
-      ],
-      views: [],
-      procedures: [],
-      triggers: [],
-      generators: [{ name: 'GEN_CONFIGURACOES_ID', value: 1, increment: 1 }],
-      exceptions: [],
-      functions: [],
-      packages: [],
-      roles: [{ name: 'RDB$ADMIN', owner: 'SYSDBA' }],
-      users: [{ username: 'SYSDBA', firstName: 'Admin', lastName: 'Firebird', admin: true, active: true, roles: ['RDB$ADMIN'] }],
-      grants: [],
-      diagramPositions: { CONFIGURACOES: { x: 80, y: 80 } },
+      domains: initialDb?.domains || [],
+      tables: initialDb?.tables || [],
+      views: initialDb?.views || [],
+      procedures: initialDb?.procedures || [],
+      triggers: initialDb?.triggers || [],
+      generators: initialDb?.generators || [],
+      exceptions: initialDb?.exceptions || [],
+      functions: initialDb?.functions || [],
+      packages: initialDb?.packages || [],
+      roles: initialDb?.roles || [],
+      users: initialDb?.users || [],
+      grants: initialDb?.grants || [],
+      diagramPositions: initialDb?.diagramPositions || {},
     };
-    onCreate(newDb);
+    onCreate(newDb, {
+      username: newDb.username,
+      password,
+      role: role.trim() || undefined,
+      createIfMissing,
+    });
     onClose();
   };
 
@@ -81,7 +83,7 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({ onClose, onCre
     <div role="dialog" aria-modal="true" aria-label="Registrar ou criar banco Firebird" className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
       <form onSubmit={handleSubmit} className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden text-xs">
         <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-          <h2 className="font-display font-bold text-sm">Registrar / Criar Novo Banco Firebird (.FDB)</h2>
+          <h2 className="font-display font-bold text-sm">{initialDb ? 'Editar conexão Firebird' : 'Registrar conexão Firebird'}</h2>
           <button type="button" onClick={onClose} aria-label="Fechar modal" className="p-1 text-slate-400 hover:text-slate-700">
             <X className="w-4 h-4" />
           </button>
@@ -100,7 +102,7 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({ onClose, onCre
             <input type="number" value={port} onChange={(e) => setPort(Number(e.target.value))} className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950" />
           </div>
           <div className="col-span-2">
-            <label className="block text-slate-600 dark:text-slate-400 mb-1">Caminho do Arquivo (.FDB)</label>
+            <label className="block text-slate-600 dark:text-slate-400 mb-1">Caminho do Banco (.FDB / .GDB)</label>
             <input value={filePath} onChange={(e) => setFilePath(e.target.value)} className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950" />
           </div>
           <div>
@@ -132,13 +134,155 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({ onClose, onCre
             <label className="block text-slate-600 dark:text-slate-400 mb-1">Usuário</label>
             <input value={username} onChange={(e) => setUsername(e.target.value)} className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950" />
           </div>
+          <div>
+            <label className="block text-slate-600 dark:text-slate-400 mb-1">Senha</label>
+            <input
+              type="password"
+              required={!initialDb}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              autoComplete="current-password"
+              className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
+            />
+          </div>
+          <div className="col-span-2">
+            <label className="block text-slate-600 dark:text-slate-400 mb-1">Role (opcional)</label>
+            <input value={role} onChange={(e) => setRole(e.target.value)} placeholder="ex: RDB$ADMIN" className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950" />
+          </div>
+          <label className="col-span-2 flex items-center gap-2 text-slate-600 dark:text-slate-400 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={createIfMissing}
+              onChange={(e) => setCreateIfMissing(e.target.checked)}
+              className="rounded border-slate-300 text-blue-700"
+            />
+            Criar o banco se o arquivo ainda não existir
+          </label>
+          <p className="col-span-2 text-[11px] text-slate-500">
+            A senha é usada apenas em memória para abrir a conexão e não é gravada no workspace.
+          </p>
         </div>
         <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2">
           <button type="button" onClick={onClose} className="px-3 py-1.5 border border-slate-200 dark:border-slate-700 rounded">
             Cancelar
           </button>
           <button type="submit" className="px-4 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded">
-            Registrar &amp; Conectar
+            {initialDb ? 'Salvar alterações' : 'Registrar conexão'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};
+
+// --- 1.1 CONNECT TO EXISTING DATABASE MODAL ---
+interface ConnectDbModalProps {
+  db: FirebirdDatabase;
+  busy?: boolean;
+  error?: string | null;
+  onClose: () => void;
+  onConnect: (credentials: FirebirdCredentialsInput) => void;
+}
+
+export const ConnectDbModal: React.FC<ConnectDbModalProps> = ({
+  db,
+  busy,
+  error,
+  onClose,
+  onConnect,
+}) => {
+  const [username, setUsername] = useState(db.username || 'SYSDBA');
+  const [password, setPassword] = useState('');
+  const [role, setRole] = useState(db.role || '');
+  const [createIfMissing, setCreateIfMissing] = useState(false);
+
+  const handleSubmit = (event: React.FormEvent) => {
+    event.preventDefault();
+    onConnect({
+      username: username.trim().toUpperCase() || 'SYSDBA',
+      password,
+      role: role.trim() || undefined,
+      createIfMissing,
+    });
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Conectar ${db.alias}`}
+      className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4"
+    >
+      <form
+        onSubmit={handleSubmit}
+        className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden text-xs"
+      >
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <div>
+            <h2 className="font-display font-bold text-sm">Conectar ao Firebird</h2>
+            <p className="font-mono text-[11px] text-slate-500 mt-0.5">
+              {db.alias} · {db.server}:{db.port} · {db.filePath}
+            </p>
+          </div>
+          <button type="button" onClick={onClose} aria-label="Fechar modal" className="p-1 text-slate-400 hover:text-slate-700">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="p-4 space-y-3">
+          <div>
+            <label className="block text-slate-600 dark:text-slate-400 mb-1">Usuário</label>
+            <input
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
+            />
+          </div>
+          <div>
+            <label className="block text-slate-600 dark:text-slate-400 mb-1">Senha</label>
+            <input
+              type="password"
+              required
+              autoFocus
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              autoComplete="current-password"
+              className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
+            />
+          </div>
+          <div>
+            <label className="block text-slate-600 dark:text-slate-400 mb-1">Role (opcional)</label>
+            <input
+              value={role}
+              onChange={(e) => setRole(e.target.value)}
+              placeholder="ex: RDB$ADMIN"
+              className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
+            />
+          </div>
+          <label className="flex items-center gap-2 text-slate-600 dark:text-slate-400 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={createIfMissing}
+              onChange={(e) => setCreateIfMissing(e.target.checked)}
+              className="rounded border-slate-300 text-blue-700"
+            />
+            Criar o banco se o arquivo ainda não existir
+          </label>
+          {error && (
+            <div role="alert" className="p-2.5 bg-red-50 dark:bg-red-950/35 border border-red-200 dark:border-red-800 rounded text-red-800 dark:text-red-200">
+              {error}
+            </div>
+          )}
+        </div>
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2">
+          <button type="button" onClick={onClose} className="px-3 py-1.5 border border-slate-200 dark:border-slate-700 rounded">
+            Cancelar
+          </button>
+          <button
+            type="submit"
+            disabled={busy}
+            className="px-4 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded disabled:opacity-50"
+          >
+            {busy ? 'Conectando...' : 'Conectar'}
           </button>
         </div>
       </form>

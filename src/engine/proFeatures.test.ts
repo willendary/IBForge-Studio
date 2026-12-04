@@ -4,7 +4,6 @@ import { createInitialDatabases } from './seedData.ts';
 import {
   compareSemver,
   parseGitHubRelease,
-  createSimulatedRelease,
   isValidGithubRepo,
 } from './autoUpdater.ts';
 import {
@@ -50,10 +49,6 @@ describe('IBForge Studio — Auto-Updater & Pro Engine Suite', () => {
     assert.equal(parsed.hasUpdate, true);
     assert.equal(parsed.latestVersion, '1.2.0');
     assert.equal(parsed.assetName, 'IBForge-Studio-1.2.0-Setup.exe');
-
-    const sim = createSimulatedRelease('1.0.0');
-    assert.equal(sim.hasUpdate, true);
-    assert.equal(sim.latestVersion, '1.1.0');
   });
 
   it('formats Firebird SQL & PSQL while preserving string literals', () => {

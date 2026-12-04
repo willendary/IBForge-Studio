@@ -1,12 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { Play, Terminal, Plus, Trash2 } from 'lucide-react';
 import { FirebirdDatabase, QueryResult } from '../engine/types';
-import { executeSql } from '../engine/sqlEngine';
 import { SqlCodeEditor } from './SqlCodeEditor';
 
 interface QueryBuilderTabProps {
   db: FirebirdDatabase;
   onOpenInSql: (sql: string) => void;
+  onExecuteQuery: (sql: string) => Promise<QueryResult>;
 }
 
 interface FilterRow {
@@ -16,7 +16,7 @@ interface FilterRow {
   value: string;
 }
 
-export const QueryBuilderTab: React.FC<QueryBuilderTabProps> = ({ db, onOpenInSql }) => {
+export const QueryBuilderTab: React.FC<QueryBuilderTabProps> = ({ db, onOpenInSql, onExecuteQuery }) => {
   const [selectedTables, setSelectedTables] = useState<string[]>(['CLIENTES', 'PEDIDOS']);
   const [selectedCols, setSelectedCols] = useState<string[]>([
     'CLIENTES.NOME',
@@ -97,8 +97,8 @@ export const QueryBuilderTab: React.FC<QueryBuilderTabProps> = ({ db, onOpenInSq
     return `SELECT ${firstPart}\n  ${colsPart}\n${fromLines.join('\n')}${wherePart}${orderPart};`;
   }, [db.tables, selectedTables, selectedCols, joinType, filters, orderByCol, orderDir, limitFirst, allAvailableCols]);
 
-  const handleRun = () => {
-    setPreviewRes(executeSql(db, generatedSql));
+  const handleRun = async () => {
+    setPreviewRes(await onExecuteQuery(generatedSql));
   };
 
   return (

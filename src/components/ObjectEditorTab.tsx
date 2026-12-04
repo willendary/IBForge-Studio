@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Play,
   Save,
@@ -27,8 +27,8 @@ import {
   generateTriggerDDL,
   generateViewDDL,
 } from '../engine/ddlGenerator';
-import { executeSql, executeStoredProcedure } from '../engine/sqlEngine';
 import { createPsqlDebugSession } from '../engine/psqlDebugger';
+import { sqlLiteral } from '../engine/sqlUtils';
 import { SqlCodeEditor } from './SqlCodeEditor';
 
 interface ObjectEditorTabProps {
@@ -37,6 +37,7 @@ interface ObjectEditorTabProps {
   objectName: string;
   onUpdateDb: (updater: (db: FirebirdDatabase) => FirebirdDatabase, traceMsg: string) => void;
   onOpenInSql: (sql: string) => void;
+  onRunSql: (sql: string) => Promise<QueryResult>;
 }
 
 export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
@@ -45,6 +46,7 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
   objectName,
   onUpdateDb,
   onOpenInSql,
+  onRunSql,
 }) => {
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const flashSaved = (msg: string) => {
@@ -73,10 +75,20 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
   const view = category === 'VIEW' ? db.views.find((v) => v.name === objectName) : undefined;
   const [viewTab, setViewTab] = useState<'SOURCE' | 'DATA' | 'DDL'>('SOURCE');
   const [viewSql, setViewSql] = useState(view?.sql || '');
-  const viewData = useMemo(() => {
-    if (!view || viewTab !== 'DATA') return null;
-    return executeSql(db, view.sql);
-  }, [db, view, viewTab]);
+  const [viewData, setViewData] = useState<QueryResult | null>(null);
+  useEffect(() => {
+    if (!view || viewTab !== 'DATA' || !db.connected) {
+      setViewData(null);
+      return;
+    }
+    let active = true;
+    void onRunSql(`SELECT FIRST 200 * FROM ${view.name}`).then((result) => {
+      if (active) setViewData(result);
+    });
+    return () => {
+      active = false;
+    };
+  }, [db.connected, onRunSql, view, viewTab]);
 
   // --- TRIGGER EDITOR ---
   const trigger = category === 'TRIGGER' ? db.triggers.find((t) => t.name === objectName) : undefined;
@@ -128,22 +140,29 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
     const outParams = proc.params.filter((p) => p.direction === 'OUT');
     const activeFrame = debugSession ? debugSession.steps[debugSession.currentStepIndex] : null;
 
-    const handleCompileProc = () => {
+    const handleCompileProc = async () => {
+      const ddl = generateProcedureDDL({ ...proc, body: procBody });
+      const result = await onRunSql(ddl);
+      if (!result.success) {
+        flashSaved(`Erro ao compilar: ${result.error || 'falha no Firebird'}`);
+        return;
+      }
       onUpdateDb((prev) => {
         const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
         const target = next.procedures.find((p) => p.name === proc.name);
         if (target) target.body = procBody;
         return next;
-      }, `CREATE OR ALTER PROCEDURE ${proc.name} ...`);
+      }, `CREATE OR ALTER PROCEDURE ${proc.name}`);
       flashSaved(`Procedure ${proc.name} compilada com sucesso.`);
     };
 
-    const handleRunProc = () => {
-      const res = executeStoredProcedure(db, proc.name, parseProcParams());
-      setProcResult(res);
-      if (res.success && res.mutatedDatabase) {
-        onUpdateDb(() => res.mutatedDatabase!, `EXECUTE PROCEDURE ${proc.name}`);
-      }
+    const handleRunProc = async () => {
+      const params = parseProcParams();
+      const args = inParams.map((param) => sqlLiteral(params[param.name] ?? null)).join(', ');
+      const call = outParams.length > 0
+        ? `SELECT * FROM ${proc.name}(${args})`
+        : `EXECUTE PROCEDURE ${proc.name}(${args})`;
+      setProcResult(await onRunSql(call));
     };
 
     const handleStartDebug = () => {
@@ -476,13 +495,19 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
             <button
               type="button"
               onClick={() => {
-                onUpdateDb((prev) => {
-                  const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
-                  const v = next.views.find((x) => x.name === view.name);
-                  if (v) v.sql = viewSql;
-                  return next;
-                }, `CREATE OR ALTER VIEW ${view.name} ...`);
-                flashSaved('View recompilada.');
+                void onRunSql(generateViewDDL({ ...view, sql: viewSql })).then((result) => {
+                  if (!result.success) {
+                    flashSaved(`Erro ao compilar View: ${result.error || 'falha no Firebird'}`);
+                    return;
+                  }
+                  onUpdateDb((prev) => {
+                    const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
+                    const v = next.views.find((x) => x.name === view.name);
+                    if (v) v.sql = viewSql;
+                    return next;
+                  }, `CREATE OR ALTER VIEW ${view.name}`);
+                  flashSaved('View recompilada.');
+                });
               }}
               className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded flex items-center gap-1"
             >
@@ -576,17 +601,24 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
             <button
               type="button"
               onClick={() => {
-                onUpdateDb((prev) => {
-                  const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
-                  const t = next.triggers.find((x) => x.name === trigger.name);
-                  if (t) {
-                    t.active = trgActive;
-                    t.position = trgPosition;
-                    t.body = trgBody;
+                const draft = { ...trigger, active: trgActive, position: trgPosition, body: trgBody };
+                void onRunSql(generateTriggerDDL(draft)).then((result) => {
+                  if (!result.success) {
+                    flashSaved(`Erro ao compilar Trigger: ${result.error || 'falha no Firebird'}`);
+                    return;
                   }
-                  return next;
-                }, `ALTER TRIGGER ${trigger.name} ${trgActive ? 'ACTIVE' : 'INACTIVE'} POSITION ${trgPosition};`);
-                flashSaved('Trigger salva.');
+                  onUpdateDb((prev) => {
+                    const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
+                    const t = next.triggers.find((x) => x.name === trigger.name);
+                    if (t) {
+                      t.active = trgActive;
+                      t.position = trgPosition;
+                      t.body = trgBody;
+                    }
+                    return next;
+                  }, `CREATE OR ALTER TRIGGER ${trigger.name}`);
+                  flashSaved('Trigger salva.');
+                });
               }}
               className="px-3 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded flex items-center gap-1"
             >
@@ -617,19 +649,33 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
           <button
             type="button"
             onClick={() => {
-              onUpdateDb((prev) => {
-                const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
-                const d = next.domains.find((x) => x.name === domain.name);
-                if (d) {
-                  d.dataType = domType;
-                  d.notNull = domNotNull;
-                  d.defaultValue = domDefault || undefined;
-                  d.checkConstraint = domCheck || undefined;
-                  d.description = domDesc || undefined;
+              const draft = {
+                ...domain,
+                dataType: domType,
+                notNull: domNotNull,
+                defaultValue: domDefault || undefined,
+                checkConstraint: domCheck || undefined,
+                description: domDesc || undefined,
+              };
+              void onRunSql(generateDomainDDL(draft)).then((result) => {
+                if (!result.success) {
+                  flashSaved(`Erro ao alterar Domínio: ${result.error || 'falha no Firebird'}`);
+                  return;
                 }
-                return next;
-              }, `ALTER DOMAIN ${domain.name} TYPE ${domType};`);
-              flashSaved('Domínio atualizado.');
+                onUpdateDb((prev) => {
+                  const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
+                  const d = next.domains.find((x) => x.name === domain.name);
+                  if (d) {
+                    d.dataType = domType;
+                    d.notNull = domNotNull;
+                    d.defaultValue = domDefault || undefined;
+                    d.checkConstraint = domCheck || undefined;
+                    d.description = domDesc || undefined;
+                  }
+                  return next;
+                }, `ALTER DOMAIN ${domain.name} TYPE ${domType}`);
+                flashSaved('Domínio atualizado.');
+              });
             }}
             className="px-3 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded flex items-center gap-1"
           >
@@ -680,13 +726,19 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
   if (category === 'GENERATOR' && generator) {
     const updateValue = (nextVal: number) => {
       setGenValInput(String(nextVal));
-      onUpdateDb((prev) => {
-        const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
-        const g = next.generators.find((x) => x.name === generator.name);
-        if (g) g.value = nextVal;
-        return next;
-      }, `ALTER SEQUENCE ${generator.name} RESTART WITH ${nextVal};`);
-      flashSaved(`Sequência ajustada para ${nextVal}.`);
+      void onRunSql(`ALTER SEQUENCE ${generator.name} RESTART WITH ${nextVal}`).then((result) => {
+        if (!result.success) {
+          flashSaved(`Erro ao ajustar sequência: ${result.error || 'falha no Firebird'}`);
+          return;
+        }
+        onUpdateDb((prev) => {
+          const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
+          const g = next.generators.find((x) => x.name === generator.name);
+          if (g) g.value = nextVal;
+          return next;
+        }, `ALTER SEQUENCE ${generator.name} RESTART WITH ${nextVal}`);
+        flashSaved(`Sequência ajustada para ${nextVal}.`);
+      });
     };
 
     return (
@@ -744,13 +796,19 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
         <button
           type="button"
           onClick={() => {
-            onUpdateDb((prev) => {
-              const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
-              const e = next.exceptions.find((x) => x.name === exc.name);
-              if (e) e.message = excMsg;
-              return next;
-            }, `ALTER EXCEPTION ${exc.name} '${excMsg}';`);
-            flashSaved('Exception atualizada.');
+            void onRunSql(generateExceptionDDL({ ...exc, message: excMsg })).then((result) => {
+              if (!result.success) {
+                flashSaved(`Erro ao alterar Exception: ${result.error || 'falha no Firebird'}`);
+                return;
+              }
+              onUpdateDb((prev) => {
+                const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
+                const e = next.exceptions.find((x) => x.name === exc.name);
+                if (e) e.message = excMsg;
+                return next;
+              }, `ALTER EXCEPTION ${exc.name}`);
+              flashSaved('Exception atualizada.');
+            });
           }}
           className="px-3 py-1.5 font-semibold text-white bg-blue-700 rounded"
         >
@@ -780,13 +838,19 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
             <button
               type="button"
               onClick={() => {
-                onUpdateDb((prev) => {
-                  const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
-                  const f = next.functions.find((x) => x.name === fnObj.name);
-                  if (f) f.body = fnBody;
-                  return next;
-                }, `CREATE OR ALTER FUNCTION ${fnObj.name}`);
-                flashSaved('Função PSQL compilada.');
+                void onRunSql(generateFunctionDDL({ ...fnObj, body: fnBody })).then((result) => {
+                  if (!result.success) {
+                    flashSaved(`Erro ao compilar Função: ${result.error || 'falha no Firebird'}`);
+                    return;
+                  }
+                  onUpdateDb((prev) => {
+                    const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
+                    const f = next.functions.find((x) => x.name === fnObj.name);
+                    if (f) f.body = fnBody;
+                    return next;
+                  }, `CREATE OR ALTER FUNCTION ${fnObj.name}`);
+                  flashSaved('Função PSQL compilada.');
+                });
               }}
               className="px-3 py-1.5 font-semibold text-white bg-blue-700 rounded"
             >
@@ -819,16 +883,22 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
           <button
             type="button"
             onClick={() => {
-              onUpdateDb((prev) => {
-                const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
-                const p = next.packages.find((x) => x.name === pkg.name);
-                if (p) {
-                  p.header = pkgHeader;
-                  p.body = pkgBody;
+              void onRunSql(generatePackageDDL({ ...pkg, header: pkgHeader, body: pkgBody })).then((result) => {
+                if (!result.success) {
+                  flashSaved(`Erro ao compilar Package: ${result.error || 'falha no Firebird'}`);
+                  return;
                 }
-                return next;
-              }, `CREATE OR ALTER PACKAGE ${pkg.name}`);
-              flashSaved('Package compilado.');
+                onUpdateDb((prev) => {
+                  const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
+                  const p = next.packages.find((x) => x.name === pkg.name);
+                  if (p) {
+                    p.header = pkgHeader;
+                    p.body = pkgBody;
+                  }
+                  return next;
+                }, `CREATE OR ALTER PACKAGE ${pkg.name}`);
+                flashSaved('Package compilado.');
+              });
             }}
             className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 rounded flex items-center gap-1"
           >

@@ -2,21 +2,24 @@ import React, { useMemo, useState } from 'react';
 import { GitCompare, Download, Play, Terminal } from 'lucide-react';
 import { FirebirdDatabase } from '../engine/types';
 import { buildSyncScript, compareDatabases, compareTableData } from '../engine/comparer';
-import { executeScript } from '../engine/sqlEngine';
+import { DesktopScriptStep } from '../engine/desktopFirebird';
 import { SqlCodeEditor } from './SqlCodeEditor';
 import { downloadTextFile } from '../utils/exportUtils';
 
 interface DatabaseComparerTabProps {
   databases: FirebirdDatabase[];
   initialMode?: 'SCHEMA' | 'DATA';
-  onApplyToTarget: (targetDbId: string, nextDb: FirebirdDatabase, traceMsg: string) => void;
+  onRunScript: (dbId: string, script: string, stopOnError: boolean) => Promise<{
+    success: boolean;
+    steps: DesktopScriptStep[];
+  }>;
   onSendToScriptExecutive: (dbId: string, script: string) => void;
 }
 
 export const DatabaseComparerTab: React.FC<DatabaseComparerTabProps> = ({
   databases,
   initialMode = 'SCHEMA',
-  onApplyToTarget,
+  onRunScript,
   onSendToScriptExecutive,
 }) => {
   const [mode, setMode] = useState<'SCHEMA' | 'DATA'>(initialMode);
@@ -61,16 +64,18 @@ export const DatabaseComparerTab: React.FC<DatabaseComparerTabProps> = ({
 
   const activeScript = mode === 'SCHEMA' ? schemaSyncScript : dataSyncScript;
 
-  const handleApplyDirect = () => {
+  const handleApplyDirect = async () => {
     if (!targetDb) return;
-    const run = executeScript(targetDb, activeScript, false);
+    if (!targetDb.connected) {
+      setAppliedMsg(`Conecte o banco de destino ${targetDb.alias} antes de aplicar a sincronização.`);
+      setTimeout(() => setAppliedMsg(null), 4000);
+      return;
+    }
+    const run = await onRunScript(targetDb.id, activeScript, false);
     const okCount = run.steps.filter((s) => s.success).length;
-    onApplyToTarget(
-      targetDb.id,
-      run.mutatedDatabase,
-      `Sincronização aplicada em ${targetDb.alias}: ${okCount}/${run.steps.length} instruções executadas.`
+    setAppliedMsg(
+      `Sincronização executada em ${targetDb.alias}: ${okCount}/${run.steps.length} instruções aplicadas.`
     );
-    setAppliedMsg(`Sincronização executada em ${targetDb.alias}: ${okCount}/${run.steps.length} instruções aplicadas.`);
     setTimeout(() => setAppliedMsg(null), 4000);
   };
 

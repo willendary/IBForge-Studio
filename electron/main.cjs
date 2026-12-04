@@ -4,6 +4,7 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const firebirdEngine = require('./firebirdEngine.cjs');
 
 let mainWindow = null;
 let localServer = null;
@@ -185,6 +186,73 @@ function registerUpdaterIpc() {
   });
 }
 
+function errorPayload(err) {
+  return {
+    ok: false,
+    error: err instanceof Error ? err.message : String(err),
+    sqlState: err && err.sqlState ? String(err.sqlState) : undefined,
+    iscErrorCode: err && err.iscErrorCode ? String(err.iscErrorCode) : undefined,
+  };
+}
+
+function registerFirebirdIpc() {
+  ipcMain.handle('ibforge:db-connect', async (_event, payload) => {
+    try {
+      return await firebirdEngine.connect(payload || {});
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:db-disconnect', async (_event, dbId) => {
+    try {
+      return await firebirdEngine.disconnect(dbId);
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:db-query', async (_event, payload) => {
+    try {
+      return await firebirdEngine.query(payload || {});
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:db-script', async (_event, payload) => {
+    try {
+      return await firebirdEngine.executeScript(payload || {});
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:db-metadata', async (_event, dbId) => {
+    try {
+      return await firebirdEngine.loadMetadata(dbId);
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:db-commit', async (_event, dbId) => {
+    try {
+      return await firebirdEngine.commit({ id: dbId });
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:db-rollback', async (_event, dbId) => {
+    try {
+      return await firebirdEngine.rollback({ id: dbId });
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+}
+
 function startEmbeddedServer() {
   return new Promise((resolve, reject) => {
     const distDir = path.resolve(__dirname, '..', 'dist');
@@ -292,6 +360,7 @@ function createWindow(url) {
 
 app.whenReady().then(async () => {
   registerUpdaterIpc();
+  registerFirebirdIpc();
 
   if (process.env.ELECTRON_DEV_URL) {
     createWindow(process.env.ELECTRON_DEV_URL);
