@@ -1,0 +1,364 @@
+import React, { useState } from 'react';
+import { X, Save, Laptop, Terminal } from 'lucide-react';
+import { FirebirdDatabase } from '../engine/types';
+import { ObjectCategory } from './DatabaseExplorer';
+import { toHexDump } from '../utils/exportUtils';
+
+// --- 1. REGISTER / CREATE DATABASE MODAL ---
+interface RegisterDbModalProps {
+  onClose: () => void;
+  onCreate: (db: FirebirdDatabase) => void;
+}
+
+export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({ onClose, onCreate }) => {
+  const [alias, setAlias] = useState('NOVO_SISTEMA.FDB');
+  const [server, setServer] = useState('localhost');
+  const [port, setPort] = useState(3050);
+  const [filePath, setFilePath] = useState('C:\\Firebird\\Dados\\NOVO_SISTEMA.FDB');
+  const [charset, setCharset] = useState<'UTF8' | 'WIN1252' | 'ISO8859_1' | 'NONE'>('UTF8');
+  const [dialect, setDialect] = useState<1 | 3>(3);
+  const [pageSize, setPageSize] = useState<4096 | 8192 | 16384 | 32768>(16384);
+  const [username, setUsername] = useState('SYSDBA');
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanAlias = alias.trim().toUpperCase();
+    if (!cleanAlias) return;
+    const newDb: FirebirdDatabase = {
+      id: `db-${Date.now()}`,
+      alias: cleanAlias,
+      server: server.trim() || 'localhost',
+      port,
+      filePath: filePath.trim() || `C:\\Firebird\\Dados\\${cleanAlias}`,
+      charset,
+      dialect,
+      pageSize,
+      odsVersion: '13.1',
+      serverVersion: 'Firebird 5.0.1',
+      username: username.trim().toUpperCase() || 'SYSDBA',
+      role: 'RDB$ADMIN',
+      connected: true,
+      createdAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+      sweepInterval: 20000,
+      pageBuffers: 2048,
+      oldestTransaction: 1,
+      oldestActive: 1,
+      nextTransaction: 2,
+      domains: [{ name: 'DM_ID', dataType: 'INTEGER', notNull: true }],
+      tables: [
+        {
+          name: 'CONFIGURACOES',
+          description: 'Tabela inicial criada automaticamente',
+          columns: [
+            { name: 'ID', domain: 'DM_ID', dataType: 'INTEGER', notNull: true, primaryKey: true },
+            { name: 'CHAVE', dataType: 'VARCHAR(60)', notNull: true },
+            { name: 'VALOR', dataType: 'VARCHAR(255)', notNull: false },
+          ],
+          constraints: [{ name: 'PK_CONFIGURACOES', type: 'PRIMARY KEY', columns: ['ID'] }],
+          indices: [
+            { name: 'PK_CONFIGURACOES', tableName: 'CONFIGURACOES', columns: ['ID'], unique: true, descending: false, active: true, selectivity: 1 },
+          ],
+          rows: [{ ID: 1, CHAVE: 'CRIADO_POR', VALOR: 'IBForge Studio' }],
+        },
+      ],
+      views: [],
+      procedures: [],
+      triggers: [],
+      generators: [{ name: 'GEN_CONFIGURACOES_ID', value: 1, increment: 1 }],
+      exceptions: [],
+      functions: [],
+      packages: [],
+      roles: [{ name: 'RDB$ADMIN', owner: 'SYSDBA' }],
+      users: [{ username: 'SYSDBA', firstName: 'Admin', lastName: 'Firebird', admin: true, active: true, roles: ['RDB$ADMIN'] }],
+      grants: [],
+      diagramPositions: { CONFIGURACOES: { x: 80, y: 80 } },
+    };
+    onCreate(newDb);
+    onClose();
+  };
+
+  return (
+    <div role="dialog" aria-modal="true" aria-label="Registrar ou criar banco Firebird" className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+      <form onSubmit={handleSubmit} className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden text-xs">
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <h2 className="font-display font-bold text-sm">Registrar / Criar Novo Banco Firebird (.FDB)</h2>
+          <button type="button" onClick={onClose} aria-label="Fechar modal" className="p-1 text-slate-400 hover:text-slate-700">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="p-4 grid grid-cols-2 gap-3">
+          <div className="col-span-2">
+            <label className="block text-slate-600 dark:text-slate-400 mb-1">Alias do Banco</label>
+            <input required value={alias} onChange={(e) => setAlias(e.target.value)} className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950" />
+          </div>
+          <div>
+            <label className="block text-slate-600 dark:text-slate-400 mb-1">Servidor</label>
+            <input value={server} onChange={(e) => setServer(e.target.value)} className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950" />
+          </div>
+          <div>
+            <label className="block text-slate-600 dark:text-slate-400 mb-1">Porta TCP</label>
+            <input type="number" value={port} onChange={(e) => setPort(Number(e.target.value))} className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950" />
+          </div>
+          <div className="col-span-2">
+            <label className="block text-slate-600 dark:text-slate-400 mb-1">Caminho do Arquivo (.FDB)</label>
+            <input value={filePath} onChange={(e) => setFilePath(e.target.value)} className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950" />
+          </div>
+          <div>
+            <label className="block text-slate-600 dark:text-slate-400 mb-1">Charset</label>
+            <select value={charset} onChange={(e) => setCharset(e.target.value as 'UTF8' | 'WIN1252' | 'ISO8859_1' | 'NONE')} className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950">
+              <option value="UTF8">UTF8</option>
+              <option value="WIN1252">WIN1252</option>
+              <option value="ISO8859_1">ISO8859_1</option>
+              <option value="NONE">NONE</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-slate-600 dark:text-slate-400 mb-1">Page Size</label>
+            <select value={pageSize} onChange={(e) => setPageSize(Number(e.target.value) as 4096 | 8192 | 16384 | 32768)} className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950">
+              <option value={4096}>4096</option>
+              <option value={8192}>8192</option>
+              <option value={16384}>16384</option>
+              <option value={32768}>32768</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-slate-600 dark:text-slate-400 mb-1">SQL Dialect</label>
+            <select value={dialect} onChange={(e) => setDialect(Number(e.target.value) as 1 | 3)} className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950">
+              <option value={3}>Dialect 3</option>
+              <option value={1}>Dialect 1</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-slate-600 dark:text-slate-400 mb-1">Usuário</label>
+            <input value={username} onChange={(e) => setUsername(e.target.value)} className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950" />
+          </div>
+        </div>
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2">
+          <button type="button" onClick={onClose} className="px-3 py-1.5 border border-slate-200 dark:border-slate-700 rounded">
+            Cancelar
+          </button>
+          <button type="submit" className="px-4 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded">
+            Registrar &amp; Conectar
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};
+
+// --- 2. CREATE OBJECT MODAL ---
+interface CreateObjectModalProps {
+  category: ObjectCategory;
+  db: FirebirdDatabase;
+  onClose: () => void;
+  onSubmit: (name: string, extra?: string) => void;
+}
+
+export const CreateObjectModal: React.FC<CreateObjectModalProps> = ({
+  category,
+  onClose,
+  onSubmit,
+}) => {
+  const [name, setName] = useState('');
+  const [extra, setExtra] = useState(
+    category === 'DOMAIN'
+      ? 'VARCHAR(100)'
+      : category === 'EXCEPTION'
+        ? 'Regra de negócio violada.'
+        : ''
+  );
+
+  const labels: Record<string, string> = {
+    TABLE: 'Nova Tabela',
+    DOMAIN: 'Novo Domínio',
+    VIEW: 'Nova View',
+    PROCEDURE: 'Nova Stored Procedure',
+    TRIGGER: 'Nova Trigger',
+    GENERATOR: 'Novo Generator / Sequence',
+    EXCEPTION: 'Nova Exception',
+    FUNCTION: 'Nova Função PSQL',
+    PACKAGE: 'Novo Package',
+    ROLE: 'Nova Role',
+  };
+
+  return (
+    <div role="dialog" aria-modal="true" aria-label={labels[category] || 'Novo objeto'} className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          const clean = name.trim().toUpperCase().replace(/\s+/g, '_');
+          if (!clean) return;
+          onSubmit(clean, extra.trim());
+          onClose();
+        }}
+        className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden text-xs"
+      >
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <h2 className="font-display font-bold text-sm">{labels[category] || 'Criar Objeto'}</h2>
+          <button type="button" onClick={onClose} aria-label="Fechar modal" className="p-1 text-slate-400 hover:text-slate-700">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="p-4 space-y-3">
+          <div>
+            <label className="block text-slate-600 dark:text-slate-400 mb-1">Nome do Objeto</label>
+            <input
+              required
+              autoFocus
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={`EX: ${category === 'TABLE' ? 'FORNECEDORES' : category === 'GENERATOR' ? 'GEN_NOVO_ID' : 'OBJ_NOVO'}`}
+              className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
+            />
+          </div>
+          {(category === 'DOMAIN' || category === 'EXCEPTION') && (
+            <div>
+              <label className="block text-slate-600 dark:text-slate-400 mb-1">
+                {category === 'DOMAIN' ? 'Tipo SQL do Domínio' : 'Mensagem da Exceção'}
+              </label>
+              <input
+                value={extra}
+                onChange={(e) => setExtra(e.target.value)}
+                className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
+              />
+            </div>
+          )}
+        </div>
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2">
+          <button type="button" onClick={onClose} className="px-3 py-1.5 border border-slate-200 dark:border-slate-700 rounded">
+            Cancelar
+          </button>
+          <button type="submit" className="px-4 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded">
+            Criar e Abrir Editor
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};
+
+// --- 3. BLOB VIEWER / EDITOR MODAL ---
+interface BlobViewerModalProps {
+  title: string;
+  initialValue: string;
+  onSave?: (nextValue: string) => void;
+  onClose: () => void;
+}
+
+export const BlobViewerModal: React.FC<BlobViewerModalProps> = ({
+  title,
+  initialValue,
+  onSave,
+  onClose,
+}) => {
+  const [mode, setMode] = useState<'TEXT' | 'HEX'>('TEXT');
+  const [text, setText] = useState(initialValue);
+
+  return (
+    <div role="dialog" aria-modal="true" aria-label={`Visualizador BLOB ${title}`} className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+      <div className="w-full max-w-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden text-xs flex flex-col max-h-[80vh]">
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <div>
+            <h2 className="font-display font-bold text-sm font-mono">{title}</h2>
+            <div className="text-[11px] text-slate-500">
+              {new TextEncoder().encode(text).length} bytes · BLOB Viewer / Editor
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="flex p-0.5 bg-slate-200/70 dark:bg-slate-800 rounded">
+              <button
+                type="button"
+                onClick={() => setMode('TEXT')}
+                className={`px-2.5 py-1 rounded ${mode === 'TEXT' ? 'bg-white dark:bg-slate-950 font-semibold' : ''}`}
+              >
+                Texto
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('HEX')}
+                className={`px-2.5 py-1 rounded ${mode === 'HEX' ? 'bg-white dark:bg-slate-950 font-semibold' : ''}`}
+              >
+                Hex Dump
+              </button>
+            </div>
+            <button type="button" onClick={onClose} aria-label="Fechar visualizador BLOB" className="p-1 text-slate-400 hover:text-slate-700">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+        <div className="p-4 flex-1 overflow-auto">
+          {mode === 'TEXT' ? (
+            <textarea
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              readOnly={!onSave}
+              rows={12}
+              className="w-full p-3 font-mono text-xs border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
+            />
+          ) : (
+            <pre className="p-3 font-mono text-[11px] bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded overflow-x-auto">
+              {toHexDump(text)}
+            </pre>
+          )}
+        </div>
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2">
+          <button type="button" onClick={onClose} className="px-3 py-1.5 border border-slate-200 dark:border-slate-700 rounded">
+            Fechar
+          </button>
+          {onSave && (
+            <button
+              type="button"
+              onClick={() => {
+                onSave(text);
+                onClose();
+              }}
+              className="px-4 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded flex items-center gap-1"
+            >
+              <Save className="w-3.5 h-3.5" /> Salvar BLOB
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// --- 4. DESKTOP PACKAGING (ELECTRON) MODAL ---
+export const DesktopInfoModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+  return (
+    <div role="dialog" aria-modal="true" aria-label="Projeto Desktop Electron" className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+      <div className="w-full max-w-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden text-xs">
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Laptop className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+            <h2 className="font-display font-bold text-sm">Projeto Desktop Nativo (Electron + Express + Firebird Engine)</h2>
+          </div>
+          <button type="button" onClick={onClose} aria-label="Fechar modal desktop" className="p-1 text-slate-400 hover:text-slate-700">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="p-4 space-y-3 leading-relaxed text-slate-700 dark:text-slate-300">
+          <p>
+            Este projeto inclui a estrutura completa para execução tanto no navegador quanto como aplicativo desktop nativo Windows, Linux e macOS via <strong>Electron</strong> (arquivos <code className="font-mono">electron/main.cjs</code> e <code className="font-mono">electron/preload.cjs</code>) com persistência local de arquivos de banco de dados em disco (<code className="font-mono">/data/workspace.json</code>).
+          </p>
+          <div className="p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded font-mono text-[11px] space-y-1">
+            <div className="flex items-center gap-1.5 text-slate-500 mb-1">
+              <Terminal className="w-3.5 h-3.5" /> Comandos para empacotar como executável desktop (.exe / .AppImage / .dmg):
+            </div>
+            <div>npm install</div>
+            <div>npm install -D electron electron-builder</div>
+            <div>npm run build &amp;&amp; npx electron electron/main.cjs</div>
+          </div>
+          <p className="text-slate-500">
+            Todas as alterações feitas nos bancos de dados, tabelas, triggers, procedures e histórico SQL são sincronizadas automaticamente com o servidor local.
+          </p>
+        </div>
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex justify-end">
+          <button type="button" onClick={onClose} className="px-4 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded">
+            Entendido
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

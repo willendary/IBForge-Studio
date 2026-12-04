@@ -1,0 +1,6 @@
+{
+  "name": "IBForge Studio",
+  "description": "IDE desktop completa para bancos de dados Firebird e InterBase com todos os recursos do IBExpert: SQL Editor, Depurador PSQL, Designer ER, Comparador, IBEBlock, Extrator DDL, gbak, gstat e Monitoramento.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

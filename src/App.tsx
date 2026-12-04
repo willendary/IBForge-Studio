@@ -1,0 +1,1056 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  X,
+  Terminal,
+  Table2,
+  Network,
+  GitCompare,
+  FileCode2,
+  Blocks,
+  Download,
+  HardDrive,
+  Search,
+  LayoutGrid,
+  Cpu,
+} from 'lucide-react';
+import {
+  FirebirdDatabase,
+  IsolationLevel,
+  QueryResult,
+  SqlHistoryItem,
+  TraceEvent,
+  TransactionState,
+} from './engine/types';
+import { createInitialDatabases } from './engine/seedData';
+import { executeSql } from './engine/sqlEngine';
+import { MenuBar, IdeToolAction } from './components/MenuBar';
+import { DatabaseExplorer, ObjectCategory } from './components/DatabaseExplorer';
+import { SqlEditorTab } from './components/SqlEditorTab';
+import { TableEditorTab } from './components/TableEditorTab';
+import { ObjectEditorTab } from './components/ObjectEditorTab';
+import { DatabaseDesignerTab } from './components/DatabaseDesignerTab';
+import { QueryBuilderTab } from './components/QueryBuilderTab';
+import { ScriptExecutiveTab } from './components/ScriptExecutiveTab';
+import { IbeBlockTab } from './components/IbeBlockTab';
+import { DatabaseComparerTab } from './components/DatabaseComparerTab';
+import { ExtractMetadataTab } from './components/ExtractMetadataTab';
+import { ServicesTab, ServiceSubView } from './components/ServicesTab';
+import { MetadataSearchTab } from './components/MetadataSearchTab';
+import {
+  BlobViewerModal,
+  CreateObjectModal,
+  DesktopInfoModal,
+  RegisterDbModal,
+} from './components/Modals';
+
+type WorkspaceTab =
+  | { id: string; kind: 'SQL'; title: string; dbId: string; sql: string; result: QueryResult | null }
+  | { id: string; kind: 'TABLE'; title: string; dbId: string; tableName: string }
+  | { id: string; kind: 'OBJECT'; title: string; dbId: string; category: ObjectCategory; objectName: string }
+  | { id: string; kind: 'DESIGNER'; title: string; dbId: string }
+  | { id: string; kind: 'QUERY_BUILDER'; title: string; dbId: string }
+  | { id: string; kind: 'SCRIPT_EXEC'; title: string; dbId: string; initialScript?: string }
+  | { id: string; kind: 'IBEBLOCK'; title: string; dbId: string }
+  | { id: string; kind: 'COMPARER'; title: string; initialMode: 'SCHEMA' | 'DATA' }
+  | { id: string; kind: 'EXTRACT'; title: string; dbId: string }
+  | { id: string; kind: 'SERVICES'; title: string; dbId: string; initialView: ServiceSubView }
+  | { id: string; kind: 'SEARCH'; title: string; dbId: string };
+
+const INITIAL_SQL = `SELECT
+  c.ID,
+  c.NOME,
+  c.CIDADE,
+  c.UF,
+  COUNT(p.ID) AS QTD_PEDIDOS,
+  COALESCE(SUM(p.VALOR_TOTAL), 0) AS TOTAL_COMPRAS
+FROM CLIENTES c
+LEFT JOIN PEDIDOS p ON p.CLIENTE_ID = c.ID
+WHERE c.ATIVO = 'S'
+GROUP BY c.ID, c.NOME, c.CIDADE, c.UF
+ORDER BY TOTAL_COMPRAS DESC;`;
+
+const STORAGE_KEY = 'ibforge_studio_workspace_v1';
+
+function nowClock(): string {
+  return new Date().toTimeString().slice(0, 8);
+}
+
+export default function App() {
+  const [darkMode, setDarkMode] = useState(false);
+  const [databases, setDatabases] = useState<FirebirdDatabase[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed.databases) && parsed.databases.length > 0) {
+          return parsed.databases;
+        }
+      }
+    } catch {
+      // fallback to deterministic seed data
+    }
+    return createInitialDatabases();
+  });
+
+  const [activeDbId, setActiveDbId] = useState<string>(() => databases[0]?.id || 'db-prod');
+
+  const [tabs, setTabs] = useState<WorkspaceTab[]>(() => {
+    const initialDb = databases[0];
+    const initialResult = initialDb ? executeSql(initialDb, INITIAL_SQL) : null;
+    return [
+      {
+        id: 'tab-sql-1',
+        kind: 'SQL',
+        title: `SQL Editor (${initialDb?.alias || 'ERP_PRODUCAO.FDB'})`,
+        dbId: initialDb?.id || 'db-prod',
+        sql: INITIAL_SQL,
+        result: initialResult,
+      },
+    ];
+  });
+  const [activeTabId, setActiveTabId] = useState<string>('tab-sql-1');
+
+  const [sqlHistory, setSqlHistory] = useState<SqlHistoryItem[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed.sqlHistory)) return parsed.sqlHistory;
+      }
+    } catch {
+      // ignore
+    }
+    return [
+      {
+        id: 'hist-init',
+        databaseAlias: 'ERP_PRODUCAO.FDB',
+        sql: INITIAL_SQL,
+        executedAt: nowClock(),
+        durationMs: 1.4,
+        rowsAffected: 5,
+        success: true,
+      },
+    ];
+  });
+
+  const [traceEvents, setTraceEvents] = useState<TraceEvent[]>([
+    {
+      id: 'tr-init',
+      timestamp: nowClock(),
+      databaseAlias: 'ERP_PRODUCAO.FDB',
+      user: 'SYSDBA',
+      txId: 14842,
+      eventType: 'STATEMENT_EXECUTE',
+      sql: 'SELECT c.ID, c.NOME, COUNT(p.ID) ... FROM CLIENTES c LEFT JOIN PEDIDOS p ...',
+      durationMs: 1.4,
+      rowsAffected: 5,
+    },
+  ]);
+
+  const [txMap, setTxMap] = useState<Record<string, TransactionState>>({
+    'db-prod': {
+      active: true,
+      txId: 14842,
+      isolation: 'READ COMMITTED',
+      autoCommit: false,
+      pendingOps: 0,
+    },
+    'db-homolog': {
+      active: true,
+      txId: 4115,
+      isolation: 'READ COMMITTED',
+      autoCommit: false,
+      pendingOps: 0,
+    },
+  });
+
+  // Modals state
+  const [showRegisterDb, setShowRegisterDb] = useState(false);
+  const [showDesktopInfo, setShowDesktopInfo] = useState(false);
+  const [createObjModal, setCreateObjModal] = useState<{ dbId: string; category: ObjectCategory } | null>(null);
+  const [blobModal, setBlobModal] = useState<{
+    title: string;
+    value: string;
+    onSave?: (next: string) => void;
+  } | null>(null);
+
+  const hydratedRef = useRef(false);
+
+  // Sync theme class on <html>
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+  }, [darkMode]);
+
+  // Load persisted workspace from Express backend if available
+  useEffect(() => {
+    fetch('/api/workspace')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && Array.isArray(data.databases) && data.databases.length > 0) {
+          setDatabases(data.databases);
+          if (Array.isArray(data.sqlHistory)) setSqlHistory(data.sqlHistory);
+        }
+      })
+      .catch(() => {
+        // Offline / localStorage fallback works seamlessly
+      })
+      .finally(() => {
+        hydratedRef.current = true;
+      });
+  }, []);
+
+  // Persist changes to localStorage and Express backend
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ databases, sqlHistory: sqlHistory.slice(0, 60) })
+      );
+    } catch {
+      // quota ignore
+    }
+    if (!hydratedRef.current) return;
+    const timer = setTimeout(() => {
+      fetch('/api/workspace', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ databases, sqlHistory: sqlHistory.slice(0, 60) }),
+      }).catch(() => {
+        // ignore network errors in offline mode
+      });
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [databases, sqlHistory]);
+
+  const activeDb = databases.find((d) => d.id === activeDbId) || databases[0];
+
+  const getTxState = (dbId: string): TransactionState => {
+    return (
+      txMap[dbId] || {
+        active: true,
+        txId: 1001,
+        isolation: 'READ COMMITTED',
+        autoCommit: false,
+        pendingOps: 0,
+      }
+    );
+  };
+
+  const pushTrace = useCallback(
+    (
+      dbAlias: string,
+      txId: number,
+      eventType: TraceEvent['eventType'],
+      sql: string,
+      durationMs = 0.5,
+      rowsAffected = 0
+    ) => {
+      setTraceEvents((prev) => [
+        {
+          id: `tr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: nowClock(),
+          databaseAlias: dbAlias,
+          user: 'SYSDBA',
+          txId,
+          eventType,
+          sql: sql.replace(/\s+/g, ' ').trim(),
+          durationMs,
+          rowsAffected,
+        },
+        ...prev.slice(0, 149),
+      ]);
+    },
+    []
+  );
+
+  const openOrFocusTab = useCallback((tab: WorkspaceTab) => {
+    setTabs((prev) => {
+      const existing = prev.find((t) => t.id === tab.id);
+      if (existing) return prev;
+      return [...prev, tab];
+    });
+    setActiveTabId(tab.id);
+  }, []);
+
+  const closeTab = (tabId: string) => {
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tabId);
+      const next = prev.filter((t) => t.id !== tabId);
+      if (activeTabId === tabId) {
+        const fallback = next[Math.max(0, idx - 1)];
+        setActiveTabId(fallback ? fallback.id : '');
+      }
+      return next;
+    });
+  };
+
+  // Mutate a database with transaction snapshot awareness
+  const updateDatabase = useCallback(
+    (
+      dbId: string,
+      updater: (db: FirebirdDatabase) => FirebirdDatabase,
+      traceMsg: string,
+      respectTransaction = false
+    ) => {
+      const current = databases.find((d) => d.id === dbId);
+      if (!current) return;
+      const tx = getTxState(dbId);
+
+      if (respectTransaction && !tx.autoCommit) {
+        setTxMap((prev) => {
+          const curTx = prev[dbId] || tx;
+          return {
+            ...prev,
+            [dbId]: {
+              ...curTx,
+              pendingOps: curTx.pendingOps + 1,
+              snapshot: curTx.snapshot || JSON.parse(JSON.stringify(current)),
+            },
+          };
+        });
+      }
+
+      setDatabases((prev) => prev.map((d) => (d.id === dbId ? updater(d) : d)));
+      pushTrace(current.alias, tx.txId, 'DDL_CHANGE', traceMsg, 1.1, 1);
+    },
+    [databases, txMap, pushTrace]
+  );
+
+  const handleCommit = (dbId: string, retaining = false) => {
+    const db = databases.find((d) => d.id === dbId);
+    const tx = getTxState(dbId);
+    setTxMap((prev) => ({
+      ...prev,
+      [dbId]: {
+        ...tx,
+        txId: retaining ? tx.txId : tx.txId + 1,
+        pendingOps: 0,
+        snapshot: undefined,
+      },
+    }));
+    if (db) {
+      pushTrace(
+        db.alias,
+        tx.txId,
+        'TRANSACTION_COMMIT',
+        retaining ? 'COMMIT RETAINING' : `COMMIT WORK (${tx.pendingOps} operação(ões) confirmada(s))`
+      );
+    }
+  };
+
+  const handleRollback = (dbId: string, retaining = false) => {
+    const db = databases.find((d) => d.id === dbId);
+    const tx = getTxState(dbId);
+    if (tx.snapshot) {
+      const restored = tx.snapshot;
+      setDatabases((prev) => prev.map((d) => (d.id === dbId ? restored : d)));
+    }
+    setTxMap((prev) => ({
+      ...prev,
+      [dbId]: {
+        ...tx,
+        txId: retaining ? tx.txId : tx.txId + 1,
+        pendingOps: 0,
+        snapshot: undefined,
+      },
+    }));
+    if (db) {
+      pushTrace(
+        db.alias,
+        tx.txId,
+        'TRANSACTION_ROLLBACK',
+        `ROLLBACK WORK (${tx.pendingOps} alteração(ões) desfeita(s))`
+      );
+    }
+  };
+
+  const handleExecuteSqlInTab = (tabId: string, dbId: string, sql: string, prepareOnly = false) => {
+    const db = databases.find((d) => d.id === dbId);
+    if (!db) return;
+    const tx = getTxState(dbId);
+    const res = executeSql(db, sql);
+
+    setTabs((prev) =>
+      prev.map((t) => (t.id === tabId && t.kind === 'SQL' ? { ...t, sql, result: res } : t))
+    );
+
+    if (!prepareOnly) {
+      setSqlHistory((prev) => [
+        {
+          id: `h-${Date.now()}`,
+          databaseAlias: db.alias,
+          sql,
+          executedAt: nowClock(),
+          durationMs: res.durationMs,
+          rowsAffected: res.rowsAffected,
+          success: res.success,
+          error: res.error,
+        },
+        ...prev.slice(0, 59),
+      ]);
+
+      pushTrace(
+        db.alias,
+        tx.txId,
+        res.success ? 'STATEMENT_EXECUTE' : 'ERROR',
+        sql,
+        res.durationMs,
+        res.rowsAffected
+      );
+
+      if (res.success && res.mutatedDatabase) {
+        const mutated = res.mutatedDatabase;
+        if (!tx.autoCommit) {
+          setTxMap((prev) => {
+            const curTx = prev[dbId] || tx;
+            return {
+              ...prev,
+              [dbId]: {
+                ...curTx,
+                pendingOps: curTx.pendingOps + 1,
+                snapshot: curTx.snapshot || JSON.parse(JSON.stringify(db)),
+              },
+            };
+          });
+        }
+        setDatabases((prev) => prev.map((d) => (d.id === dbId ? mutated : d)));
+      }
+    }
+  };
+
+  const openNewSqlTab = useCallback(
+    (dbId: string, initialSql = '', autoRun = false) => {
+      const db = databases.find((d) => d.id === dbId) || activeDb;
+      const count = tabs.filter((t) => t.kind === 'SQL').length + 1;
+      const id = `tab-sql-${Date.now()}`;
+      const result = autoRun && initialSql ? executeSql(db, initialSql) : null;
+      openOrFocusTab({
+        id,
+        kind: 'SQL',
+        title: `SQL #${count} (${db.alias})`,
+        dbId: db.id,
+        sql: initialSql || `SELECT FIRST 50 * FROM ${db.tables[0]?.name || 'RDB$RELATIONS'};`,
+        result,
+      });
+    },
+    [databases, activeDb, tabs, openOrFocusTab]
+  );
+
+  const handleOpenObject = useCallback(
+    (dbId: string, category: ObjectCategory, objectName: string) => {
+      setActiveDbId(dbId);
+      if (category === 'TABLE') {
+        openOrFocusTab({
+          id: `tbl-${dbId}-${objectName}`,
+          kind: 'TABLE',
+          title: objectName,
+          dbId,
+          tableName: objectName,
+        });
+      } else {
+        openOrFocusTab({
+          id: `obj-${dbId}-${category}-${objectName}`,
+          kind: 'OBJECT',
+          title: objectName,
+          dbId,
+          category,
+          objectName,
+        });
+      }
+    },
+    [openOrFocusTab]
+  );
+
+  const handleToolAction = useCallback(
+    (action: IdeToolAction) => {
+      const db = activeDb;
+      switch (action) {
+        case 'new-sql':
+          openNewSqlTab(db.id);
+          break;
+        case 'query-builder':
+          openOrFocusTab({
+            id: `qb-${db.id}`,
+            kind: 'QUERY_BUILDER',
+            title: `Query Builder (${db.alias})`,
+            dbId: db.id,
+          });
+          break;
+        case 'script-executive':
+          openOrFocusTab({
+            id: `script-${db.id}`,
+            kind: 'SCRIPT_EXEC',
+            title: `Script Executive (${db.alias})`,
+            dbId: db.id,
+          });
+          break;
+        case 'er-designer':
+          openOrFocusTab({
+            id: `er-${db.id}`,
+            kind: 'DESIGNER',
+            title: `Diagrama ER (${db.alias})`,
+            dbId: db.id,
+          });
+          break;
+        case 'db-comparer':
+          openOrFocusTab({
+            id: 'comparer-schema',
+            kind: 'COMPARER',
+            title: 'Comparar Bancos',
+            initialMode: 'SCHEMA',
+          });
+          break;
+        case 'data-comparer':
+          openOrFocusTab({
+            id: 'comparer-data',
+            kind: 'COMPARER',
+            title: 'Comparar Dados',
+            initialMode: 'DATA',
+          });
+          break;
+        case 'extract-metadata':
+          openOrFocusTab({
+            id: `extract-${db.id}`,
+            kind: 'EXTRACT',
+            title: `Extrair Metadados (${db.alias})`,
+            dbId: db.id,
+          });
+          break;
+        case 'ibeblock':
+          openOrFocusTab({
+            id: `ibeblock-${db.id}`,
+            kind: 'IBEBLOCK',
+            title: `IBEBlock (${db.alias})`,
+            dbId: db.id,
+          });
+          break;
+        case 'backup-restore':
+          openOrFocusTab({
+            id: `svc-backup-${db.id}`,
+            kind: 'SERVICES',
+            title: 'Backup & Restore (gbak)',
+            dbId: db.id,
+            initialView: 'BACKUP',
+          });
+          break;
+        case 'db-statistics':
+          openOrFocusTab({
+            id: `svc-stats-${db.id}`,
+            kind: 'SERVICES',
+            title: 'Estatísticas (gstat)',
+            dbId: db.id,
+            initialView: 'STATS',
+          });
+          break;
+        case 'validation-sweep':
+          openOrFocusTab({
+            id: `svc-gfix-${db.id}`,
+            kind: 'SERVICES',
+            title: 'Validação & Sweep (gfix)',
+            dbId: db.id,
+            initialView: 'GFIX',
+          });
+          break;
+        case 'grant-manager':
+          openOrFocusTab({
+            id: `svc-grants-${db.id}`,
+            kind: 'SERVICES',
+            title: 'Usuários & Grants',
+            dbId: db.id,
+            initialView: 'GRANTS',
+          });
+          break;
+        case 'data-pump':
+          openOrFocusTab({
+            id: `svc-pump-${db.id}`,
+            kind: 'SERVICES',
+            title: 'Data Pump & Export',
+            dbId: db.id,
+            initialView: 'PUMP',
+          });
+          break;
+        case 'trace-monitor':
+          openOrFocusTab({
+            id: `svc-trace-${db.id}`,
+            kind: 'SERVICES',
+            title: 'Monitor SQL & Trace',
+            dbId: db.id,
+            initialView: 'TRACE',
+          });
+          break;
+        case 'search-metadata':
+          openOrFocusTab({
+            id: `search-${db.id}`,
+            kind: 'SEARCH',
+            title: `Pesquisar (${db.alias})`,
+            dbId: db.id,
+          });
+          break;
+        case 'register-db':
+          setShowRegisterDb(true);
+          break;
+        case 'create-table':
+          setCreateObjModal({ dbId: db.id, category: 'TABLE' });
+          break;
+        case 'desktop-export':
+          setShowDesktopInfo(true);
+          break;
+      }
+    },
+    [activeDb, openNewSqlTab, openOrFocusTab]
+  );
+
+  // Global IDE keyboard shortcuts (F12 -> SQL Editor, Ctrl+Shift+M -> Extract Metadata, Ctrl+Shift+F -> Search)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'F12' && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        handleToolAction('new-sql');
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        handleToolAction('extract-metadata');
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        handleToolAction('search-metadata');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleToolAction]);
+
+  const handleCreateObjectSubmit = (dbId: string, category: ObjectCategory, name: string, extra?: string) => {
+    updateDatabase(
+      dbId,
+      (prev) => {
+        const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
+        if (category === 'TABLE' && !next.tables.some((t) => t.name === name)) {
+          next.tables.push({
+            name,
+            columns: [
+              { name: 'ID', domain: 'DM_ID', dataType: 'INTEGER', notNull: true, primaryKey: true },
+              { name: 'DESCRICAO', dataType: 'VARCHAR(120)', notNull: true },
+            ],
+            constraints: [{ name: `PK_${name}`, type: 'PRIMARY KEY', columns: ['ID'] }],
+            indices: [
+              { name: `PK_${name}`, tableName: name, columns: ['ID'], unique: true, descending: false, active: true, selectivity: 1 },
+            ],
+            rows: [],
+          });
+          next.diagramPositions[name] = { x: 100 + next.tables.length * 40, y: 120 + next.tables.length * 30 };
+        } else if (category === 'DOMAIN' && !next.domains.some((d) => d.name === name)) {
+          next.domains.push({ name, dataType: extra || 'VARCHAR(100)', notNull: false });
+        } else if (category === 'GENERATOR' && !next.generators.some((g) => g.name === name)) {
+          next.generators.push({ name, value: 0, increment: 1 });
+        } else if (category === 'EXCEPTION' && !next.exceptions.some((e) => e.name === name)) {
+          next.exceptions.push({ name, message: extra || 'Erro de validação.' });
+        } else if (category === 'VIEW' && !next.views.some((v) => v.name === name)) {
+          next.views.push({
+            name,
+            columns: ['ID'],
+            sql: `SELECT ID FROM ${next.tables[0]?.name || 'RDB$DATABASE'}`,
+          });
+        } else if (category === 'PROCEDURE' && !next.procedures.some((p) => p.name === name)) {
+          next.procedures.push({
+            name,
+            params: [
+              { name: 'P_ID', dataType: 'INTEGER', direction: 'IN', defaultValue: '1' },
+              { name: 'O_RESULTADO', dataType: 'VARCHAR(100)', direction: 'OUT' },
+            ],
+            body: `BEGIN\n  O_RESULTADO = 'OK #' || P_ID;\n  SUSPEND;\nEND`,
+          });
+        } else if (category === 'TRIGGER' && !next.triggers.some((t) => t.name === name)) {
+          next.triggers.push({
+            name,
+            tableName: next.tables[0]?.name,
+            active: true,
+            timing: 'BEFORE',
+            events: ['INSERT'],
+            position: 0,
+            body: `BEGIN\n  /* Lógica da trigger */\nEND`,
+          });
+        } else if (category === 'FUNCTION' && !next.functions.some((f) => f.name === name)) {
+          next.functions.push({
+            name,
+            kind: 'PSQL',
+            params: [{ name: 'P_VAL', dataType: 'NUMERIC(15,2)', direction: 'IN' }],
+            returnType: 'NUMERIC(15,2)',
+            body: `BEGIN\n  RETURN COALESCE(P_VAL, 0);\nEND`,
+          });
+        } else if (category === 'PACKAGE' && !next.packages.some((p) => p.name === name)) {
+          next.packages.push({
+            name,
+            header: `CREATE OR ALTER PACKAGE ${name}\nAS\nBEGIN\n  FUNCTION PING RETURNS INTEGER;\nEND`,
+            body: `RECREATE PACKAGE BODY ${name}\nAS\nBEGIN\n  FUNCTION PING RETURNS INTEGER\n  AS\n  BEGIN\n    RETURN 1;\n  END\nEND`,
+          });
+        } else if (category === 'ROLE' && !next.roles.some((r) => r.name === name)) {
+          next.roles.push({ name, owner: next.username });
+        }
+        return next;
+      },
+      `CREATE ${category} ${name};`
+    );
+    handleOpenObject(dbId, category, name);
+  };
+
+  const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
+  const activeTx = getTxState(activeDb.id);
+
+  const tabIcon = (kind: WorkspaceTab['kind']) => {
+    switch (kind) {
+      case 'SQL':
+        return <Terminal className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />;
+      case 'TABLE':
+        return <Table2 className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />;
+      case 'DESIGNER':
+        return <Network className="w-3.5 h-3.5 text-slate-500" />;
+      case 'COMPARER':
+        return <GitCompare className="w-3.5 h-3.5 text-slate-500" />;
+      case 'SCRIPT_EXEC':
+        return <FileCode2 className="w-3.5 h-3.5 text-slate-500" />;
+      case 'IBEBLOCK':
+        return <Blocks className="w-3.5 h-3.5 text-slate-500" />;
+      case 'EXTRACT':
+        return <Download className="w-3.5 h-3.5 text-slate-500" />;
+      case 'SERVICES':
+        return <HardDrive className="w-3.5 h-3.5 text-slate-500" />;
+      case 'SEARCH':
+        return <Search className="w-3.5 h-3.5 text-slate-500" />;
+      case 'QUERY_BUILDER':
+        return <LayoutGrid className="w-3.5 h-3.5 text-slate-500" />;
+      default:
+        return <Cpu className="w-3.5 h-3.5 text-slate-500" />;
+    }
+  };
+
+  return (
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+      {/* Desktop Menu Bar + Quick Tool Strip */}
+      <MenuBar
+        darkMode={darkMode}
+        onToggleTheme={() => setDarkMode((d) => !d)}
+        onAction={handleToolAction}
+        activeDbAlias={activeDb.alias}
+      />
+
+      {/* Main Split Workspace */}
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        {/* Left Sidebar: Database Explorer */}
+        <DatabaseExplorer
+          databases={databases}
+          activeDbId={activeDb.id}
+          onSelectDb={setActiveDbId}
+          onToggleConnect={(dbId) =>
+            setDatabases((prev) =>
+              prev.map((d) => (d.id === dbId ? { ...d, connected: !d.connected } : d))
+            )
+          }
+          onOpenObject={handleOpenObject}
+          onOpenSystemQuery={(dbId, sysTable) =>
+            openNewSqlTab(dbId, `SELECT * FROM ${sysTable};`, true)
+          }
+          onCreateObject={(dbId, category) => setCreateObjModal({ dbId, category })}
+          onRegisterDb={() => setShowRegisterDb(true)}
+        />
+
+        {/* Center MDI Tabbed Workspace */}
+        <main className="flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-white dark:bg-slate-950">
+          {/* MDI Tab Bar */}
+          <div
+            role="tablist"
+            aria-label="Janelas abertas na área de trabalho"
+            className="h-9 px-2 flex items-center gap-0.5 bg-slate-100 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 overflow-x-auto shrink-0"
+          >
+            {tabs.map((tab) => {
+              const isSelected = activeTab?.id === tab.id;
+              return (
+                <div
+                  key={tab.id}
+                  className={`group flex items-center gap-1.5 pl-3 pr-1.5 h-full text-xs border-r border-slate-200 dark:border-slate-800 transition-colors shrink-0 ${
+                    isSelected
+                      ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-semibold border-t-2 border-t-blue-700 dark:border-t-blue-400'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-slate-800/60'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    onClick={() => setActiveTabId(tab.id)}
+                    className="flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <span aria-hidden="true">{tabIcon(tab.kind)}</span>
+                    <span className="max-w-[190px] truncate">{tab.title}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => closeTab(tab.id)}
+                    aria-label={`Fechar aba ${tab.title}`}
+                    className="p-0.5 rounded text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Active Workspace Tab Body */}
+          <div className="flex-1 min-h-0 overflow-hidden">
+            {!activeTab ? (
+              <div className="h-full flex flex-col items-center justify-center p-8 text-center space-y-3">
+                <h1 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100">
+                  IBForge Studio — Área de Trabalho Firebird
+                </h1>
+                <p className="text-xs text-slate-500 max-w-md">
+                  Selecione qualquer objeto no Database Explorer à esquerda ou abra uma ferramenta na barra superior (Editor SQL F12, Diagrama ER, Comparador, IBEBlock ou Serviços gbak/gstat).
+                </p>
+                <button
+                  type="button"
+                  onClick={() => openNewSqlTab(activeDb.id)}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded"
+                >
+                  Abrir Editor SQL (F12)
+                </button>
+              </div>
+            ) : activeTab.kind === 'SQL' ? (
+              (() => {
+                const tabDb = databases.find((d) => d.id === activeTab.dbId) || activeDb;
+                const tabTx = getTxState(tabDb.id);
+                return (
+                  <SqlEditorTab
+                    db={tabDb}
+                    sql={activeTab.sql}
+                    onChangeSql={(nextSql) =>
+                      setTabs((prev) =>
+                        prev.map((t) =>
+                          t.id === activeTab.id && t.kind === 'SQL' ? { ...t, sql: nextSql } : t
+                        )
+                      )
+                    }
+                    result={activeTab.result}
+                    txState={tabTx}
+                    history={sqlHistory}
+                    onExecute={(s) => handleExecuteSqlInTab(activeTab.id, tabDb.id, s, false)}
+                    onPrepareOnly={(s) => handleExecuteSqlInTab(activeTab.id, tabDb.id, s, true)}
+                    onCommit={(ret) => handleCommit(tabDb.id, ret)}
+                    onRollback={(ret) => handleRollback(tabDb.id, ret)}
+                    onToggleAutoCommit={() =>
+                      setTxMap((prev) => ({
+                        ...prev,
+                        [tabDb.id]: { ...tabTx, autoCommit: !tabTx.autoCommit },
+                      }))
+                    }
+                    onChangeIsolation={(iso: IsolationLevel) =>
+                      setTxMap((prev) => ({
+                        ...prev,
+                        [tabDb.id]: { ...tabTx, isolation: iso },
+                      }))
+                    }
+                    onOpenBlob={(title, value) => setBlobModal({ title, value })}
+                  />
+                );
+              })()
+            ) : activeTab.kind === 'TABLE' ? (
+              (() => {
+                const tabDb = databases.find((d) => d.id === activeTab.dbId) || activeDb;
+                const tbl = tabDb.tables.find((t) => t.name === activeTab.tableName);
+                if (!tbl) return <div className="p-6 text-xs text-slate-500">Tabela removida.</div>;
+                return (
+                  <TableEditorTab
+                    db={tabDb}
+                    table={tbl}
+                    onUpdateDb={(fn, msg) => updateDatabase(tabDb.id, fn, msg, true)}
+                    onOpenInSql={(sql) => openNewSqlTab(tabDb.id, sql, true)}
+                    onOpenBlob={(title, value, onSave) => setBlobModal({ title, value, onSave })}
+                  />
+                );
+              })()
+            ) : activeTab.kind === 'OBJECT' ? (
+              (() => {
+                const tabDb = databases.find((d) => d.id === activeTab.dbId) || activeDb;
+                return (
+                  <ObjectEditorTab
+                    key={`${tabDb.id}-${activeTab.category}-${activeTab.objectName}`}
+                    db={tabDb}
+                    category={activeTab.category}
+                    objectName={activeTab.objectName}
+                    onUpdateDb={(fn, msg) => updateDatabase(tabDb.id, fn, msg, false)}
+                    onOpenInSql={(sql) => openNewSqlTab(tabDb.id, sql, true)}
+                  />
+                );
+              })()
+            ) : activeTab.kind === 'DESIGNER' ? (
+              (() => {
+                const tabDb = databases.find((d) => d.id === activeTab.dbId) || activeDb;
+                return (
+                  <DatabaseDesignerTab
+                    db={tabDb}
+                    onUpdatePositions={(positions) =>
+                      setDatabases((prev) =>
+                        prev.map((d) => (d.id === tabDb.id ? { ...d, diagramPositions: positions } : d))
+                      )
+                    }
+                    onOpenTable={(tName) => handleOpenObject(tabDb.id, 'TABLE', tName)}
+                  />
+                );
+              })()
+            ) : activeTab.kind === 'QUERY_BUILDER' ? (
+              (() => {
+                const tabDb = databases.find((d) => d.id === activeTab.dbId) || activeDb;
+                return (
+                  <QueryBuilderTab
+                    db={tabDb}
+                    onOpenInSql={(sql) => openNewSqlTab(tabDb.id, sql, true)}
+                  />
+                );
+              })()
+            ) : activeTab.kind === 'SCRIPT_EXEC' ? (
+              (() => {
+                const tabDb = databases.find((d) => d.id === activeTab.dbId) || activeDb;
+                return (
+                  <ScriptExecutiveTab
+                    key={`${activeTab.id}-${activeTab.initialScript?.length || 0}`}
+                    db={tabDb}
+                    initialScript={activeTab.initialScript}
+                    onApplyDb={(nextDb, msg) =>
+                      updateDatabase(tabDb.id, () => nextDb, msg, false)
+                    }
+                  />
+                );
+              })()
+            ) : activeTab.kind === 'IBEBLOCK' ? (
+              (() => {
+                const tabDb = databases.find((d) => d.id === activeTab.dbId) || activeDb;
+                return (
+                  <IbeBlockTab
+                    db={tabDb}
+                    onApplyDb={(nextDb, msg) =>
+                      updateDatabase(tabDb.id, () => nextDb, msg, false)
+                    }
+                  />
+                );
+              })()
+            ) : activeTab.kind === 'COMPARER' ? (
+              <DatabaseComparerTab
+                databases={databases}
+                initialMode={activeTab.initialMode}
+                onApplyToTarget={(targetDbId, nextDb, msg) =>
+                  updateDatabase(targetDbId, () => nextDb, msg, false)
+                }
+                onSendToScriptExecutive={(dbId, script) => {
+                  const targetDb = databases.find((d) => d.id === dbId) || activeDb;
+                  const id = `script-sync-${Date.now()}`;
+                  openOrFocusTab({
+                    id,
+                    kind: 'SCRIPT_EXEC',
+                    title: `Sync (${targetDb.alias})`,
+                    dbId: targetDb.id,
+                    initialScript: script,
+                  });
+                }}
+              />
+            ) : activeTab.kind === 'EXTRACT' ? (
+              (() => {
+                const tabDb = databases.find((d) => d.id === activeTab.dbId) || activeDb;
+                return (
+                  <ExtractMetadataTab
+                    db={tabDb}
+                    onSendToScriptExecutive={(script) =>
+                      openOrFocusTab({
+                        id: `script-extract-${Date.now()}`,
+                        kind: 'SCRIPT_EXEC',
+                        title: `DDL (${tabDb.alias})`,
+                        dbId: tabDb.id,
+                        initialScript: script,
+                      })
+                    }
+                  />
+                );
+              })()
+            ) : activeTab.kind === 'SERVICES' ? (
+              (() => {
+                const tabDb = databases.find((d) => d.id === activeTab.dbId) || activeDb;
+                return (
+                  <ServicesTab
+                    key={activeTab.id}
+                    databases={databases}
+                    activeDb={tabDb}
+                    initialView={activeTab.initialView}
+                    traceEvents={traceEvents}
+                    onClearTrace={() => setTraceEvents([])}
+                    onUpdateDb={(dbId, fn, msg) => updateDatabase(dbId, fn, msg, false)}
+                    onRestoreDatabase={(restoredDb) => {
+                      setDatabases((prev) => [...prev, restoredDb]);
+                      setActiveDbId(restoredDb.id);
+                    }}
+                  />
+                );
+              })()
+            ) : (
+              (() => {
+                const tabDb = databases.find((d) => d.id === activeTab.dbId) || activeDb;
+                return (
+                  <MetadataSearchTab
+                    db={tabDb}
+                    onJumpToObject={(cat, name) => handleOpenObject(tabDb.id, cat, name)}
+                  />
+                );
+              })()
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* Minimal Actionable Footer (Real active DB & transaction controls only) */}
+      <footer className="h-7 px-3 bg-slate-50 dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400 shrink-0">
+        <div className="flex items-center gap-3 font-mono truncate">
+          <span className="font-semibold text-slate-800 dark:text-slate-200">{activeDb.alias}</span>
+          <span>Dialect {activeDb.dialect} · {activeDb.charset} · ODS {activeDb.odsVersion}</span>
+          <span className="hidden md:inline">Usuário: {activeDb.username}</span>
+        </div>
+        <div className="flex items-center gap-3 shrink-0">
+          {activeTx.pendingOps > 0 ? (
+            <span className="text-amber-700 dark:text-amber-400 font-medium">
+              {activeTx.pendingOps} alteração(ões) pendente(s) na transação #{activeTx.txId}
+            </span>
+          ) : (
+            <span className="font-mono">Tx #{activeTx.txId} · {activeTx.autoCommit ? 'Auto-Commit' : 'Transação Explícita'}</span>
+          )}
+        </div>
+      </footer>
+
+      {/* Modals */}
+      {showRegisterDb && (
+        <RegisterDbModal
+          onClose={() => setShowRegisterDb(false)}
+          onCreate={(newDb) => {
+            setDatabases((prev) => [...prev, newDb]);
+            setActiveDbId(newDb.id);
+          }}
+        />
+      )}
+
+      {createObjModal && (
+        <CreateObjectModal
+          category={createObjModal.category}
+          db={databases.find((d) => d.id === createObjModal.dbId) || activeDb}
+          onClose={() => setCreateObjModal(null)}
+          onSubmit={(name, extra) =>
+            handleCreateObjectSubmit(createObjModal.dbId, createObjModal.category, name, extra)
+          }
+        />
+      )}
+
+      {blobModal && (
+        <BlobViewerModal
+          title={blobModal.title}
+          initialValue={blobModal.value}
+          onSave={blobModal.onSave}
+          onClose={() => setBlobModal(null)}
+        />
+      )}
+
+      {showDesktopInfo && <DesktopInfoModal onClose={() => setShowDesktopInfo(false)} />}
+    </div>
+  );
+}

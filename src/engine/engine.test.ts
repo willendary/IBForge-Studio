@@ -1,0 +1,194 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createInitialDatabases } from './seedData';
+import { executeSql, executeScript, executeStoredProcedure, splitFirebirdScript } from './sqlEngine';
+import { extractDatabaseMetadata, generateTableDDL, getTableDependencies } from './ddlGenerator';
+import { compareDatabases, compareTableData, buildSyncScript } from './comparer';
+import { IBEBLOCK_TEMPLATES, runIbeBlock } from './ibeblock';
+import { createPsqlDebugSession } from './psqlDebugger';
+
+test('SELECT with LEFT JOIN, GROUP BY, aggregates, and ORDER BY works accurately', () => {
+  const [prod] = createInitialDatabases();
+  const res = executeSql(
+    prod,
+    `SELECT c.NOME, COUNT(p.ID) AS QTD, SUM(p.VALOR_TOTAL) AS TOTAL
+       FROM CLIENTES c
+       LEFT JOIN PEDIDOS p ON p.CLIENTE_ID = c.ID
+      WHERE c.ATIVO = 'S'
+      GROUP BY c.NOME
+      ORDER BY TOTAL DESC`
+  );
+  assert.equal(res.success, true, res.error);
+  assert.equal(res.rows.length, 5);
+  assert.equal(res.rows[0].NOME, 'Distribuidora Horizonte S/A');
+  assert.equal(res.rows[0].QTD, 2);
+  assert.equal(res.rows[0].TOTAL, 65450);
+  assert.ok(res.plan?.planText.includes('PLAN'));
+});
+
+test('Firebird-specific syntax: FIRST/SKIP, CONTAINING, RDB$RELATIONS, GEN_ID', () => {
+  const [prod] = createInitialDatabases();
+
+  const firstRes = executeSql(prod, `SELECT FIRST 2 SKIP 1 NOME FROM CLIENTES ORDER BY ID ASC`);
+  assert.equal(firstRes.success, true, firstRes.error);
+  assert.equal(firstRes.rows.length, 2);
+  assert.equal(firstRes.rows[0].NOME, 'Distribuidora Horizonte S/A');
+
+  const contRes = executeSql(prod, `SELECT ID, NOME FROM CLIENTES WHERE NOME CONTAINING 'araucária'`);
+  assert.equal(contRes.success, true, contRes.error);
+  assert.equal(contRes.rows.length, 1);
+  assert.equal(contRes.rows[0].ID, 1);
+
+  const sysRes = executeSql(prod, `SELECT RDB$RELATION_NAME FROM RDB$RELATIONS WHERE RDB$RELATION_TYPE = 0`);
+  assert.equal(sysRes.success, true, sysRes.error);
+  assert.equal(sysRes.rows.length, 6);
+
+  const genRes = executeSql(prod, `SELECT GEN_ID(GEN_CLIENTES_ID, 0) AS ATUAL FROM RDB$DATABASE`);
+  assert.equal(genRes.success, true, genRes.error);
+  assert.equal(genRes.rows[0].ATUAL, 6);
+});
+
+test('INSERT fires BEFORE INSERT generator trigger and AFTER INSERT audit trigger', () => {
+  const [prod] = createInitialDatabases();
+  const insCliente = executeSql(
+    prod,
+    `INSERT INTO CLIENTES (NOME, CNPJ, CIDADE, UF, LIMITE_CREDITO) VALUES ('Nova Empresa Teste', '11.222.333/0001-44', 'Curitiba', 'PR', 30000)`
+  );
+  assert.equal(insCliente.success, true, insCliente.error);
+  const db1 = insCliente.mutatedDatabase!;
+  const clientes = db1.tables.find((t) => t.name === 'CLIENTES')!;
+  assert.equal(clientes.rows.length, 7);
+  assert.equal(clientes.rows[6].ID, 7); // Assigned by TRG_CLIENTES_BI
+
+  const insPedido = executeSql(
+    db1,
+    `INSERT INTO PEDIDOS (CLIENTE_ID, DATA_PEDIDO, STATUS, VALOR_TOTAL, VENDEDOR) VALUES (7, '2026-04-01', 'ABERTO', 9500, 'Ana Paula Costa')`
+  );
+  assert.equal(insPedido.success, true, insPedido.error);
+  const db2 = insPedido.mutatedDatabase!;
+  const audit = db2.tables.find((t) => t.name === 'AUDITORIA_LOG')!;
+  assert.equal(audit.rows.length, 6); // Audit row created by TRG_PEDIDOS_AUDIT_AIU
+  assert.equal(audit.rows[5].TABELA, 'PEDIDOS');
+});
+
+test('DELETE enforces Foreign Key integrity and rejects referenced parent rows', () => {
+  const [prod] = createInitialDatabases();
+  const delRes = executeSql(prod, `DELETE FROM CLIENTES WHERE ID = 1`);
+  assert.equal(delRes.success, false);
+  assert.match(delRes.error || '', /integridade referencial/i);
+});
+
+test('Stored Procedures execute both via EXECUTE PROCEDURE and selectable SELECT', () => {
+  const [prod] = createInitialDatabases();
+  const procRes = executeStoredProcedure(prod, 'SP_RESUMO_CLIENTE', { P_CLIENTE_ID: 2 });
+  assert.equal(procRes.success, true, procRes.error);
+  assert.equal(procRes.rows.length, 1);
+  assert.equal(procRes.rows[0].O_NOME, 'Distribuidora Horizonte S/A');
+  assert.equal(procRes.rows[0].O_QTD_PEDIDOS, 2);
+  assert.equal(procRes.rows[0].O_TOTAL_COMPRAS, 65450);
+
+  const selProc = executeSql(prod, `SELECT * FROM SP_TOP_VENDEDORES`);
+  assert.equal(selProc.success, true, selProc.error);
+  assert.equal(selProc.rows.length, 3);
+});
+
+test('Script Executive parses SET TERM ^ ; blocks and applies DDL + DML', () => {
+  const [prod] = createInitialDatabases();
+  const script = `
+    CREATE SEQUENCE GEN_NOTAS_ID;
+    CREATE TABLE NOTAS (
+      ID INTEGER NOT NULL PRIMARY KEY,
+      TITULO VARCHAR(100) NOT NULL
+    );
+    SET TERM ^ ;
+    CREATE OR ALTER TRIGGER TRG_NOTAS_BI FOR NOTAS
+    ACTIVE BEFORE INSERT POSITION 0
+    AS
+    BEGIN
+      IF (NEW.ID IS NULL) THEN
+        NEW.ID = GEN_ID(GEN_NOTAS_ID, 1);
+    END^
+    SET TERM ; ^
+    INSERT INTO NOTAS (TITULO) VALUES ('Primeira nota');
+    COMMIT WORK;
+  `;
+  const stmts = splitFirebirdScript(script);
+  assert.equal(stmts.length, 5);
+
+  const run = executeScript(prod, script);
+  assert.equal(run.success, true);
+  const notas = run.mutatedDatabase.tables.find((t) => t.name === 'NOTAS');
+  assert.ok(notas);
+  assert.equal(notas.rows.length, 1);
+  assert.equal(notas.rows[0].ID, 1);
+});
+
+test('DDL extractor and Dependency Analyzer produce valid Firebird scripts', () => {
+  const [prod] = createInitialDatabases();
+  const ddl = generateTableDDL(prod.tables.find((t) => t.name === 'PEDIDOS')!, prod);
+  assert.ok(ddl.includes('CREATE TABLE PEDIDOS'));
+  assert.ok(ddl.includes('FOREIGN KEY (CLIENTE_ID) REFERENCES CLIENTES'));
+  assert.ok(ddl.includes('TRG_PEDIDOS_BI'));
+
+  const fullMeta = extractDatabaseMetadata(prod, {
+    includeHeader: true,
+    includeDomains: true,
+    includeGenerators: true,
+    includeExceptions: true,
+    includeTables: true,
+    includeViews: true,
+    includeProcedures: true,
+    includeTriggers: true,
+    includeFunctions: true,
+    includePackages: true,
+    includeRoles: true,
+    includeGrants: true,
+    includeData: true,
+  });
+  assert.ok(fullMeta.includes('CREATE DOMAIN DM_VALOR'));
+  assert.ok(fullMeta.includes('INSERT INTO CLIENTES'));
+  assert.ok(fullMeta.includes('GRANT SELECT'));
+
+  const deps = getTableDependencies(prod, 'CLIENTES');
+  assert.ok(deps.dependedBy.some((d) => d.name === 'PEDIDOS'));
+  assert.ok(deps.dependedBy.some((d) => d.name === 'VW_VENDAS_POR_CLIENTE'));
+});
+
+test('Database Structure Comparer and Table Data Comparer detect diffs and emit sync SQL', () => {
+  const [prod, homolog] = createInitialDatabases();
+  const diffs = compareDatabases(prod, homolog);
+  assert.ok(diffs.length >= 6);
+  assert.ok(diffs.some((d) => d.objectType === 'DOMAIN' && d.objectName === 'DM_OBS'));
+  assert.ok(diffs.some((d) => d.objectType === 'TABLE' && d.objectName === 'PARAMETROS_SISTEMA'));
+  assert.ok(diffs.some((d) => d.objectType === 'TRIGGER' && d.objectName === 'TRG_PEDIDOS_AUDIT_AIU'));
+
+  const syncSql = buildSyncScript(diffs, prod.alias, homolog.alias);
+  assert.ok(syncSql.includes('COMMIT WORK;'));
+
+  const dataDiffs = compareTableData(prod, homolog, 'CLIENTES');
+  assert.ok(dataDiffs.some((d) => d.status === 'INSERT' && d.pkKey === '6'));
+  assert.ok(dataDiffs.some((d) => d.status === 'UPDATE' && d.pkKey === '2'));
+  assert.ok(dataDiffs.some((d) => d.status === 'DELETE' && d.pkKey === '7'));
+});
+
+test('IBEBlock executes export-csv template and generates real CSV file', () => {
+  const [prod] = createInitialDatabases();
+  const res = runIbeBlock(prod, IBEBLOCK_TEMPLATES[0].code);
+  assert.equal(res.success, true);
+  assert.equal(res.exportedFiles.length, 1);
+  assert.equal(res.exportedFiles[0].filename, 'clientes_ativos.csv');
+  assert.ok(res.exportedFiles[0].content.includes('Metalúrgica Araucária Ltda'));
+  assert.equal(res.variables.V_COUNT, 5);
+});
+
+test('PSQL Debugger generates step-by-step execution frames with watch variables', () => {
+  const [prod] = createInitialDatabases();
+  const proc = prod.procedures.find((p) => p.name === 'SP_RESUMO_CLIENTE')!;
+  const session = createPsqlDebugSession(prod, proc, { P_CLIENTE_ID: 2 });
+  assert.equal(session.error, undefined);
+  assert.ok(session.steps.length >= 6);
+  const lastStep = session.steps[session.steps.length - 1];
+  assert.equal(lastStep.variables.O_NOME, 'Distribuidora Horizonte S/A');
+  assert.equal(lastStep.variables.O_LIMITE_DISPONIVEL, 74550);
+  assert.equal(lastStep.outputRows.length, 1);
+});
