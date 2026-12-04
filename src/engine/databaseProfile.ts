@@ -48,9 +48,10 @@ export function isPlaceholderDatabase(db: FirebirdDatabase): boolean {
 
 export function normalizeStoredDatabases(input: unknown): FirebirdDatabase[] {
   if (!Array.isArray(input)) return [createEmptyDatabaseProfile()];
+  const legacySeedIds = new Set(['db-prod', 'db-homolog']);
   const profiles = input
     .filter((item): item is FirebirdDatabase => Boolean(item) && typeof item === 'object' && typeof item.id === 'string')
-    .filter((item) => item.id !== EMPTY_DB_ID)
+    .filter((item) => item.id !== EMPTY_DB_ID && !legacySeedIds.has(item.id))
     .map((item) =>
       clearDatabaseMetadata({
         ...createEmptyDatabaseProfile(),
