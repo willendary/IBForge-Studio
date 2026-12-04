@@ -336,7 +336,8 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [databases, sqlHistory]);
 
-  const activeDb = databases.find((d) => d.id === activeDbId) || databases[0];
+  // Keep the workspace renderable after the user removes the last saved connection.
+  const activeDb = databases.find((d) => d.id === activeDbId) || databases[0] || createInitialDatabases()[0];
 
   const getTxState = (dbId: string): TransactionState => {
     return (
@@ -977,7 +978,20 @@ export default function App() {
             if (!target || !window.confirm(`Remover a conexão "${target.alias}" do IBForge? O arquivo do banco não será apagado.`)) return;
             const remaining = databases.filter((item) => item.id !== dbId);
             setDatabases(remaining);
-            setTabs((prev) => prev.filter((tab) => !('dbId' in tab) || tab.dbId !== dbId));
+            setTabs((prev) => {
+              const next = prev.filter((tab) => !('dbId' in tab) || tab.dbId !== dbId);
+              if (next.length > 0) return next;
+              const emptyTab: WorkspaceTab = {
+                id: 'tab-sql-empty',
+                kind: 'SQL',
+                title: 'SQL Editor',
+                dbId: '',
+                sql: '',
+                result: null,
+              };
+              setActiveTabId(emptyTab.id);
+              return [emptyTab];
+            });
             setTxMap((prev) => { const next = { ...prev }; delete next[dbId]; return next; });
             if (activeDbId === dbId) setActiveDbId(remaining[0]?.id || '');
           }}
