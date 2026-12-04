@@ -12,6 +12,8 @@ import {
   Table2,
   Sparkles,
   FileText,
+  AlignLeft,
+  ShieldAlert,
 } from 'lucide-react';
 import {
   FirebirdDatabase,
@@ -25,9 +27,18 @@ import { SqlCodeEditor } from './SqlCodeEditor';
 import {
   downloadTextFile,
   rowsToCsv,
+  rowsToExcelXml,
   rowsToHtmlTable,
+  rowsToMarkdown,
   rowsToSqlInserts,
 } from '../utils/exportUtils';
+import {
+  analyzeSqlSafety,
+  bindNamedParameters,
+  extractNamedParameters,
+  formatFirebirdSql,
+  getContextSuggestions,
+} from '../engine/proFeatures';
 
 interface SqlEditorTabProps {
   db: FirebirdDatabase;
@@ -85,6 +96,26 @@ VALUES ('TechSul Sistemas Ltda', '78.901.234/0001-56', 'ti@techsul.com.br', 'Por
     label: 'Consultar Monitoramento (MON$ATTACHMENTS)',
     sql: `SELECT * FROM MON$ATTACHMENTS;`,
   },
+  {
+    label: 'EXECUTE BLOCK Parametrizado (:P_UF)',
+    sql: `EXECUTE BLOCK (P_UF CHAR(2) = :P_UF)
+RETURNS (ID INTEGER, NOME VARCHAR(120), CIDADE VARCHAR(60))
+AS
+BEGIN
+  SELECT ID, NOME, CIDADE FROM CLIENTES WHERE UF = :P_UF;
+END`,
+  },
+  {
+    label: 'Snippet PSQL — Trigger de Auditoria',
+    sql: `SET TERM ^ ;
+CREATE OR ALTER TRIGGER TRG_CLIENTES_AUDIT AFTER UPDATE ON CLIENTES
+AS
+BEGIN
+  INSERT INTO AUDITORIA_LOG (TABELA, OPERACAO, CHAVE_REGISTRO, USUARIO, DETALHES)
+  VALUES ('CLIENTES', 'UPDATE', NEW.ID, CURRENT_USER, 'Registro atualizado');
+END^
+SET TERM ; ^`,
+  },
 ];
 
 type SubTab = 'DATA' | 'PLAN' | 'PERF' | 'MSG' | 'HISTORY';
@@ -106,12 +137,38 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<SubTab>('DATA');
   const [gridFilter, setGridFilter] = useState('');
-  const [exportFormat, setExportFormat] = useState<'CSV' | 'JSON' | 'SQL' | 'HTML'>('CSV');
+  const [exportFormat, setExportFormat] = useState<'CSV' | 'XLS' | 'JSON' | 'SQL' | 'HTML' | 'MD'>('CSV');
+  const [paramValues, setParamValues] = useState<Record<string, string>>({ P_UF: 'SP' });
+  const [pendingDangerSql, setPendingDangerSql] = useState<{ sql: string; reason: string } | null>(null);
 
-  const suggestions = useMemo(() => {
-    const tableNames = db.tables.map((t) => t.name);
-    return [...tableNames, 'SELECT FIRST 10', 'WHERE', 'ORDER BY', 'GROUP BY', 'CONTAINING'];
-  }, [db]);
+  const suggestions = useMemo(() => getContextSuggestions(db, sql), [db, sql]);
+  const detectedParams = useMemo(() => extractNamedParameters(sql), [sql]);
+
+  const resolveSqlWithParams = (rawSql: string): string => {
+    if (detectedParams.length === 0) return rawSql;
+    const bound = bindNamedParameters(rawSql, paramValues);
+    if (/^\s*EXECUTE\s+BLOCK\b/i.test(bound)) {
+      const bodyMatch = bound.match(/\bBEGIN\b([\s\S]*)\bEND\b/i);
+      const inner = bodyMatch ? bodyMatch[1] : bound;
+      const stmtMatch = inner.match(/\b(SELECT|INSERT|UPDATE|DELETE)\b[\s\S]*?;/i);
+      if (stmtMatch) return stmtMatch[0];
+    }
+    return bound;
+  };
+
+  const runWithSafetyCheck = (rawSql: string, bypassGuard = false) => {
+    const finalSql = resolveSqlWithParams(rawSql);
+    if (!bypassGuard) {
+      const safety = analyzeSqlSafety(db, finalSql);
+      if (safety.dangerous) {
+        setPendingDangerSql({ sql: finalSql, reason: safety.reason });
+        return;
+      }
+    }
+    setPendingDangerSql(null);
+    onExecute(finalSql);
+    setSubTab('DATA');
+  };
 
   const filteredRows = useMemo(() => {
     if (!result || !result.rows.length) return [];
@@ -128,10 +185,14 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
     const stamp = new Date().toISOString().slice(0, 10);
     if (exportFormat === 'CSV') {
       downloadTextFile(`consulta_${stamp}.csv`, rowsToCsv(cols, filteredRows), 'text/csv;charset=utf-8');
+    } else if (exportFormat === 'XLS') {
+      downloadTextFile(`consulta_${stamp}.xls`, rowsToExcelXml('Resultado', cols, filteredRows), 'application/vnd.ms-excel;charset=utf-8');
     } else if (exportFormat === 'JSON') {
       downloadTextFile(`consulta_${stamp}.json`, JSON.stringify(filteredRows, null, 2), 'application/json');
     } else if (exportFormat === 'SQL') {
       downloadTextFile(`consulta_${stamp}.sql`, rowsToSqlInserts('RESULTADO', cols, filteredRows), 'text/plain;charset=utf-8');
+    } else if (exportFormat === 'MD') {
+      downloadTextFile(`consulta_${stamp}.md`, rowsToMarkdown(cols, filteredRows), 'text/markdown;charset=utf-8');
     } else {
       downloadTextFile(`consulta_${stamp}.html`, rowsToHtmlTable('Resultado SQL', cols, filteredRows), 'text/html;charset=utf-8');
     }
@@ -171,10 +232,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
         <div className="flex items-center gap-1.5 flex-wrap">
           <button
             type="button"
-            onClick={() => {
-              onExecute(sql);
-              setSubTab('DATA');
-            }}
+            onClick={() => runWithSafetyCheck(sql, false)}
             className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded flex items-center gap-1.5 transition-colors whitespace-nowrap"
           >
             <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
@@ -184,13 +242,23 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
           <button
             type="button"
             onClick={() => {
-              onPrepareOnly(sql);
+              onPrepareOnly(resolveSqlWithParams(sql));
               setSubTab('PLAN');
             }}
             className="px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded flex items-center gap-1.5 transition-colors whitespace-nowrap"
           >
             <FileSearch className="w-3.5 h-3.5" aria-hidden="true" />
             Analisar Plano
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onChangeSql(formatFirebirdSql(sql))}
+            title="Formatar e indentar SQL / PSQL automaticamente"
+            className="px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded flex items-center gap-1.5 transition-colors whitespace-nowrap"
+          >
+            <AlignLeft className="w-3.5 h-3.5" aria-hidden="true" />
+            Formatar
           </button>
 
           <div className="h-5 w-px bg-slate-200 dark:bg-slate-700 mx-1" aria-hidden="true" />
@@ -257,17 +325,59 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
         </div>
       </div>
 
+      {/* Production Safety Guard Banner */}
+      {pendingDangerSql && (
+        <div role="alert" className="mx-3 mt-2 p-2.5 bg-red-50 dark:bg-red-950/50 border border-red-300 dark:border-red-800 rounded flex flex-wrap items-center justify-between gap-2 text-xs text-red-900 dark:text-red-200">
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 shrink-0 text-red-600" />
+            <span className="font-medium">{pendingDangerSql.reason}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setPendingDangerSql(null)}
+              className="px-2.5 py-1 bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 rounded"
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              onClick={() => runWithSafetyCheck(pendingDangerSql.sql, true)}
+              className="px-2.5 py-1 font-semibold text-white bg-red-700 hover:bg-red-800 rounded"
+            >
+              Confirmar Execução em Produção
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Named Parameter Bar (:PARAM / EXECUTE BLOCK) */}
+      {detectedParams.length > 0 && (
+        <div className="mx-3 mt-2 px-2.5 py-1.5 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 rounded flex flex-wrap items-center gap-3 text-xs">
+          <span className="font-semibold text-blue-900 dark:text-blue-200">Parâmetros detectados:</span>
+          {detectedParams.map((p) => (
+            <label key={p} className="flex items-center gap-1.5 font-mono">
+              <span className="text-blue-700 dark:text-blue-400">:{p} =</span>
+              <input
+                type="text"
+                value={paramValues[p] ?? ''}
+                onChange={(e) => setParamValues((prev) => ({ ...prev, [p]: e.target.value }))}
+                placeholder="valor"
+                className="w-24 px-2 py-0.5 text-xs bg-white dark:bg-slate-950 border border-blue-200 dark:border-blue-800 rounded"
+              />
+            </label>
+          ))}
+        </div>
+      )}
+
       {/* Top Pane: SQL Code Editor */}
       <div className="h-[47%] min-h-[200px] p-3 pb-1.5 flex flex-col">
         <SqlCodeEditor
           value={sql}
           onChange={onChangeSql}
-          onExecuteShortcut={() => {
-            onExecute(sql);
-            setSubTab('DATA');
-          }}
+          onExecuteShortcut={() => runWithSafetyCheck(sql, false)}
           ariaLabel="Editor de comando SQL Firebird"
-          placeholder="Digite uma consulta SQL Firebird (SELECT, INSERT, UPDATE, DELETE, EXECUTE PROCEDURE, DDL) e pressione F9..."
+          placeholder="Digite uma consulta SQL Firebird (SELECT, INSERT, UPDATE, DELETE, EXECUTE BLOCK, DDL) e pressione F9..."
           suggestions={suggestions}
         />
       </div>
@@ -319,13 +429,15 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
               <select
                 aria-label="Formato de exportação"
                 value={exportFormat}
-                onChange={(e) => setExportFormat(e.target.value as 'CSV' | 'JSON' | 'SQL' | 'HTML')}
+                onChange={(e) => setExportFormat(e.target.value as 'CSV' | 'XLS' | 'JSON' | 'SQL' | 'HTML' | 'MD')}
                 className="px-1.5 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-700 dark:text-slate-300"
               >
                 <option value="CSV">CSV</option>
+                <option value="XLS">Excel (.xls)</option>
                 <option value="JSON">JSON</option>
                 <option value="SQL">SQL INSERT</option>
                 <option value="HTML">HTML</option>
+                <option value="MD">Markdown</option>
               </select>
               <button
                 type="button"

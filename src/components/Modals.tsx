@@ -251,35 +251,54 @@ export const BlobViewerModal: React.FC<BlobViewerModalProps> = ({
   onSave,
   onClose,
 }) => {
-  const [mode, setMode] = useState<'TEXT' | 'HEX'>('TEXT');
+  const [mode, setMode] = useState<'TEXT' | 'HEX' | 'STRUCTURED' | 'PREVIEW'>('TEXT');
   const [text, setText] = useState(initialValue);
+
+  const formattedStructured = (() => {
+    const trimmed = text.trim();
+    if (!trimmed) return '(vazio)';
+    try {
+      return JSON.stringify(JSON.parse(trimmed), null, 2);
+    } catch {
+      // Basic XML pretty indent
+      if (trimmed.startsWith('<')) {
+        return trimmed.replace(/></g, '>\n<');
+      }
+      return text;
+    }
+  })();
+
+  const isDataImage = /^data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,/i.test(text.trim());
 
   return (
     <div role="dialog" aria-modal="true" aria-label={`Visualizador BLOB ${title}`} className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
-      <div className="w-full max-w-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden text-xs flex flex-col max-h-[80vh]">
-        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+      <div className="w-full max-w-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden text-xs flex flex-col max-h-[82vh]">
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="font-display font-bold text-sm font-mono">{title}</h2>
             <div className="text-[11px] text-slate-500">
-              {new TextEncoder().encode(text).length} bytes · BLOB Viewer / Editor
+              {new TextEncoder().encode(text).length} bytes · Visualizador Multimídia BLOB
             </div>
           </div>
           <div className="flex items-center gap-2">
             <div className="flex p-0.5 bg-slate-200/70 dark:bg-slate-800 rounded">
-              <button
-                type="button"
-                onClick={() => setMode('TEXT')}
-                className={`px-2.5 py-1 rounded ${mode === 'TEXT' ? 'bg-white dark:bg-slate-950 font-semibold' : ''}`}
-              >
-                Texto
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode('HEX')}
-                className={`px-2.5 py-1 rounded ${mode === 'HEX' ? 'bg-white dark:bg-slate-950 font-semibold' : ''}`}
-              >
-                Hex Dump
-              </button>
+              {(
+                [
+                  { id: 'TEXT', label: 'Texto' },
+                  { id: 'STRUCTURED', label: 'JSON/XML' },
+                  { id: 'HEX', label: 'Hex Dump' },
+                  { id: 'PREVIEW', label: 'Mídia' },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setMode(m.id)}
+                  className={`px-2 py-1 rounded ${mode === m.id ? 'bg-white dark:bg-slate-950 font-semibold' : ''}`}
+                >
+                  {m.label}
+                </button>
+              ))}
             </div>
             <button type="button" onClick={onClose} aria-label="Fechar visualizador BLOB" className="p-1 text-slate-400 hover:text-slate-700">
               <X className="w-4 h-4" />
@@ -295,6 +314,21 @@ export const BlobViewerModal: React.FC<BlobViewerModalProps> = ({
               rows={12}
               className="w-full p-3 font-mono text-xs border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
             />
+          ) : mode === 'STRUCTURED' ? (
+            <pre className="p-3 font-mono text-[11px] bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded overflow-x-auto whitespace-pre-wrap">
+              {formattedStructured}
+            </pre>
+          ) : mode === 'PREVIEW' ? (
+            <div className="p-4 border border-slate-200 dark:border-slate-800 rounded bg-slate-50 dark:bg-slate-950 flex flex-col items-center justify-center min-h-[200px] gap-2">
+              {isDataImage ? (
+                <img src={text.trim()} alt={title} className="max-h-64 rounded border border-slate-200" />
+              ) : (
+                <div className="text-center text-slate-500 space-y-1">
+                  <div className="font-medium text-slate-700 dark:text-slate-300">Conteúdo textual / binário sem cabeçalho Data URL de imagem</div>
+                  <div className="text-[11px]">Cole uma imagem em Base64 (<code className="font-mono">data:image/png;base64,...</code>) no modo Texto para visualizar aqui.</div>
+                </div>
+              )}
+            </div>
           ) : (
             <pre className="p-3 font-mono text-[11px] bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded overflow-x-auto">
               {toHexDump(text)}

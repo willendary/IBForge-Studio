@@ -1,7 +1,9 @@
-const { app, BrowserWindow, Menu } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain } = require('electron');
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const { spawn } = require('child_process');
 
 let mainWindow = null;
 let localServer = null;
@@ -29,6 +31,158 @@ function getWorkspaceFilePath() {
     fs.mkdirSync(dir, { recursive: true });
   }
   return path.join(dir, 'workspace.json');
+}
+
+function fetchJsonHttps(urlStr) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(
+      urlStr,
+      {
+        headers: {
+          'User-Agent': `IBForge-Studio/${app.getVersion()}`,
+          Accept: 'application/vnd.github+json',
+        },
+      },
+      (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          fetchJsonHttps(res.headers.location).then(resolve).catch(reject);
+          return;
+        }
+        let body = '';
+        res.on('data', (chunk) => {
+          body += chunk;
+        });
+        res.on('end', () => {
+          if (res.statusCode && res.statusCode >= 400) {
+            reject(new Error(`GitHub API HTTP ${res.statusCode}`));
+            return;
+          }
+          try {
+            resolve(JSON.parse(body));
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }
+    );
+    req.on('error', reject);
+  });
+}
+
+function downloadFileWithProgress(urlStr, destPath, onProgress, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    if (redirects > 6) {
+      reject(new Error('Muitos redirecionamentos durante o download da atualização.'));
+      return;
+    }
+    const client = urlStr.startsWith('https') ? https : http;
+    const req = client.get(
+      urlStr,
+      { headers: { 'User-Agent': `IBForge-Studio/${app.getVersion()}` } },
+      (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          downloadFileWithProgress(res.headers.location, destPath, onProgress, redirects + 1)
+            .then(resolve)
+            .catch(reject);
+          return;
+        }
+        if (res.statusCode && res.statusCode >= 400) {
+          reject(new Error(`Falha no download (HTTP ${res.statusCode})`));
+          return;
+        }
+        const totalBytes = Number(res.headers['content-length'] || 0);
+        let transferredBytes = 0;
+        const fileStream = fs.createWriteStream(destPath);
+        res.on('data', (chunk) => {
+          transferredBytes += chunk.length;
+          const percent = totalBytes > 0 ? Math.min(100, Math.round((transferredBytes / totalBytes) * 100)) : 50;
+          onProgress({ percent, transferredBytes, totalBytes });
+        });
+        res.pipe(fileStream);
+        fileStream.on('finish', () => {
+          fileStream.close(() => {
+            onProgress({ percent: 100, transferredBytes, totalBytes: totalBytes || transferredBytes });
+            resolve(destPath);
+          });
+        });
+        fileStream.on('error', (err) => {
+          try {
+            fs.unlinkSync(destPath);
+          } catch {
+            // ignore
+          }
+          reject(err);
+        });
+      }
+    );
+    req.on('error', reject);
+  });
+}
+
+function registerUpdaterIpc() {
+  ipcMain.handle('ibforge:get-version', () => app.getVersion());
+
+  ipcMain.handle('ibforge:check-update', async (_event, githubRepo) => {
+    try {
+      const cleanRepo = String(githubRepo || '').trim();
+      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleanRepo)) {
+        return { ok: false, error: 'Informe o repositório no formato usuario/repositorio.' };
+      }
+      const release = await fetchJsonHttps(`https://api.github.com/repos/${cleanRepo}/releases/latest`);
+      return { ok: true, release };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Erro ao consultar GitHub Releases.' };
+    }
+  });
+
+  ipcMain.handle('ibforge:download-update', async (event, { downloadUrl, fileName }) => {
+    try {
+      const safeName = path.basename(String(fileName || 'IBForge-Studio-Update.exe')).replace(/[^A-Za-z0-9._-]/g, '_');
+      const targetDir = path.join(app.getPath('temp'), 'ibforge-updates');
+      if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
+      const destPath = path.join(targetDir, safeName);
+
+      await downloadFileWithProgress(String(downloadUrl), destPath, (progress) => {
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('ibforge:update-progress', progress);
+        }
+      });
+
+      return { ok: true, filePath: destPath };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Erro ao baixar atualização.' };
+    }
+  });
+
+  ipcMain.handle('ibforge:install-and-restart', async (_event, { filePath, mode }) => {
+    try {
+      const resolved = path.resolve(String(filePath || ''));
+      if (!fs.existsSync(resolved)) {
+        return { ok: false, error: 'Arquivo de atualização não encontrado no diretório temporário.' };
+      }
+      const child = spawn(resolved, [], { detached: true, stdio: 'ignore' });
+      child.unref();
+      setTimeout(() => {
+        if (mode === 'quit') {
+          app.quit();
+        } else {
+          app.exit(0);
+        }
+      }, 300);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Erro ao iniciar instalador.' };
+    }
+  });
+
+  ipcMain.handle('ibforge:quit-app', () => {
+    app.quit();
+  });
+
+  ipcMain.handle('ibforge:relaunch-app', () => {
+    app.relaunch();
+    app.exit(0);
+  });
 }
 
 function startEmbeddedServer() {
@@ -119,7 +273,7 @@ function createWindow(url) {
     height: 900,
     minWidth: 1024,
     minHeight: 680,
-    title: 'IBForge Studio — IDE Completa Firebird & InterBase',
+    title: `IBForge Studio v${app.getVersion()} — IDE Completa Firebird & InterBase`,
     backgroundColor: '#ffffff',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -137,6 +291,8 @@ function createWindow(url) {
 }
 
 app.whenReady().then(async () => {
+  registerUpdaterIpc();
+
   if (process.env.ELECTRON_DEV_URL) {
     createWindow(process.env.ELECTRON_DEV_URL);
   } else {

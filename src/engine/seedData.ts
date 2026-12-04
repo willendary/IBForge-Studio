@@ -4,9 +4,17 @@ export function createInitialDatabases(): FirebirdDatabase[] {
   const prodDb: FirebirdDatabase = {
     id: 'db-prod',
     alias: 'ERP_PRODUCAO.FDB',
+    environment: 'PRODUCAO',
     server: 'localhost',
     port: 3050,
     filePath: 'C:\\Firebird\\Dados\\ERP_PRODUCAO.FDB',
+    fbClientPath: 'C:\\Program Files\\Firebird\\Firebird_5_0\\fbclient.dll',
+    wireCrypt: 'Required',
+    sshTunnel: { enabled: false, host: '10.0.10.25', port: 22, user: 'firebird' },
+    nbackupState: 'NORMAL',
+    nbackupLevel: 0,
+    replicationMode: 'ASYNC',
+    replicationJournalSeq: 412,
     charset: 'UTF8',
     dialect: 3,
     pageSize: 16384,
@@ -666,7 +674,11 @@ END`,
   const stagingDb: FirebirdDatabase = JSON.parse(JSON.stringify(prodDb));
   stagingDb.id = 'db-homolog';
   stagingDb.alias = 'ERP_HOMOLOGACAO.FDB';
+  stagingDb.environment = 'HOMOLOGACAO';
   stagingDb.filePath = 'C:\\Firebird\\Dados\\ERP_HOMOLOGACAO.FDB';
+  stagingDb.fbClientPath = 'C:\\Program Files\\Firebird\\Firebird_4_0\\fbclient.dll';
+  stagingDb.wireCrypt = 'Enabled';
+  stagingDb.replicationMode = 'NONE';
   stagingDb.oldestTransaction = 4102;
   stagingDb.oldestActive = 4110;
   stagingDb.nextTransaction = 4115;

@@ -17,7 +17,11 @@ import {
   Database,
   Wrench,
   Laptop,
+  Sparkles,
+  RefreshCw,
+  BookOpen,
 } from 'lucide-react';
+import { DbEnvironment } from '../engine/types';
 
 export type IdeToolAction =
   | 'new-sql'
@@ -37,13 +41,30 @@ export type IdeToolAction =
   | 'search-metadata'
   | 'register-db'
   | 'create-table'
-  | 'desktop-export';
+  | 'desktop-export'
+  | 'dba-transactions'
+  | 'dba-index-advisor'
+  | 'dba-fragmentation'
+  | 'dba-plan-compare'
+  | 'dba-firebird-log'
+  | 'dba-nbackup'
+  | 'dba-profile'
+  | 'eng-test-data'
+  | 'eng-global-data'
+  | 'eng-version-history'
+  | 'eng-refactor'
+  | 'eng-docs-git'
+  | 'eng-scheduler'
+  | 'check-updates';
 
 interface MenuBarProps {
   darkMode: boolean;
   onToggleTheme: () => void;
   onAction: (action: IdeToolAction) => void;
   activeDbAlias: string;
+  activeEnvironment?: DbEnvironment;
+  currentVersion: string;
+  availableUpdateVersion?: string;
 }
 
 interface MenuGroup {
@@ -59,8 +80,12 @@ const MENUS: MenuGroup[] = [
     items: [
       { label: 'Registrar / Criar Banco (.FDB)...', shortcut: 'Ctrl+N', action: 'register-db' },
       { label: 'Nova Tabela...', action: 'create-table' },
+      { label: 'Perfil de Ambiente, fbclient.dll & SSH...', action: 'dba-profile' },
       { label: 'Extrair Metadados (DDL Completo)', shortcut: 'Ctrl+Shift+M', action: 'extract-metadata', dividerBefore: true },
-      { label: 'Comparar Bancos de Dados', action: 'db-comparer' },
+      { label: 'Documentação Técnica & Git por Objeto', action: 'eng-docs-git' },
+      { label: 'Histórico de Versões DDL & Diff', action: 'eng-version-history' },
+      { label: 'Refatoração Segura de Colunas', action: 'eng-refactor' },
+      { label: 'Comparar Bancos de Dados', action: 'db-comparer', dividerBefore: true },
       { label: 'Comparar Dados de Tabelas', action: 'data-comparer' },
     ],
   },
@@ -74,25 +99,35 @@ const MENUS: MenuGroup[] = [
       { label: 'Automação IBEBlock', action: 'ibeblock' },
       { label: 'Designer de Banco (Diagrama ER)', action: 'er-designer', dividerBefore: true },
       { label: 'Pesquisar nos Metadados', shortcut: 'Ctrl+Shift+F', action: 'search-metadata' },
-      { label: 'Importar / Exportar & Data Pump', action: 'data-pump', dividerBefore: true },
+      { label: 'Pesquisa Global nos Dados', action: 'eng-global-data' },
+      { label: 'Gerador de Massa de Dados (Test Data)', action: 'eng-test-data', dividerBefore: true },
+      { label: 'Importar / Exportar & Data Pump', action: 'data-pump' },
+      { label: 'Agendador de Rotinas & Scripts', action: 'eng-scheduler' },
     ],
   },
   {
     id: 'servicos',
-    label: 'Serviços',
+    label: 'Serviços DBA',
     items: [
-      { label: 'Backup & Restore (gbak)', action: 'backup-restore' },
+      { label: 'Monitor Gráfico de Transações (OIT/OAT) & MON$', action: 'dba-transactions' },
+      { label: 'Consultor Automático de Índices', action: 'dba-index-advisor' },
+      { label: 'Mapa de Fragmentação (gstat -d -r)', action: 'dba-fragmentation' },
+      { label: 'Comparador de Planos de Execução (A vs B)', action: 'dba-plan-compare' },
+      { label: 'Analisador de firebird.log', action: 'dba-firebird-log' },
+      { label: 'Backup & Restore (gbak)', action: 'backup-restore', dividerBefore: true },
+      { label: 'nbackup Incremental & Replicação (FB 4/5)', action: 'dba-nbackup' },
       { label: 'Estatísticas do Banco (gstat)', action: 'db-statistics' },
       { label: 'Validação, Sweep & Índices (gfix)', action: 'validation-sweep' },
-      { label: 'Gerenciador de Usuários & Permissões (Grants)', action: 'grant-manager', dividerBefore: true },
-      { label: 'Monitor SQL & Auditoria (MON$ / Trace)', action: 'trace-monitor' },
+      { label: 'Gerenciador de Usuários & Grants', action: 'grant-manager', dividerBefore: true },
+      { label: 'Monitor SQL & Auditoria (Trace)', action: 'trace-monitor' },
     ],
   },
   {
     id: 'desktop',
-    label: 'Projeto Desktop',
+    label: 'Sistema',
     items: [
-      { label: 'Empacotamento Desktop (Electron) & Arquitetura', action: 'desktop-export' },
+      { label: 'Verificar Atualizações Automáticas...', action: 'check-updates' },
+      { label: 'Empacotamento Desktop (.EXE Electron)', action: 'desktop-export', dividerBefore: true },
     ],
   },
 ];
@@ -102,6 +137,9 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   onToggleTheme,
   onAction,
   activeDbAlias,
+  activeEnvironment = 'DESENVOLVIMENTO',
+  currentVersion,
+  availableUpdateVersion,
 }) => {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -116,30 +154,41 @@ export const MenuBar: React.FC<MenuBarProps> = ({
     return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
 
+  const envBarClass =
+    activeEnvironment === 'PRODUCAO'
+      ? 'bg-red-600'
+      : activeEnvironment === 'HOMOLOGACAO'
+      ? 'bg-amber-500'
+      : 'bg-blue-700';
+
   const toolbarButtons: { id: IdeToolAction; label: string; icon: React.ReactNode }[] = [
     { id: 'new-sql', label: 'Editor SQL', icon: <Terminal className="w-3.5 h-3.5" /> },
     { id: 'query-builder', label: 'Query Builder', icon: <LayoutGrid className="w-3.5 h-3.5" /> },
     { id: 'script-executive', label: 'Scripts', icon: <FileCode2 className="w-3.5 h-3.5" /> },
     { id: 'er-designer', label: 'Diagrama ER', icon: <Network className="w-3.5 h-3.5" /> },
     { id: 'db-comparer', label: 'Comparar', icon: <GitCompare className="w-3.5 h-3.5" /> },
-    { id: 'extract-metadata', label: 'Extrair DDL', icon: <Download className="w-3.5 h-3.5" /> },
+    { id: 'dba-transactions', label: 'Central DBA', icon: <Activity className="w-3.5 h-3.5" /> },
+    { id: 'eng-test-data', label: 'Engenharia', icon: <BookOpen className="w-3.5 h-3.5" /> },
     { id: 'ibeblock', label: 'IBEBlock', icon: <Blocks className="w-3.5 h-3.5" /> },
-    { id: 'backup-restore', label: 'Backup / gbak', icon: <HardDrive className="w-3.5 h-3.5" /> },
+    { id: 'backup-restore', label: 'Backup', icon: <HardDrive className="w-3.5 h-3.5" /> },
     { id: 'grant-manager', label: 'Grants', icon: <ShieldCheck className="w-3.5 h-3.5" /> },
-    { id: 'trace-monitor', label: 'Monitor SQL', icon: <Activity className="w-3.5 h-3.5" /> },
     { id: 'search-metadata', label: 'Pesquisar', icon: <Search className="w-3.5 h-3.5" /> },
   ];
 
   return (
     <div ref={menuRef} className="shrink-0 select-none">
-      {/* Row 1: Top Menu Bar (3-zone Desktop Contract) */}
-      <header className="h-10 px-4 flex items-center justify-between gap-8 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
+      {/* Subtle 2px environment indicator strip (Production = Red, Staging = Amber, Dev = Blue) */}
+      <div className={`h-0.5 w-full ${envBarClass}`} aria-hidden="true" />
+
+      {/* Row 1: Top Menu Bar */}
+      <header className="h-10 px-4 flex items-center justify-between gap-6 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
         {/* Zone 1: Brand wordmark */}
         <div className="flex items-center gap-2 whitespace-nowrap shrink-0">
           <Database className="w-4 h-4 text-blue-700 dark:text-blue-400" aria-hidden="true" />
           <span className="font-display font-bold text-sm tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0">
             IBForge Studio
           </span>
+          <span className="font-mono text-[10px] text-slate-400 hidden sm:inline">v{currentVersion}</span>
         </div>
 
         {/* Zone 2: Desktop Menus */}
@@ -161,7 +210,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
               {openMenu === menu.id && (
                 <div
                   role="menu"
-                  className="absolute left-0 top-full mt-1 w-72 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md shadow-lg z-50"
+                  className="absolute left-0 top-full mt-1 w-80 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md shadow-lg z-50"
                 >
                   {menu.items.map((item) => (
                     <React.Fragment key={item.label}>
@@ -192,8 +241,30 @@ export const MenuBar: React.FC<MenuBarProps> = ({
           ))}
         </nav>
 
-        {/* Zone 3: Primary Action */}
+        {/* Zone 3: Update Notification Button + Primary Action */}
         <div className="flex items-center gap-2 shrink-0">
+          {availableUpdateVersion ? (
+            <button
+              type="button"
+              onClick={() => onAction('check-updates')}
+              className="px-2.5 py-1 text-xs font-semibold text-emerald-900 dark:text-emerald-200 bg-emerald-100 dark:bg-emerald-950/80 border border-emerald-300 dark:border-emerald-700 hover:bg-emerald-200 dark:hover:bg-emerald-900 rounded flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+              Atualizar v{availableUpdateVersion}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onAction('check-updates')}
+              title="Verificar Atualizações Automáticas"
+              aria-label="Verificar Atualizações Automáticas"
+              className="px-2 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <RefreshCw className="w-3 h-3" aria-hidden="true" />
+              <span className="hidden md:inline">Atualizações</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => onAction('new-sql')}
@@ -224,9 +295,27 @@ export const MenuBar: React.FC<MenuBarProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0 pl-2 border-l border-slate-200 dark:border-slate-800">
-          <span className="hidden xl:inline text-xs font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
+          <span
+            title={`Ambiente: ${activeEnvironment}`}
+            className={`hidden xl:inline text-xs font-mono whitespace-nowrap ${
+              activeEnvironment === 'PRODUCAO'
+                ? 'text-red-700 dark:text-red-400 font-semibold'
+                : activeEnvironment === 'HOMOLOGACAO'
+                ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
             {activeDbAlias}
           </span>
+          <button
+            type="button"
+            onClick={() => onAction('extract-metadata')}
+            aria-label="Extrair Metadados DDL"
+            title="Extrair Metadados (DDL)"
+            className="p-1.5 rounded text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors"
+          >
+            <Download className="w-3.5 h-3.5" />
+          </button>
           <button
             type="button"
             onClick={() => onAction('db-statistics')}

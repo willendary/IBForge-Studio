@@ -55,6 +55,37 @@ async function startServer() {
     }
   });
 
+  // Safe GitHub Releases proxy for Auto-Updater in Web mode
+  app.get('/api/check-update', async (req, res) => {
+    try {
+      const repo = String(req.query.repo || '').trim();
+      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+        res.status(400).json({ ok: false, error: 'Repositório inválido. Use o formato usuario/repositorio.' });
+        return;
+      }
+      const ghRes = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+        headers: {
+          'User-Agent': 'IBForge-Studio-Updater',
+          Accept: 'application/vnd.github+json',
+        },
+      });
+      if (!ghRes.ok) {
+        res.status(ghRes.status).json({
+          ok: false,
+          error:
+            ghRes.status === 404
+              ? 'Nenhuma Release publicada neste repositório ainda (crie uma tag v1.1.0 no GitHub para publicar o .exe).'
+              : `GitHub API retornou HTTP ${ghRes.status}.`,
+        });
+        return;
+      }
+      const release = await ghRes.json();
+      res.json({ ok: true, release });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Erro ao consultar atualizações.' });
+    }
+  });
+
   if (process.env.NODE_ENV === 'production') {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));

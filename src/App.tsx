@@ -12,17 +12,30 @@ import {
   Search,
   LayoutGrid,
   Cpu,
+  Activity,
+  BookOpen,
+  RotateCw,
 } from 'lucide-react';
 import {
   FirebirdDatabase,
   IsolationLevel,
+  MetadataVersionEntry,
   QueryResult,
+  ScheduledTask,
   SqlHistoryItem,
   TraceEvent,
   TransactionState,
 } from './engine/types';
 import { createInitialDatabases } from './engine/seedData';
 import { executeSql } from './engine/sqlEngine';
+import {
+  APP_VERSION,
+  ReleaseInfo,
+  UpdaterConfig,
+  isValidGithubRepo,
+  loadUpdaterConfig,
+  parseGitHubRelease,
+} from './engine/autoUpdater';
 import { MenuBar, IdeToolAction } from './components/MenuBar';
 import { DatabaseExplorer, ObjectCategory } from './components/DatabaseExplorer';
 import { SqlEditorTab } from './components/SqlEditorTab';
@@ -36,6 +49,9 @@ import { DatabaseComparerTab } from './components/DatabaseComparerTab';
 import { ExtractMetadataTab } from './components/ExtractMetadataTab';
 import { ServicesTab, ServiceSubView } from './components/ServicesTab';
 import { MetadataSearchTab } from './components/MetadataSearchTab';
+import { DbaSuiteTab, DbaSubTab } from './components/DbaSuiteTab';
+import { DataEngineeringTab, EngineeringSubTab } from './components/DataEngineeringTab';
+import { UpdateModal } from './components/UpdateModal';
 import {
   BlobViewerModal,
   CreateObjectModal,
@@ -54,7 +70,9 @@ type WorkspaceTab =
   | { id: string; kind: 'COMPARER'; title: string; initialMode: 'SCHEMA' | 'DATA' }
   | { id: string; kind: 'EXTRACT'; title: string; dbId: string }
   | { id: string; kind: 'SERVICES'; title: string; dbId: string; initialView: ServiceSubView }
-  | { id: string; kind: 'SEARCH'; title: string; dbId: string };
+  | { id: string; kind: 'SEARCH'; title: string; dbId: string }
+  | { id: string; kind: 'DBA_SUITE'; title: string; dbId: string; initialSubTab: DbaSubTab }
+  | { id: string; kind: 'DATA_ENG'; title: string; dbId: string; initialSubTab: EngineeringSubTab };
 
 const INITIAL_SQL = `SELECT
   c.ID,
@@ -164,9 +182,63 @@ export default function App() {
     },
   });
 
-  // Modals state
+  // Modals & Auto-Updater state
   const [showRegisterDb, setShowRegisterDb] = useState(false);
   const [showDesktopInfo, setShowDesktopInfo] = useState(false);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [appVersion, setAppVersion] = useState(APP_VERSION);
+  const [updaterConfig, setUpdaterConfig] = useState<UpdaterConfig>(() => loadUpdaterConfig());
+  const [detectedRelease, setDetectedRelease] = useState<ReleaseInfo | null>(null);
+  const [systemClosedScreen, setSystemClosedScreen] = useState(false);
+  const [updateBannerMsg, setUpdateBannerMsg] = useState<string | null>(null);
+
+  const [metadataVersions, setMetadataVersions] = useState<MetadataVersionEntry[]>([
+    {
+      id: 'ver-2',
+      databaseId: 'db-prod',
+      databaseAlias: 'ERP_PRODUCAO.FDB',
+      objectType: 'PROCEDURE',
+      objectName: 'SP_RESUMO_CLIENTE',
+      author: 'SYSDBA',
+      timestamp: '04/12/2026 10:15',
+      comment: 'Adicionado cálculo de limite disponível com COALESCE',
+      ddl: `CREATE OR ALTER PROCEDURE SP_RESUMO_CLIENTE (P_CLIENTE_ID INTEGER)\nRETURNS (O_NOME VARCHAR(120), O_TOTAL_PEDIDOS INTEGER, O_TOTAL_COMPRAS NUMERIC(15,2), O_LIMITE_DISPONIVEL NUMERIC(15,2))\nAS\nDECLARE VARIABLE V_LIMITE NUMERIC(15,2);\nBEGIN\n  SELECT NOME, LIMITE_CREDITO FROM CLIENTES WHERE ID = :P_CLIENTE_ID INTO :O_NOME, :V_LIMITE;\n  SELECT COUNT(ID), COALESCE(SUM(VALOR_TOTAL), 0) FROM PEDIDOS WHERE CLIENTE_ID = :P_CLIENTE_ID INTO :O_TOTAL_PEDIDOS, :O_TOTAL_COMPRAS;\n  O_LIMITE_DISPONIVEL = COALESCE(:V_LIMITE, 0) - COALESCE(:O_TOTAL_COMPRAS, 0);\n  SUSPEND;\nEND`,
+    },
+    {
+      id: 'ver-1',
+      databaseId: 'db-prod',
+      databaseAlias: 'ERP_PRODUCAO.FDB',
+      objectType: 'PROCEDURE',
+      objectName: 'SP_RESUMO_CLIENTE',
+      author: 'SYSDBA',
+      timestamp: '01/12/2026 16:40',
+      comment: 'Versão inicial da procedure de resumo financeiro',
+      ddl: `CREATE OR ALTER PROCEDURE SP_RESUMO_CLIENTE (P_CLIENTE_ID INTEGER)\nRETURNS (O_NOME VARCHAR(120), O_TOTAL_PEDIDOS INTEGER, O_TOTAL_COMPRAS NUMERIC(15,2))\nAS\nBEGIN\n  SELECT NOME FROM CLIENTES WHERE ID = :P_CLIENTE_ID INTO :O_NOME;\n  SELECT COUNT(ID), SUM(VALOR_TOTAL) FROM PEDIDOS WHERE CLIENTE_ID = :P_CLIENTE_ID INTO :O_TOTAL_PEDIDOS, :O_TOTAL_COMPRAS;\n  SUSPEND;\nEND`,
+    },
+  ]);
+
+  const [scheduledTasks, setScheduledTasks] = useState<ScheduledTask[]>([
+    {
+      id: 'task-1',
+      name: 'Backup Noturno gbak (ERP_PRODUCAO)',
+      databaseId: 'db-prod',
+      taskType: 'GBAK_BACKUP',
+      cronLabel: 'Todo dia às 23:00',
+      enabled: true,
+      lastRunAt: '04/12 03:00',
+      lastStatus: 'SUCESSO',
+      lastLog: 'gbak: backup completo verificado sem erros.',
+    },
+    {
+      id: 'task-2',
+      name: 'Sweep Semanal gfix (Limpeza de Backversions)',
+      databaseId: 'db-prod',
+      taskType: 'GFIX_SWEEP',
+      cronLabel: 'Domingos às 04:00',
+      enabled: true,
+    },
+  ]);
+
   const [createObjModal, setCreateObjModal] = useState<{ dbId: string; category: ObjectCategory } | null>(null);
   const [blobModal, setBlobModal] = useState<{
     title: string;
@@ -180,6 +252,46 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
+
+  // Auto-check for updates on startup (Electron & Web when repo is configured)
+  useEffect(() => {
+    let active = true;
+    const initUpdater = async () => {
+      let currentVer = APP_VERSION;
+      if (window.ibforgeDesktop?.updater) {
+        try {
+          currentVer = await window.ibforgeDesktop.updater.getVersion();
+          if (active) setAppVersion(currentVer);
+        } catch {
+          // fallback to APP_VERSION
+        }
+      }
+      if (!updaterConfig.autoCheckOnStart || !isValidGithubRepo(updaterConfig.githubRepo)) return;
+      try {
+        let rawRelease: Record<string, unknown> | undefined;
+        if (window.ibforgeDesktop?.updater) {
+          const res = await window.ibforgeDesktop.updater.checkForUpdates(updaterConfig.githubRepo);
+          if (res.ok && res.release) rawRelease = res.release;
+        } else {
+          const res = await fetch(`/api/check-update?repo=${encodeURIComponent(updaterConfig.githubRepo)}`);
+          const data = await res.json();
+          if (res.ok && data.ok && data.release) rawRelease = data.release;
+        }
+        if (rawRelease && active) {
+          const parsed = parseGitHubRelease(rawRelease, currentVer);
+          if (parsed.hasUpdate) {
+            setDetectedRelease(parsed);
+          }
+        }
+      } catch {
+        // silent background check
+      }
+    };
+    initUpdater();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Load persisted workspace from Express backend if available
   useEffect(() => {
@@ -312,6 +424,20 @@ export default function App() {
 
       setDatabases((prev) => prev.map((d) => (d.id === dbId ? updater(d) : d)));
       pushTrace(current.alias, tx.txId, 'DDL_CHANGE', traceMsg, 1.1, 1);
+      setMetadataVersions((prev) => [
+        {
+          id: `ver-${Date.now()}`,
+          databaseId: current.id,
+          databaseAlias: current.alias,
+          objectType: 'METADADO',
+          objectName: traceMsg.split(' ').slice(0, 3).join(' '),
+          author: current.username,
+          timestamp: new Date().toLocaleString('pt-BR').slice(0, 16),
+          comment: traceMsg.slice(0, 80),
+          ddl: traceMsg,
+        },
+        ...prev.slice(0, 49),
+      ]);
     },
     [databases, txMap, pushTrace]
   );
@@ -595,6 +721,59 @@ export default function App() {
         case 'desktop-export':
           setShowDesktopInfo(true);
           break;
+        case 'check-updates':
+          setShowUpdateModal(true);
+          break;
+        case 'dba-transactions':
+        case 'dba-index-advisor':
+        case 'dba-fragmentation':
+        case 'dba-plan-compare':
+        case 'dba-firebird-log':
+        case 'dba-nbackup':
+        case 'dba-profile': {
+          const map: Record<string, DbaSubTab> = {
+            'dba-transactions': 'TRANSACTIONS',
+            'dba-index-advisor': 'INDEX_ADVISOR',
+            'dba-fragmentation': 'FRAGMENTATION',
+            'dba-plan-compare': 'PLAN_COMPARE',
+            'dba-firebird-log': 'FIREBIRD_LOG',
+            'dba-nbackup': 'NBACKUP_REPL',
+            'dba-profile': 'CONN_PROFILE',
+          };
+          const sub = map[action];
+          openOrFocusTab({
+            id: `dba-${db.id}-${sub}`,
+            kind: 'DBA_SUITE',
+            title: `Central DBA (${db.alias})`,
+            dbId: db.id,
+            initialSubTab: sub,
+          });
+          break;
+        }
+        case 'eng-test-data':
+        case 'eng-global-data':
+        case 'eng-version-history':
+        case 'eng-refactor':
+        case 'eng-docs-git':
+        case 'eng-scheduler': {
+          const map: Record<string, EngineeringSubTab> = {
+            'eng-test-data': 'TEST_DATA',
+            'eng-global-data': 'GLOBAL_DATA',
+            'eng-version-history': 'VERSION_HISTORY',
+            'eng-refactor': 'REFACTOR',
+            'eng-docs-git': 'DOCS_GIT',
+            'eng-scheduler': 'SCHEDULER',
+          };
+          const sub = map[action];
+          openOrFocusTab({
+            id: `eng-${db.id}-${sub}`,
+            kind: 'DATA_ENG',
+            title: `Engenharia (${db.alias})`,
+            dbId: db.id,
+            initialSubTab: sub,
+          });
+          break;
+        }
       }
     },
     [activeDb, openNewSqlTab, openOrFocusTab]
@@ -717,10 +896,38 @@ export default function App() {
         return <Search className="w-3.5 h-3.5 text-slate-500" />;
       case 'QUERY_BUILDER':
         return <LayoutGrid className="w-3.5 h-3.5 text-slate-500" />;
+      case 'DBA_SUITE':
+        return <Activity className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />;
+      case 'DATA_ENG':
+        return <BookOpen className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />;
       default:
         return <Cpu className="w-3.5 h-3.5 text-slate-500" />;
     }
   };
+
+  if (systemClosedScreen) {
+    return (
+      <div className="h-screen w-screen flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 p-6 text-center space-y-4">
+        <div className="font-display text-lg font-bold">IBForge Studio encerrado para aplicação da atualização</div>
+        <p className="text-xs text-slate-500 max-w-md">
+          A sessão foi encerrada com segurança e todas as alterações de banco foram preservadas. Clique abaixo para reabrir com a versão mais recente.
+        </p>
+        <button
+          type="button"
+          onClick={() => {
+            if (detectedRelease?.latestVersion) {
+              setAppVersion(detectedRelease.latestVersion);
+              setDetectedRelease(null);
+            }
+            setSystemClosedScreen(false);
+          }}
+          className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded flex items-center gap-1.5"
+        >
+          <RotateCw className="w-3.5 h-3.5" /> Reabrir IBForge Studio
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100">
@@ -730,7 +937,19 @@ export default function App() {
         onToggleTheme={() => setDarkMode((d) => !d)}
         onAction={handleToolAction}
         activeDbAlias={activeDb.alias}
+        activeEnvironment={activeDb.environment}
+        currentVersion={appVersion}
+        availableUpdateVersion={detectedRelease?.hasUpdate ? detectedRelease.latestVersion : undefined}
       />
+
+      {updateBannerMsg && (
+        <div className="px-4 py-1.5 bg-emerald-50 dark:bg-emerald-950/60 border-b border-emerald-200 dark:border-emerald-800 flex items-center justify-between text-xs text-emerald-900 dark:text-emerald-200 shrink-0">
+          <span className="font-medium">{updateBannerMsg}</span>
+          <button type="button" onClick={() => setUpdateBannerMsg(null)} className="text-emerald-700 dark:text-emerald-300 underline">
+            Dispensar
+          </button>
+        </div>
+      )}
 
       {/* Main Split Workspace */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
@@ -986,6 +1205,56 @@ export default function App() {
                   />
                 );
               })()
+            ) : activeTab.kind === 'DBA_SUITE' ? (
+              (() => {
+                const tabDb = databases.find((d) => d.id === activeTab.dbId) || activeDb;
+                return (
+                  <DbaSuiteTab
+                    key={activeTab.id}
+                    db={tabDb}
+                    history={sqlHistory}
+                    initialSubTab={activeTab.initialSubTab}
+                    onUpdateDb={(fn, msg) => updateDatabase(tabDb.id, fn, msg, false)}
+                  />
+                );
+              })()
+            ) : activeTab.kind === 'DATA_ENG' ? (
+              (() => {
+                const tabDb = databases.find((d) => d.id === activeTab.dbId) || activeDb;
+                return (
+                  <DataEngineeringTab
+                    key={activeTab.id}
+                    db={tabDb}
+                    versions={metadataVersions}
+                    tasks={scheduledTasks}
+                    initialSubTab={activeTab.initialSubTab}
+                    onUpdateDb={(fn, msg) => updateDatabase(tabDb.id, fn, msg, false)}
+                    onOpenTable={(tName) => handleOpenObject(tabDb.id, 'TABLE', tName)}
+                    onSendToScript={(script) =>
+                      openOrFocusTab({
+                        id: `script-ref-${Date.now()}`,
+                        kind: 'SCRIPT_EXEC',
+                        title: `Migração (${tabDb.alias})`,
+                        dbId: tabDb.id,
+                        initialScript: script,
+                      })
+                    }
+                    onUpdateTasks={setScheduledTasks}
+                    onRunTask={(task) => {
+                      const now = new Date().toLocaleTimeString('pt-BR');
+                      const msg = `${task.taskType} executado em ${tabDb.alias} com sucesso.`;
+                      setScheduledTasks((prev) =>
+                        prev.map((t) =>
+                          t.id === task.id
+                            ? { ...t, lastRunAt: now, lastStatus: 'SUCESSO', lastLog: msg }
+                            : t
+                        )
+                      );
+                      pushTrace(tabDb.alias, activeTx.txId, 'SERVICE_OP', `SCHEDULER: ${task.name}`, 2.1, 0);
+                    }}
+                  />
+                );
+              })()
             ) : (
               (() => {
                 const tabDb = databases.find((d) => d.id === activeTab.dbId) || activeDb;
@@ -1005,6 +1274,7 @@ export default function App() {
       <footer className="h-7 px-3 bg-slate-50 dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400 shrink-0">
         <div className="flex items-center gap-3 font-mono truncate">
           <span className="font-semibold text-slate-800 dark:text-slate-200">{activeDb.alias}</span>
+          <span>[{activeDb.environment || 'DESENVOLVIMENTO'}]</span>
           <span>Dialect {activeDb.dialect} · {activeDb.charset} · ODS {activeDb.odsVersion}</span>
           <span className="hidden md:inline">Usuário: {activeDb.username}</span>
         </div>
@@ -1051,6 +1321,23 @@ export default function App() {
       )}
 
       {showDesktopInfo && <DesktopInfoModal onClose={() => setShowDesktopInfo(false)} />}
+
+      {showUpdateModal && (
+        <UpdateModal
+          currentVersion={appVersion}
+          config={updaterConfig}
+          release={detectedRelease}
+          onChangeConfig={setUpdaterConfig}
+          onReleaseDetected={setDetectedRelease}
+          onApplyWebUpdate={(nextVer) => {
+            setAppVersion(nextVer);
+            setDetectedRelease(null);
+            setUpdateBannerMsg(`IBForge Studio atualizado e reiniciado na versão v${nextVer} com sucesso!`);
+          }}
+          onCloseSystemWeb={() => setSystemClosedScreen(true)}
+          onClose={() => setShowUpdateModal(false)}
+        />
+      )}
     </div>
   );
 }

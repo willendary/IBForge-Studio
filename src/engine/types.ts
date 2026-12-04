@@ -149,12 +149,54 @@ export interface DiagramPosition {
   y: number;
 }
 
+export type DbEnvironment = 'PRODUCAO' | 'HOMOLOGACAO' | 'DESENVOLVIMENTO';
+
+export interface SshTunnelConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  user: string;
+}
+
+export interface MetadataVersionEntry {
+  id: string;
+  databaseId: string;
+  databaseAlias: string;
+  objectType: string;
+  objectName: string;
+  author: string;
+  timestamp: string;
+  comment: string;
+  ddl: string;
+}
+
+export interface ScheduledTask {
+  id: string;
+  name: string;
+  databaseId: string;
+  taskType: 'GBAK_BACKUP' | 'NBACKUP_INC' | 'GFIX_SWEEP' | 'IBEBLOCK_SCRIPT';
+  cronLabel: string;
+  enabled: boolean;
+  lastRunAt?: string;
+  lastStatus?: 'SUCESSO' | 'ERRO';
+  lastLog?: string;
+  scriptBody?: string;
+}
+
 export interface FirebirdDatabase {
   id: string;
   alias: string;
+  environment?: DbEnvironment;
   server: string;
   port: number;
   filePath: string;
+  fbClientPath?: string;
+  wireCrypt?: 'Required' | 'Enabled' | 'Disabled';
+  sshTunnel?: SshTunnelConfig;
+  nbackupState?: 'NORMAL' | 'STALLED' | 'MERGE';
+  nbackupLevel?: number;
+  replicationMode?: 'NONE' | 'SYNC' | 'ASYNC';
+  replicationJournalSeq?: number;
   charset: 'UTF8' | 'WIN1252' | 'ISO8859_1' | 'NONE';
   dialect: 1 | 3;
   pageSize: 4096 | 8192 | 16384 | 32768;

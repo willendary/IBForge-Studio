@@ -81,3 +81,50 @@ export function toHexDump(text: string): string {
   }
   return lines.join('\n') || '00000000  (vazio)';
 }
+
+export function rowsToExcelXml(sheetName: string, columns: string[], rows: RowRecord[]): string {
+  const esc = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const headerCells = columns
+    .map((c) => `<Cell ss:StyleID="hdr"><Data ss:Type="String">${esc(c)}</Data></Cell>`)
+    .join('');
+  const bodyRows = rows
+    .map((r) => {
+      const cells = columns
+        .map((c) => {
+          const val = r[c];
+          if (val === null || val === undefined) return '<Cell><Data ss:Type="String"></Data></Cell>';
+          if (typeof val === 'number' && Number.isFinite(val)) {
+            return `<Cell><Data ss:Type="Number">${val}</Data></Cell>`;
+          }
+          return `<Cell><Data ss:Type="String">${esc(String(val))}</Data></Cell>`;
+        })
+        .join('');
+      return `   <Row>${cells}</Row>`;
+    })
+    .join('\n');
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Styles>
+  <Style ss:ID="hdr"><Font ss:Bold="1"/><Interior ss:Color="#E2E8F0" ss:Pattern="Solid"/></Style>
+ </Styles>
+ <Worksheet ss:Name="${esc(sheetName.slice(0, 31))}">
+  <Table>
+   <Row>${headerCells}</Row>
+${bodyRows}
+  </Table>
+ </Worksheet>
+</Workbook>`;
+}
+
+export function rowsToMarkdown(columns: string[], rows: RowRecord[]): string {
+  const header = `| ${columns.join(' | ')} |`;
+  const sep = `| ${columns.map(() => '---').join(' | ')} |`;
+  const body = rows.map(
+    (r) => `| ${columns.map((c) => (r[c] === null || r[c] === undefined ? 'NULL' : String(r[c]).replace(/\|/g, '\\|'))).join(' | ')} |`
+  );
+  return [header, sep, ...body].join('\n');
+}
+

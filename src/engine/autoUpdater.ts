@@ -1,0 +1,163 @@
+export const APP_VERSION = '1.0.0';
+export const UPDATER_CONFIG_KEY = 'ibforge_updater_config_v1';
+
+export interface UpdaterConfig {
+  githubRepo: string; // e.g. "usuario/ibforge-studio"
+  autoCheckOnStart: boolean;
+  lastCheckedAt?: string;
+}
+
+export interface ReleaseInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string;
+  htmlUrl: string;
+  assetName?: string;
+  assetDownloadUrl?: string;
+  assetSizeBytes?: number;
+  simulated?: boolean;
+}
+
+export interface UpdateDownloadProgress {
+  percent: number;
+  transferredBytes: number;
+  totalBytes: number;
+}
+
+export interface DesktopUpdaterBridge {
+  getVersion: () => Promise<string>;
+  checkForUpdates: (githubRepo: string) => Promise<{ ok: boolean; release?: Record<string, unknown>; error?: string }>;
+  downloadUpdate: (downloadUrl: string, fileName: string) => Promise<{ ok: boolean; filePath?: string; error?: string }>;
+  installAndRestart: (filePath: string, mode: 'restart' | 'quit') => Promise<{ ok: boolean; error?: string }>;
+  quitApp: () => Promise<void>;
+  relaunchApp: () => Promise<void>;
+  onDownloadProgress: (cb: (progress: UpdateDownloadProgress) => void) => () => void;
+}
+
+declare global {
+  interface Window {
+    ibforgeDesktop?: {
+      platform: string;
+      versions: { electron: string; node: string };
+      updater?: DesktopUpdaterBridge;
+    };
+  }
+}
+
+export function normalizeVersion(v: string): string {
+  return v.trim().replace(/^v/i, '').split('-')[0];
+}
+
+export function compareSemver(a: string, b: string): -1 | 0 | 1 {
+  const pa = normalizeVersion(a).split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = normalizeVersion(b).split('.').map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const va = pa[i] ?? 0;
+    const vb = pb[i] ?? 0;
+    if (va > vb) return 1;
+    if (va < vb) return -1;
+  }
+  return 0;
+}
+
+export function isValidGithubRepo(repo: string): boolean {
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo.trim());
+}
+
+export function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+export function parseGitHubRelease(
+  payload: Record<string, unknown>,
+  currentVersion = APP_VERSION
+): ReleaseInfo {
+  const tagName = String(payload.tag_name || payload.name || currentVersion);
+  const latestVersion = normalizeVersion(tagName);
+  const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
+  const rawAssets = Array.isArray(payload.assets) ? (payload.assets as Record<string, unknown>[]) : [];
+
+  // Prefer Windows Setup.exe, fallback to Portable.exe, fallback to any .exe
+  const exeAssets = rawAssets.filter((a) => String(a.name || '').toLowerCase().endsWith('.exe'));
+  const preferred =
+    exeAssets.find((a) => String(a.name || '').toLowerCase().includes('setup')) ||
+    exeAssets.find((a) => String(a.name || '').toLowerCase().includes('portable')) ||
+    exeAssets[0] ||
+    rawAssets[0];
+
+  return {
+    currentVersion: normalizeVersion(currentVersion),
+    latestVersion,
+    hasUpdate,
+    releaseName: String(payload.name || `IBForge Studio v${latestVersion}`),
+    releaseNotes: String(
+      payload.body ||
+        'Correções de estabilidade, melhorias no motor Firebird SQL/PSQL e otimizações de desempenho.'
+    ),
+    publishedAt: String(payload.published_at || new Date().toISOString()),
+    htmlUrl: String(payload.html_url || ''),
+    assetName: preferred ? String(preferred.name || '') : undefined,
+    assetDownloadUrl: preferred ? String(preferred.browser_download_url || '') : undefined,
+    assetSizeBytes: preferred ? Number(preferred.size || 0) : undefined,
+  };
+}
+
+export function createSimulatedRelease(currentVersion = APP_VERSION): ReleaseInfo {
+  const parts = normalizeVersion(currentVersion).split('.').map((n) => parseInt(n, 10) || 0);
+  const nextVersion = `${parts[0] || 1}.${(parts[1] || 0) + 1}.0`;
+  return {
+    currentVersion: normalizeVersion(currentVersion),
+    latestVersion: nextVersion,
+    hasUpdate: true,
+    releaseName: `IBForge Studio v${nextVersion} — Release Oficial`,
+    releaseNotes: [
+      `Novidades da versão v${nextVersion}:`,
+      '- Atualização do motor Firebird SQL/PSQL com suporte a EXECUTE BLOCK parametrizado',
+      '- Consultor de Índices automático e Monitor Gráfico de Transações (OIT/OAT/OST)',
+      '- Proteção contra comandos destrutivos em bancos de Produção',
+      '- Correções de desempenho no empacotamento Windows Electron (.exe)',
+    ].join('\n'),
+    publishedAt: new Date().toISOString(),
+    htmlUrl: 'https://github.com',
+    assetName: `IBForge-Studio-${nextVersion}-Setup.exe`,
+    assetSizeBytes: 68_420_000,
+    simulated: true,
+  };
+}
+
+export function loadUpdaterConfig(): UpdaterConfig {
+  try {
+    const raw = localStorage.getItem(UPDATER_CONFIG_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        githubRepo: typeof parsed.githubRepo === 'string' ? parsed.githubRepo : '',
+        autoCheckOnStart: parsed.autoCheckOnStart !== false,
+        lastCheckedAt: typeof parsed.lastCheckedAt === 'string' ? parsed.lastCheckedAt : undefined,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { githubRepo: '', autoCheckOnStart: true };
+}
+
+export function saveUpdaterConfig(cfg: UpdaterConfig): void {
+  try {
+    localStorage.setItem(UPDATER_CONFIG_KEY, JSON.stringify(cfg));
+  } catch {
+    // ignore
+  }
+}

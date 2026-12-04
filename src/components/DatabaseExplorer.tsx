@@ -254,7 +254,14 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
             <div key={db.id} className="space-y-0.5">
               {/* Database Node */}
               <div
-                className={`group flex items-center justify-between px-1.5 py-1.5 rounded text-xs transition-colors ${
+                title={`${db.alias} — Ambiente: ${db.environment || 'DESENVOLVIMENTO'} (${db.fbClientPath || 'fbclient.dll padrão'})`}
+                className={`group flex items-center justify-between px-1.5 py-1.5 rounded text-xs transition-colors border-l-2 ${
+                  db.environment === 'PRODUCAO'
+                    ? 'border-l-red-600 dark:border-l-red-500'
+                    : db.environment === 'HOMOLOGACAO'
+                    ? 'border-l-amber-500 dark:border-l-amber-400'
+                    : 'border-l-blue-600 dark:border-l-blue-400'
+                } ${
                   isActive
                     ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-900 dark:text-blue-200 font-semibold'
                     : 'text-slate-800 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800/60 font-medium'
