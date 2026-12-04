@@ -16,7 +16,6 @@ import {
   ReleaseInfo,
   UpdateDownloadProgress,
   UpdaterConfig,
-  createSimulatedRelease,
   formatBytes,
   isValidGithubRepo,
   parseGitHubRelease,
@@ -115,13 +114,6 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     }
   };
 
-  const handleSimulateUpdate = () => {
-    setErrorMsg('');
-    const sim = createSimulatedRelease(currentVersion);
-    onReleaseDetected(sim);
-    setStage('AVAILABLE');
-  };
-
   const handleDownloadAndPrepare = async () => {
     if (!release) return;
     setErrorMsg('');
@@ -130,7 +122,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     setProgress({ percent: 5, transferredBytes: Math.round(totalSize * 0.05), totalBytes: totalSize });
 
     // Real Electron .exe download when running desktop app with real asset URL
-    if (window.ibforgeDesktop?.updater && release.assetDownloadUrl && !release.simulated) {
+    if (window.ibforgeDesktop?.updater && release.assetDownloadUrl) {
       const res = await window.ibforgeDesktop.updater.downloadUpdate(
         release.assetDownloadUrl,
         release.assetName || `IBForge-Studio-${release.latestVersion}-Setup.exe`
@@ -292,7 +284,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   <Download className="w-3.5 h-3.5" />
                   Baixar e Atualizar para v{release.latestVersion}
                 </button>
-                {release.assetDownloadUrl && !isElectron && !release.simulated && (
+                {release.assetDownloadUrl && !isElectron && (
                   <a
                     href={release.assetDownloadUrl}
                     target="_blank"
@@ -368,14 +360,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
         {/* Footer Actions */}
         <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={handleSimulateUpdate}
-            disabled={stage === 'DOWNLOADING'}
-            className="px-2.5 py-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded disabled:opacity-50"
-          >
-            Testar Popup de Atualização (v{Number(currentVersion.split('.')[0] || 1)}.{Number(currentVersion.split('.')[1] || 0) + 1}.0)
-          </button>
+          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+            Origem: GitHub Releases · {config.githubRepo || 'não configurada'}
+          </span>
 
           <div className="flex items-center gap-2">
             <button

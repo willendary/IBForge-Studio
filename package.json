@@ -1,7 +1,7 @@
 {
   "name": "ibforge-studio",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "IBForge Studio — IDE Desktop para Firebird & InterBase",
   "author": "IBForge Studio",
   "main": "electron/main.cjs",
@@ -14,29 +14,33 @@
     "electron": "electron electron/main.cjs",
     "build:exe": "npm run build && npx electron-builder --win --config electron-builder.json --publish never",
     "clean": "rm -rf dist release server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test:engine": "node --test electron/firebirdEngine.test.cjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
     "lucide-react": "^0.546.0",
+    "motion": "^12.23.24",
+    "node-firebird": "^2.21.0",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
-    "vite": "^8.3.0",
-    "express": "^4.21.2",
-    "dotenv": "^17.2.3",
-    "motion": "^12.23.24"
+    "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "^7.0.2"
   }
 }

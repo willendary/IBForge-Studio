@@ -6,6 +6,18 @@ contextBridge.exposeInMainWorld('ibforgeDesktop', {
     electron: process.versions.electron,
     node: process.versions.node,
   },
+  firebird: {
+    connect: (dbId, profile, credentials) =>
+      ipcRenderer.invoke('ibforge:db-connect', { id: dbId, profile, credentials }),
+    disconnect: (dbId) => ipcRenderer.invoke('ibforge:db-disconnect', dbId),
+    query: (dbId, sql, autoCommit) =>
+      ipcRenderer.invoke('ibforge:db-query', { id: dbId, sql, autoCommit }),
+    executeScript: (dbId, sql, stopOnError, autoCommit) =>
+      ipcRenderer.invoke('ibforge:db-script', { id: dbId, sql, stopOnError, autoCommit }),
+    loadMetadata: (dbId) => ipcRenderer.invoke('ibforge:db-metadata', dbId),
+    commit: (dbId) => ipcRenderer.invoke('ibforge:db-commit', dbId),
+    rollback: (dbId) => ipcRenderer.invoke('ibforge:db-rollback', dbId),
+  },
   updater: {
     getVersion: () => ipcRenderer.invoke('ibforge:get-version'),
     checkForUpdates: (githubRepo) => ipcRenderer.invoke('ibforge:check-update', githubRepo),

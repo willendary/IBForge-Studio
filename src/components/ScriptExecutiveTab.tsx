@@ -1,13 +1,16 @@
 import React, { useState } from 'react';
 import { Play, Upload, CheckCircle2, XCircle, Trash2 } from 'lucide-react';
 import { FirebirdDatabase } from '../engine/types';
-import { executeScript } from '../engine/sqlEngine';
+import { DesktopScriptStep } from '../engine/desktopFirebird';
 import { SqlCodeEditor } from './SqlCodeEditor';
 
 interface ScriptExecutiveTabProps {
   db: FirebirdDatabase;
   initialScript?: string;
-  onApplyDb: (nextDb: FirebirdDatabase, traceMsg: string) => void;
+  onRunScript: (script: string, stopOnError: boolean) => Promise<{
+    success: boolean;
+    steps: DesktopScriptStep[];
+  }>;
 }
 
 const DEFAULT_SCRIPT = `/* Script Executive — Suporta SET TERM ^ ; e múltiplos comandos DDL/DML */
@@ -41,7 +44,7 @@ COMMIT WORK;`;
 export const ScriptExecutiveTab: React.FC<ScriptExecutiveTabProps> = ({
   db,
   initialScript,
-  onApplyDb,
+  onRunScript,
 }) => {
   const [script, setScript] = useState(initialScript || DEFAULT_SCRIPT);
   const [stopOnError, setStopOnError] = useState(true);
@@ -50,16 +53,10 @@ export const ScriptExecutiveTab: React.FC<ScriptExecutiveTabProps> = ({
   >([]);
   const [runStatus, setRunStatus] = useState<'IDLE' | 'SUCCESS' | 'ERROR'>('IDLE');
 
-  const handleRun = () => {
-    const res = executeScript(db, script, stopOnError);
+  const handleRun = async () => {
+    const res = await onRunScript(script, stopOnError);
     setSteps(res.steps);
     setRunStatus(res.success ? 'SUCCESS' : 'ERROR');
-    if (res.steps.some((s) => s.success)) {
-      onApplyDb(
-        res.mutatedDatabase,
-        `Script Executive: ${res.steps.filter((s) => s.success).length}/${res.steps.length} instruções aplicadas.`
-      );
-    }
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
