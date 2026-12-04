@@ -339,19 +339,24 @@ export const DesktopInfoModal: React.FC<{ onClose: () => void }> = ({ onClose })
         </div>
         <div className="p-4 space-y-3 leading-relaxed text-slate-700 dark:text-slate-300">
           <p>
-            Este projeto inclui a estrutura completa para execução tanto no navegador quanto como aplicativo desktop nativo Windows, Linux e macOS via <strong>Electron</strong> (arquivos <code className="font-mono">electron/main.cjs</code> e <code className="font-mono">electron/preload.cjs</code>) com persistência local de arquivos de banco de dados em disco (<code className="font-mono">/data/workspace.json</code>).
+            Este projeto inclui a camada desktop nativa em <strong>Electron</strong> (<code className="font-mono">electron/main.cjs</code>) com servidor interno sem dependências externas, configuração <code className="font-mono">electron-builder.json</code> e workflow automático do <strong>GitHub Actions</strong> (<code className="font-mono">.github/workflows/build-windows-exe.yml</code>) para gerar o executável <strong>.exe</strong> do Windows na nuvem.
           </p>
+          <div className="p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded space-y-1.5">
+            <div className="font-semibold text-slate-800 dark:text-slate-200">
+              Baixar o .EXE direto no GitHub (sem compilar no seu PC):
+            </div>
+            <p className="text-[11px] text-slate-600 dark:text-slate-400">
+              Envie as atualizações para o seu repositório no GitHub, abra a aba <strong>Actions</strong> &rarr; clique em <strong>Build Windows EXE</strong> &rarr; aguarde concluir e baixe o pacote <strong>IBForge-Studio-Windows-EXE</strong> em <strong>Artifacts</strong> (contém o instalador e a versão portátil <code className="font-mono">.exe</code>).
+            </p>
+          </div>
           <div className="p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded font-mono text-[11px] space-y-1">
             <div className="flex items-center gap-1.5 text-slate-500 mb-1">
-              <Terminal className="w-3.5 h-3.5" /> Comandos para empacotar como executável desktop (.exe / .AppImage / .dmg):
+              <Terminal className="w-3.5 h-3.5" /> Ou gere o .EXE localmente no Windows:
             </div>
             <div>npm install</div>
             <div>npm install -D electron electron-builder</div>
-            <div>npm run build &amp;&amp; npx electron electron/main.cjs</div>
+            <div>npm run build:exe</div>
           </div>
-          <p className="text-slate-500">
-            Todas as alterações feitas nos bancos de dados, tabelas, triggers, procedures e histórico SQL são sincronizadas automaticamente com o servidor local.
-          </p>
         </div>
         <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex justify-end">
           <button type="button" onClick={onClose} className="px-4 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded">

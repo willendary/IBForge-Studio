@@ -1,7 +1,10 @@
 {
-  "name": "react-example",
+  "name": "ibforge-studio",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "IBForge Studio — IDE Desktop Completa para Firebird & InterBase",
+  "author": "IBForge Studio",
+  "main": "electron/main.cjs",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -9,7 +12,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "electron": "electron electron/main.cjs",
-    "clean": "rm -rf dist server.js",
+    "build:exe": "npm run build && npx electron-builder --win --config electron-builder.json --publish never",
+    "clean": "rm -rf dist release server.js",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
