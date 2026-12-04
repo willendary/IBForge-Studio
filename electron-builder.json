@@ -1,6 +1,7 @@
 {
   "appId": "com.ibforge.studio",
   "productName": "IBForge Studio",
+  "npmRebuild": false,
   "directories": {
     "output": "release"
   },
@@ -11,6 +12,7 @@
     "!node_modules/**/*"
   ],
   "win": {
+    "signAndEditExecutable": false,
     "target": [
       {
         "target": "portable",
@@ -20,10 +22,13 @@
         "target": "nsis",
         "arch": ["x64"]
       }
-    ],
-    "artifactName": "IBForge-Studio-${version}-${os}-${target}.${ext}"
+    ]
+  },
+  "portable": {
+    "artifactName": "IBForge-Studio-${version}-Portable.exe"
   },
   "nsis": {
+    "artifactName": "IBForge-Studio-${version}-Setup.exe",
     "oneClick": false,
     "allowToChangeInstallationDirectory": true,
     "createDesktopShortcut": true,
