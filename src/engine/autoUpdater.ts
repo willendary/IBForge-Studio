@@ -1,4 +1,5 @@
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.0.1';
+export const DEFAULT_GITHUB_REPO = 'willendary/IBForge-Studio';
 export const UPDATER_CONFIG_KEY = 'ibforge_updater_config_v1';
 
 export interface UpdaterConfig {
@@ -143,7 +144,7 @@ export function loadUpdaterConfig(): UpdaterConfig {
     if (raw) {
       const parsed = JSON.parse(raw);
       return {
-        githubRepo: typeof parsed.githubRepo === 'string' ? parsed.githubRepo : '',
+        githubRepo: typeof parsed.githubRepo === 'string' && parsed.githubRepo.trim() ? parsed.githubRepo : DEFAULT_GITHUB_REPO,
         autoCheckOnStart: parsed.autoCheckOnStart !== false,
         lastCheckedAt: typeof parsed.lastCheckedAt === 'string' ? parsed.lastCheckedAt : undefined,
       };
@@ -151,7 +152,7 @@ export function loadUpdaterConfig(): UpdaterConfig {
   } catch {
     // ignore
   }
-  return { githubRepo: '', autoCheckOnStart: true };
+  return { githubRepo: DEFAULT_GITHUB_REPO, autoCheckOnStart: true };
 }
 
 export function saveUpdaterConfig(cfg: UpdaterConfig): void {

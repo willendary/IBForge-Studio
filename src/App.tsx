@@ -100,7 +100,7 @@ export default function App() {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed.databases) && parsed.databases.length > 0) {
+        if (Array.isArray(parsed.databases)) {
           return parsed.databases;
         }
       }
@@ -184,6 +184,7 @@ export default function App() {
 
   // Modals & Auto-Updater state
   const [showRegisterDb, setShowRegisterDb] = useState(false);
+  const [editingDb, setEditingDb] = useState<FirebirdDatabase | null>(null);
   const [showDesktopInfo, setShowDesktopInfo] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [appVersion, setAppVersion] = useState(APP_VERSION);
@@ -298,8 +299,9 @@ export default function App() {
     fetch('/api/workspace')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (data && Array.isArray(data.databases) && data.databases.length > 0) {
+        if (data && Array.isArray(data.databases)) {
           setDatabases(data.databases);
+          setActiveDbId((current) => data.databases.some((db: FirebirdDatabase) => db.id === current) ? current : (data.databases[0]?.id || ''));
           if (Array.isArray(data.sqlHistory)) setSqlHistory(data.sqlHistory);
         }
       })
@@ -968,7 +970,17 @@ export default function App() {
             openNewSqlTab(dbId, `SELECT * FROM ${sysTable};`, true)
           }
           onCreateObject={(dbId, category) => setCreateObjModal({ dbId, category })}
-          onRegisterDb={() => setShowRegisterDb(true)}
+          onRegisterDb={() => { setEditingDb(null); setShowRegisterDb(true); }}
+          onEditDb={(dbId) => { const db = databases.find((item) => item.id === dbId); if (db) { setEditingDb(db); setShowRegisterDb(true); } }}
+          onDeleteDb={(dbId) => {
+            const target = databases.find((item) => item.id === dbId);
+            if (!target || !window.confirm(`Remover a conexão "${target.alias}" do IBForge? O arquivo do banco não será apagado.`)) return;
+            const remaining = databases.filter((item) => item.id !== dbId);
+            setDatabases(remaining);
+            setTabs((prev) => prev.filter((tab) => !('dbId' in tab) || tab.dbId !== dbId));
+            setTxMap((prev) => { const next = { ...prev }; delete next[dbId]; return next; });
+            if (activeDbId === dbId) setActiveDbId(remaining[0]?.id || '');
+          }}
         />
 
         {/* Center MDI Tabbed Workspace */}
@@ -1292,10 +1304,15 @@ export default function App() {
       {/* Modals */}
       {showRegisterDb && (
         <RegisterDbModal
-          onClose={() => setShowRegisterDb(false)}
-          onCreate={(newDb) => {
-            setDatabases((prev) => [...prev, newDb]);
-            setActiveDbId(newDb.id);
+          initialDb={editingDb || undefined}
+          onClose={() => { setShowRegisterDb(false); setEditingDb(null); }}
+          onCreate={(savedDb) => {
+            setDatabases((prev) => editingDb
+              ? prev.map((db) => db.id === editingDb.id ? savedDb : db)
+              : [...prev, savedDb]);
+            setActiveDbId(savedDb.id);
+            setShowRegisterDb(false);
+            setEditingDb(null);
           }}
         />
       )}

@@ -19,6 +19,8 @@ import {
   Plug,
   Unplug,
   FolderCog,
+  Pencil,
+  Trash2,
 } from 'lucide-react';
 import { FirebirdDatabase } from '../engine/types';
 
@@ -45,6 +47,8 @@ interface DatabaseExplorerProps {
   onOpenSystemQuery: (dbId: string, systemTableName: string) => void;
   onCreateObject: (dbId: string, category: ObjectCategory) => void;
   onRegisterDb: () => void;
+  onEditDb: (dbId: string) => void;
+  onDeleteDb: (dbId: string) => void;
 }
 
 const SYSTEM_TABLES = [
@@ -70,6 +74,8 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
   onOpenSystemQuery,
   onCreateObject,
   onRegisterDb,
+  onEditDb,
+  onDeleteDb,
 }) => {
   const [filter, setFilter] = useState('');
   const [showSystemTables, setShowSystemTables] = useState(false);
@@ -285,6 +291,24 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                     }`}
                   />
                   <span className="truncate font-mono text-[12px]">{db.alias}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onEditDb(db.id)}
+                  aria-label={`Editar conexão ${db.alias}`}
+                  title="Editar conexão"
+                  className="p-1 rounded text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-200/70 dark:hover:bg-slate-700"
+                >
+                  <Pencil className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDeleteDb(db.id)}
+                  aria-label={`Remover conexão ${db.alias}`}
+                  title="Remover conexão (não apaga o arquivo)"
+                  className="p-1 rounded text-slate-400 hover:text-red-700 dark:hover:text-red-400 hover:bg-slate-200/70 dark:hover:bg-slate-700"
+                >
+                  <Trash2 className="w-3 h-3" />
                 </button>
                 <button
                   type="button"
