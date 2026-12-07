@@ -52,14 +52,31 @@ function quoteIdentifier(name) {
   return `"${String(name).replace(/"/g, '""')}"`;
 }
 
+const MAX_UI_ROWS = 2000;
+const MAX_CELL_CHARS = 131072; // 128 KB per cell to keep Electron IPC fast & safe
+
 function normalizeValue(value) {
   if (value === null || value === undefined) return null;
+  if (typeof value === 'function') return '[BLOB]';
+  if (typeof value === 'symbol') return String(value);
   if (value instanceof Date) return value.toISOString();
-  if (Buffer.isBuffer(value)) return value.toString('base64');
+  if (Buffer.isBuffer(value)) {
+    if (value.length > 8192) {
+      return `[BLOB ${value.length} bytes]`;
+    }
+    return value.toString('base64');
+  }
   if (typeof value === 'bigint') return value.toString();
+  if (typeof value === 'string') {
+    if (value.length > MAX_CELL_CHARS) {
+      return `${value.slice(0, MAX_CELL_CHARS)}... [${value.length} chars]`;
+    }
+    return value;
+  }
   if (typeof value === 'object') {
     try {
-      return JSON.stringify(value);
+      const json = JSON.stringify(value);
+      return json === undefined ? String(value) : json;
     } catch {
       return String(value);
     }
@@ -68,8 +85,16 @@ function normalizeValue(value) {
 }
 
 function normalizeRows(rows) {
-  if (!Array.isArray(rows)) return rows ? [rows] : [];
+  if (!Array.isArray(rows)) {
+    if (!rows || typeof rows !== 'object') return [];
+    const single = {};
+    for (const [key, value] of Object.entries(rows)) {
+      single[key] = normalizeValue(value);
+    }
+    return [single];
+  }
   return rows.map((row) => {
+    if (!row || typeof row !== 'object') return { VALUE: normalizeValue(row) };
     const next = {};
     for (const [key, value] of Object.entries(row)) {
       next[key] = normalizeValue(value);
@@ -315,9 +340,12 @@ function requireConnection(id) {
 
 function buildQueryResult(statementType, meta, startedAt) {
   const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
-  const rows = meta && Array.isArray(meta.rows) ? normalizeRows(meta.rows) : [];
+  const rawRows = meta && Array.isArray(meta.rows) ? meta.rows : [];
+  const totalReturned = rawRows.length;
+  const truncated = totalReturned > MAX_UI_ROWS;
+  const rows = normalizeRows(truncated ? rawRows.slice(0, MAX_UI_ROWS) : rawRows);
   const fields = meta && Array.isArray(meta.fields) ? meta.fields : [];
-  const affected = meta && typeof meta.affectedRows === 'number' ? meta.affectedRows : rows.length;
+  const affected = meta && typeof meta.affectedRows === 'number' ? meta.affectedRows : totalReturned;
   const prettyType = statementType === 'SELECT' || statementType === 'EXEC_PROC' ? statementType : statementType;
   return {
     success: true,
@@ -327,7 +355,9 @@ function buildQueryResult(statementType, meta, startedAt) {
     rowsAffected: affected,
     message:
       statementType === 'SELECT'
-        ? `${rows.length} registro(s) retornado(s).`
+        ? truncated
+          ? `Exibindo ${MAX_UI_ROWS} de ${totalReturned} registro(s). Use FIRST/ROWS para filtrar.`
+          : `${totalReturned} registro(s) retornado(s).`
         : `${affected} registro(s) afetado(s).`,
     durationMs: Math.max(0.01, Number(durationMs.toFixed(2))),
     prepareMs: 0,
@@ -995,4 +1025,6 @@ module.exports = {
   sqlLiteral,
   quoteIdentifier,
   makeError,
+  normalizeValue,
+  normalizeRows,
 };

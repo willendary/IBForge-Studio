@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, nativeImage } = require('electron');
 const http = require('http');
 const https = require('https');
 const fs = require('fs');
@@ -10,16 +10,28 @@ let mainWindow = null;
 let splashWindow = null;
 let localServer = null;
 
-function getAppIconPath() {
-  const pngPath = path.resolve(__dirname, 'assets', 'icon.png');
-  if (fs.existsSync(pngPath)) return pngPath;
-  const icoPath = path.resolve(__dirname, 'assets', 'icon.ico');
-  if (fs.existsSync(icoPath)) return icoPath;
+function getAppIcon() {
+  const candidates = [
+    path.resolve(__dirname, 'assets', 'icon.ico'),
+    path.resolve(__dirname, 'assets', 'icon.png'),
+  ].map((p) => p.replace('app.asar', 'app.asar.unpacked'));
+
+  for (const file of candidates) {
+    if (fs.existsSync(file)) {
+      const img = nativeImage.createFromPath(file);
+      if (!img.isEmpty()) return img;
+    }
+  }
+  const fallbackPng = path.resolve(__dirname, 'assets', 'icon.png');
+  if (fs.existsSync(fallbackPng)) {
+    const img = nativeImage.createFromPath(fallbackPng);
+    if (!img.isEmpty()) return img;
+  }
   return undefined;
 }
 
 function createSplashWindow() {
-  const iconPath = getAppIconPath();
+  const appIcon = getAppIcon();
   splashWindow = new BrowserWindow({
     width: 560,
     height: 370,
@@ -31,7 +43,7 @@ function createSplashWindow() {
     alwaysOnTop: true,
     skipTaskbar: true,
     show: false,
-    icon: iconPath,
+    icon: appIcon,
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
@@ -383,7 +395,7 @@ function startEmbeddedServer() {
 function createWindow(url) {
   const splashStartedAt = Date.now();
   const minSplashDurationMs = 1750;
-  const iconPath = getAppIconPath();
+  const appIcon = getAppIcon();
 
   mainWindow = new BrowserWindow({
     width: 1440,
@@ -391,7 +403,7 @@ function createWindow(url) {
     minWidth: 1024,
     minHeight: 680,
     show: false,
-    icon: iconPath,
+    icon: appIcon,
     title: `IBForge Studio v${app.getVersion()} — IDE Completa Firebird & InterBase`,
     backgroundColor: '#0a101d',
     webPreferences: {

@@ -66,3 +66,28 @@ test('sqlLiteral escapes quotes and NULL', () => {
 test('quoteIdentifier doubles quotes', () => {
   assert.equal(engine.quoteIdentifier('MINHA"TABELA'), '"MINHA""TABELA"');
 });
+
+test('normalizeRows produces IPC structuredClone-safe rows for binary BLOB functions and buffers', () => {
+  const blobReaderFn = (cb) => cb(null, null);
+  const bigBuf = Buffer.alloc(16384, 0x41);
+  const rows = engine.normalizeRows([
+    {
+      ID: 1,
+      BINARY_BLOB: blobReaderFn,
+      LARGE_BUF: bigBuf,
+      SMALL_BUF: Buffer.from('ok'),
+      CREATED_AT: new Date('2026-01-01T00:00:00.000Z'),
+      BIG: 1234567890123456789n,
+      SYM: Symbol('x'),
+    },
+  ]);
+
+  const cloned = structuredClone(rows);
+  assert.equal(cloned[0].ID, 1);
+  assert.equal(cloned[0].BINARY_BLOB, '[BLOB]');
+  assert.equal(cloned[0].LARGE_BUF, '[BLOB 16384 bytes]');
+  assert.equal(cloned[0].SMALL_BUF, Buffer.from('ok').toString('base64'));
+  assert.equal(cloned[0].CREATED_AT, '2026-01-01T00:00:00.000Z');
+  assert.equal(cloned[0].BIG, '1234567890123456789');
+  assert.equal(cloned[0].SYM, 'Symbol(x)');
+});

@@ -1,6 +1,6 @@
 import type { DesktopFirebirdBridge } from './desktopFirebird';
 
-export const APP_VERSION = '1.2.0';
+export const APP_VERSION = '1.2.1';
 export const DEFAULT_GITHUB_REPO = 'willendary/IBForge-Studio';
 export const UPDATER_CONFIG_KEY = 'ibforge_updater_config_v1';
 
