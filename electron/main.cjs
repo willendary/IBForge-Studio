@@ -279,6 +279,30 @@ function downloadFileWithProgress(urlStr, destPath, onProgress, redirects = 0) {
   });
 }
 
+function getUpdatesTempDir() {
+  return path.join(app.getPath('temp'), 'ibforge-updates');
+}
+
+function cleanupOldUpdateInstallers(keepFileName = '') {
+  try {
+    const dir = getUpdatesTempDir();
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir)) {
+      if (keepFileName && entry === keepFileName) continue;
+      const fullPath = path.join(dir, entry);
+      try {
+        if (fs.statSync(fullPath).isFile()) {
+          fs.unlinkSync(fullPath);
+        }
+      } catch {
+        // Ignore files that may still be locked by an active installer process
+      }
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
 function registerUpdaterIpc() {
   ipcMain.handle('ibforge:get-version', () => app.getVersion());
 
@@ -298,8 +322,9 @@ function registerUpdaterIpc() {
   ipcMain.handle('ibforge:download-update', async (event, { downloadUrl, fileName }) => {
     try {
       const safeName = path.basename(String(fileName || 'IBForge-Studio-Update.exe')).replace(/[^A-Za-z0-9._-]/g, '_');
-      const targetDir = path.join(app.getPath('temp'), 'ibforge-updates');
+      const targetDir = getUpdatesTempDir();
       if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
+      cleanupOldUpdateInstallers(safeName);
       const destPath = path.join(targetDir, safeName);
 
       await downloadFileWithProgress(String(downloadUrl), destPath, (progress) => {
@@ -556,6 +581,7 @@ function createWindow(url) {
 }
 
 app.whenReady().then(async () => {
+  cleanupOldUpdateInstallers();
   registerUpdaterIpc();
   registerFirebirdIpc();
   registerCredentialsIpc();

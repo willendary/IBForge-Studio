@@ -303,19 +303,68 @@ function buildOptions(profile, credentials, createIfMissing) {
   };
 }
 
+function isRetryableAuthOrHandshakeError(err) {
+  if (!err) return false;
+  if (err.gdscode === 335544375) return true; // Unavailable database (common on FB 4/5 auth/wireCrypt mismatch)
+  const msg = String(err.message || err);
+  return /unavailable database|connection to firebird server was lost|wirecrypt|crypt|plugin|srp|auth|incompatible wire/i.test(
+    msg
+  );
+}
+
 async function attachDatabase(profile, credentials) {
   const createIfMissing = Boolean(credentials.createIfMissing);
-  const options = buildOptions(profile, credentials, createIfMissing);
+  const baseOptions = buildOptions(profile, credentials, createIfMissing);
   const attach = createIfMissing ? Firebird.attachOrCreateAsync : Firebird.attachAsync;
-  try {
-    return await attach(options);
-  } catch (err) {
-    const text = String(err && err.message ? err.message : err);
-    if (options.role && /role|RDB\$ADMIN/i.test(text)) {
-      delete options.role;
-      return await attach(options);
+
+  const tryAttach = async (opts) => {
+    try {
+      return await attach(opts);
+    } catch (err) {
+      const text = String(err && err.message ? err.message : err);
+      if (opts.role && /role|RDB\$ADMIN/i.test(text)) {
+        const withoutRole = { ...opts };
+        delete withoutRole.role;
+        return await attach(withoutRole);
+      }
+      throw err;
     }
-    throw err;
+  };
+
+  try {
+    return await tryAttach(baseOptions);
+  } catch (primaryErr) {
+    if (!isRetryableAuthOrHandshakeError(primaryErr)) {
+      throw primaryErr;
+    }
+
+    const fallbacks = [
+      {
+        ...baseOptions,
+        pluginName: Firebird.AUTH_PLUGIN_SRP256 || 'Srp256',
+        wireCrypt: Firebird.WIRE_CRYPT_ENABLE,
+      },
+      {
+        ...baseOptions,
+        pluginName: Firebird.AUTH_PLUGIN_LEGACY || 'Legacy_Auth',
+        wireCrypt: Firebird.WIRE_CRYPT_DISABLE,
+      },
+      {
+        ...baseOptions,
+        pluginName: Firebird.AUTH_PLUGIN_LEGACY || 'Legacy_Auth',
+        wireCrypt: Firebird.WIRE_CRYPT_ENABLE,
+      },
+    ];
+
+    for (const candidate of fallbacks) {
+      try {
+        return await tryAttach(candidate);
+      } catch {
+        // Try next compatible auth/wireCrypt combination
+      }
+    }
+
+    throw primaryErr;
   }
 }
 

@@ -230,10 +230,12 @@ export default function App() {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
 
-  // Auto-check for updates on startup (Electron & Web when repo is configured)
+  // Auto-check for updates on startup + silently every 30 minutes while open
   useEffect(() => {
     let active = true;
-    const initUpdater = async () => {
+    const CHECK_INTERVAL_MS = 30 * 60 * 1000;
+
+    const runUpdateCheck = async (openModalIfFound: boolean) => {
       let currentVer = APP_VERSION;
       if (window.ibforgeDesktop?.updater) {
         try {
@@ -258,18 +260,26 @@ export default function App() {
           const parsed = parseGitHubRelease(rawRelease, currentVer);
           if (parsed.hasUpdate) {
             setDetectedRelease(parsed);
-            setShowUpdateModal(true);
+            if (openModalIfFound) {
+              setShowUpdateModal(true);
+            }
           }
         }
       } catch {
         // silent background check
       }
     };
-    initUpdater();
+
+    void runUpdateCheck(true);
+    const intervalId = window.setInterval(() => {
+      void runUpdateCheck(false);
+    }, CHECK_INTERVAL_MS);
+
     return () => {
       active = false;
+      window.clearInterval(intervalId);
     };
-  }, []);
+  }, [updaterConfig.autoCheckOnStart, updaterConfig.githubRepo]);
 
   // Load persisted workspace from Express backend if available
   useEffect(() => {

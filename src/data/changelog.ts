@@ -17,6 +17,31 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.3.1',
+    date: '2026-12-07',
+    headline: 'Conexão automática em Firebird 4/5, limpeza de instaladores e aviso em segundo plano',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Conexão automática em Firebird 4.0 e 5.0 (Srp256 / Legacy_Auth / WireCrypt)',
+        description:
+          'Corrige o erro "Unavailable database" em servidores Firebird 4/5 com AuthServer=Srp256/Legacy_Auth ou WireCrypt=Disabled negociando automaticamente o plugin compatível.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Verificação periódica de atualizações com o app aberto',
+        description:
+          'A cada 30 minutos o IBForge Studio verifica silenciosamente novas versões e acende o botão "Atualizar" no topo sem interromper seu trabalho.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Limpeza automática de instaladores antigos',
+        description:
+          'Remove automaticamente arquivos .exe antigos de %TEMP%\\ibforge-updates ao iniciar o sistema e antes de novos downloads.',
+      },
+    ],
+  },
+  {
     version: '1.3.0',
     date: '2026-12-07',
     headline: 'Execução SQL confiável, senhas salvas com segurança e O que há de novo',
