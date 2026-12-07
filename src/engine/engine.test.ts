@@ -5,7 +5,7 @@ import { executeSql, executeScript, executeStoredProcedure, splitFirebirdScript 
 import { extractDatabaseMetadata, generateTableDDL, getTableDependencies } from './ddlGenerator';
 import { compareDatabases, compareTableData, buildSyncScript } from './comparer';
 import { IBEBLOCK_TEMPLATES, runIbeBlock } from './ibeblock';
-import { createPsqlDebugSession } from './psqlDebugger';
+import { createPsqlDebugSession, createPsqlDebugSessionAsync } from './psqlDebugger';
 
 test('SELECT with LEFT JOIN, GROUP BY, aggregates, and ORDER BY works accurately', () => {
   const [prod] = createInitialDatabases();
@@ -191,4 +191,72 @@ test('PSQL Debugger generates step-by-step execution frames with watch variables
   assert.equal(lastStep.variables.O_NOME, 'Distribuidora Horizonte S/A');
   assert.equal(lastStep.variables.O_LIMITE_DISPONIVEL, 74550);
   assert.equal(lastStep.outputRows.length, 1);
+});
+
+test('PSQL Debugger supports nested IF/ELSE, WHILE, comments, changedVars and live async runQuery', async () => {
+  const [prod] = createInitialDatabases();
+  const customProc = {
+    name: 'SP_TESTE_DEBUG',
+    params: [
+      { name: 'P_LIMITE', direction: 'IN' as const, dataType: 'INTEGER' },
+      { name: 'O_TOTAL', direction: 'OUT' as const, dataType: 'INTEGER' },
+    ],
+    body: `/* comentario
+       multilinha */
+DECLARE VARIABLE V_I INTEGER = 0;
+BEGIN
+  O_TOTAL = 0; -- zera acumulador
+  WHILE (V_I < P_LIMITE) DO
+  BEGIN
+    V_I = V_I + 1;
+    IF (V_I = 2) THEN
+    BEGIN
+      O_TOTAL = O_TOTAL + 10;
+    END
+    ELSE
+    BEGIN
+      O_TOTAL = O_TOTAL + 1;
+    END
+  END
+  FOR SELECT ID, VALOR FROM RECIBOS INTO :V_I, :O_TOTAL DO
+  BEGIN
+    O_TOTAL = O_TOTAL + V_I;
+    SUSPEND;
+  END
+END`,
+  };
+
+  const session = await createPsqlDebugSessionAsync(
+    prod,
+    customProc,
+    { P_LIMITE: 3 },
+    [],
+    {
+      runQuery: async () => ({
+        success: true,
+        statementType: 'SELECT',
+        columns: [
+          { name: 'ID', dataType: 'INTEGER' },
+          { name: 'VALOR', dataType: 'INTEGER' },
+        ],
+        rows: [
+          { ID: 5, VALOR: 100 },
+          { ID: 7, VALOR: 200 },
+        ],
+        rowsAffected: 2,
+        message: '2 registro(s)',
+        durationMs: 1,
+        prepareMs: 0,
+        perfStats: [],
+      }),
+    }
+  );
+
+  assert.equal(session.error, undefined);
+  assert.equal(session.usedRealDatabase, true);
+  const lastStep = session.steps[session.steps.length - 1];
+  assert.equal(lastStep.outputRows.length, 2);
+  assert.equal(lastStep.outputRows[0].O_TOTAL, 105);
+  assert.equal(lastStep.outputRows[1].O_TOTAL, 207);
+  assert.ok(session.steps.some((s) => s.changedVars?.includes('O_TOTAL')));
 });

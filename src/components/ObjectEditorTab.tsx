@@ -1,13 +1,19 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Play,
   Save,
   Bug,
   StepForward,
+  StepBack,
   FastForward,
   RotateCcw,
   Plus,
   Terminal,
+  Loader2,
+  Database,
+  ListTree,
+  Table2,
+  Variable,
 } from 'lucide-react';
 import {
   DebugSession,
@@ -27,7 +33,7 @@ import {
   generateTriggerDDL,
   generateViewDDL,
 } from '../engine/ddlGenerator';
-import { createPsqlDebugSession } from '../engine/psqlDebugger';
+import { createPsqlDebugSessionAsync } from '../engine/psqlDebugger';
 import { sqlLiteral } from '../engine/sqlUtils';
 import { SqlCodeEditor } from './SqlCodeEditor';
 
@@ -70,6 +76,8 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
   const [procResult, setProcResult] = useState<QueryResult | null>(null);
   const [debugBreakpoints, setDebugBreakpoints] = useState<number[]>([]);
   const [debugSession, setDebugSession] = useState<DebugSession | null>(null);
+  const [debugBusy, setDebugBusy] = useState(false);
+  const [debugInspectorTab, setDebugInspectorTab] = useState<'WATCH' | 'OUTPUT' | 'TRACE'>('WATCH');
 
   // --- VIEW EDITOR ---
   const view = category === 'VIEW' ? db.views.find((v) => v.name === objectName) : undefined;
@@ -122,17 +130,128 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
   const [pkgHeader, setPkgHeader] = useState(pkg?.header || '');
   const [pkgBody, setPkgBody] = useState(pkg?.body || '');
 
-  const parseProcParams = (): Record<string, SqlValue> => {
+  const parseProcParams = useCallback((): Record<string, SqlValue> => {
     const out: Record<string, SqlValue> = {};
     if (!proc) return out;
     for (const p of proc.params.filter((x) => x.direction === 'IN')) {
       const raw = procParamInputs[p.name] ?? '';
-      if (raw === '') out[p.name] = null;
-      else if (p.dataType.includes('INT') || p.dataType.includes('NUMERIC')) out[p.name] = Number(raw);
-      else out[p.name] = raw;
+      if (raw === '') {
+        out[p.name] = null;
+      } else if (/INT|NUMERIC|DECIMAL|DOUBLE|FLOAT/i.test(p.dataType)) {
+        const num = Number(raw.replace(',', '.'));
+        out[p.name] = Number.isNaN(num) ? raw : num;
+      } else {
+        out[p.name] = raw;
+      }
     }
     return out;
-  };
+  }, [proc, procParamInputs]);
+
+  const startDebugSession = useCallback(
+    async (runToFirstBreakpoint = false) => {
+      if (!proc || debugBusy) return;
+      setDebugBusy(true);
+      setProcTab('DEBUG');
+      try {
+        const procDraft = { ...proc, body: procBody };
+        const session = await createPsqlDebugSessionAsync(
+          db,
+          procDraft,
+          parseProcParams(),
+          debugBreakpoints,
+          {
+            runQuery: db.connected ? (sql) => onRunSql(sql) : undefined,
+          }
+        );
+        if (runToFirstBreakpoint && session.steps.length > 1) {
+          let idx = 1;
+          while (idx < session.steps.length - 1) {
+            if (debugBreakpoints.includes(session.steps[idx].lineNumber)) break;
+            idx++;
+          }
+          session.currentStepIndex = Math.min(idx, session.steps.length - 1);
+          session.finished = session.currentStepIndex >= session.steps.length - 1;
+        }
+        setDebugSession(session);
+      } finally {
+        setDebugBusy(false);
+      }
+    },
+    [db, debugBreakpoints, debugBusy, onRunSql, parseProcParams, proc, procBody]
+  );
+
+  const handleStepOver = useCallback(() => {
+    if (debugBusy) return;
+    if (!debugSession) {
+      void startDebugSession(false);
+      return;
+    }
+    if (debugSession.finished) return;
+    const nextIdx = Math.min(debugSession.steps.length - 1, debugSession.currentStepIndex + 1);
+    setDebugSession({
+      ...debugSession,
+      currentStepIndex: nextIdx,
+      finished: nextIdx >= debugSession.steps.length - 1,
+    });
+  }, [debugBusy, debugSession, startDebugSession]);
+
+  const handleStepBack = useCallback(() => {
+    if (debugBusy || !debugSession || debugSession.currentStepIndex <= 0) return;
+    const prevIdx = Math.max(0, debugSession.currentStepIndex - 1);
+    setDebugSession({
+      ...debugSession,
+      currentStepIndex: prevIdx,
+      finished: false,
+    });
+  }, [debugBusy, debugSession]);
+
+  const handleRunToBreakpoint = useCallback(() => {
+    if (debugBusy) return;
+    if (!debugSession) {
+      void startDebugSession(true);
+      return;
+    }
+    if (debugSession.finished) return;
+    let idx = debugSession.currentStepIndex + 1;
+    while (idx < debugSession.steps.length - 1) {
+      if (debugBreakpoints.includes(debugSession.steps[idx].lineNumber)) break;
+      idx++;
+    }
+    const targetIdx = Math.min(idx, debugSession.steps.length - 1);
+    setDebugSession({
+      ...debugSession,
+      currentStepIndex: targetIdx,
+      finished: targetIdx >= debugSession.steps.length - 1,
+    });
+  }, [debugBreakpoints, debugBusy, debugSession, startDebugSession]);
+
+  // Global keyboard shortcuts when PSQL Debugger tab is active (F8, Shift+F8, F9, Ctrl+F2)
+  useEffect(() => {
+    if (category !== 'PROCEDURE' || !proc || procTab !== 'DEBUG') return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'F8') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.shiftKey) {
+          handleStepBack();
+        } else {
+          handleStepOver();
+        }
+      } else if (e.key === 'F9') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleRunToBreakpoint();
+      } else if (e.key === 'F2' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        e.stopPropagation();
+        setDebugSession(null);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [category, proc, procTab, handleStepOver, handleStepBack, handleRunToBreakpoint]);
 
   // RENDER PROCEDURE
   if (category === 'PROCEDURE' && proc) {
@@ -166,34 +285,7 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
     };
 
     const handleStartDebug = () => {
-      const procDraft = { ...proc, body: procBody };
-      const session = createPsqlDebugSession(db, procDraft, parseProcParams(), debugBreakpoints);
-      setDebugSession(session);
-      setProcTab('DEBUG');
-    };
-
-    const handleStepOver = () => {
-      if (!debugSession) return;
-      const nextIdx = Math.min(debugSession.steps.length - 1, debugSession.currentStepIndex + 1);
-      setDebugSession({
-        ...debugSession,
-        currentStepIndex: nextIdx,
-        finished: nextIdx >= debugSession.steps.length - 1,
-      });
-    };
-
-    const handleRunToBreakpoint = () => {
-      if (!debugSession) return;
-      let idx = debugSession.currentStepIndex + 1;
-      while (idx < debugSession.steps.length - 1) {
-        if (debugBreakpoints.includes(debugSession.steps[idx].lineNumber)) break;
-        idx++;
-      }
-      setDebugSession({
-        ...debugSession,
-        currentStepIndex: Math.min(idx, debugSession.steps.length - 1),
-        finished: idx >= debugSession.steps.length - 1,
-      });
+      void startDebugSession(false);
     };
 
     return (
@@ -378,15 +470,31 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <button
                     type="button"
+                    disabled={debugBusy}
                     onClick={handleStartDebug}
-                    className="px-2.5 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded flex items-center gap-1"
+                    className="px-2.5 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded flex items-center gap-1"
                   >
-                    <Play className="w-3.5 h-3.5" /> Iniciar Sessão
+                    {debugBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Play className="w-3.5 h-3.5" />
+                    )}
+                    {debugBusy ? 'Analisando...' : debugSession ? 'Reexecutar' : 'Iniciar Sessão'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleStepBack}
+                    disabled={debugBusy || !debugSession || debugSession.currentStepIndex <= 0}
+                    title="Voltar 1 passo (Shift+F8)"
+                    className="px-2.5 py-1.5 font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 rounded hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 flex items-center gap-1"
+                  >
+                    <StepBack className="w-3.5 h-3.5" /> Voltar (Shift+F8)
                   </button>
                   <button
                     type="button"
                     onClick={handleStepOver}
-                    disabled={!debugSession || debugSession.finished}
+                    disabled={debugBusy || Boolean(debugSession?.finished)}
+                    title="Avançar 1 passo (F8)"
                     className="px-2.5 py-1.5 font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 rounded hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 flex items-center gap-1"
                   >
                     <StepForward className="w-3.5 h-3.5" /> Step Over (F8)
@@ -394,7 +502,8 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                   <button
                     type="button"
                     onClick={handleRunToBreakpoint}
-                    disabled={!debugSession || debugSession.finished}
+                    disabled={debugBusy || Boolean(debugSession?.finished)}
+                    title="Continuar até próximo breakpoint ou fim (F9)"
                     className="px-2.5 py-1.5 font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 rounded hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 flex items-center gap-1"
                   >
                     <FastForward className="w-3.5 h-3.5" /> Continuar (F9)
@@ -402,18 +511,48 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                   <button
                     type="button"
                     onClick={() => setDebugSession(null)}
-                    disabled={!debugSession}
-                    className="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 rounded hover:bg-slate-100 disabled:opacity-40 flex items-center gap-1"
+                    disabled={debugBusy || !debugSession}
+                    title="Limpar sessão (Ctrl+F2)"
+                    className="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 rounded hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 flex items-center gap-1"
                   >
-                    <RotateCcw className="w-3.5 h-3.5" /> Reiniciar
+                    <RotateCcw className="w-3.5 h-3.5" /> Parar (Ctrl+F2)
                   </button>
                 </div>
-                <div className="text-slate-500 font-mono">
-                  {debugSession
-                    ? `Passo ${debugSession.currentStepIndex + 1} de ${debugSession.steps.length} · Linha ${activeFrame?.lineNumber ?? '-'}`
-                    : 'Clique nos pontos da margem esquerda para definir breakpoints'}
+                <div className="flex items-center gap-2 text-slate-500 font-mono">
+                  {debugSession?.usedRealDatabase && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] rounded-full bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                      <Database className="w-3 h-3" /> SELECT ao vivo
+                    </span>
+                  )}
+                  <span>
+                    {debugSession
+                      ? `Passo ${debugSession.currentStepIndex + 1}/${debugSession.steps.length} · Linha ${activeFrame?.lineNumber ?? '-'}${debugSession.finished ? ' (Fim)' : ''}`
+                      : 'Clique no número da linha para breakpoint · F8/F9 inicia direto'}
+                  </span>
                 </div>
               </div>
+
+              {/* Inline Input Parameters Bar (when procedure has IN params) */}
+              {inParams.length > 0 && (
+                <div className="px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md flex flex-wrap items-center gap-3 text-xs">
+                  <span className="font-semibold text-slate-600 dark:text-slate-400 shrink-0">
+                    Parâmetros IN:
+                  </span>
+                  {inParams.map((p) => (
+                    <label key={p.name} className="flex items-center gap-1.5">
+                      <span className="font-mono text-blue-700 dark:text-blue-400">{p.name}</span>
+                      <input
+                        value={procParamInputs[p.name] ?? ''}
+                        onChange={(e) =>
+                          setProcParamInputs((prev) => ({ ...prev, [p.name]: e.target.value }))
+                        }
+                        placeholder={p.dataType}
+                        className="w-28 px-2 py-0.5 font-mono text-xs border border-slate-200 dark:border-slate-700 rounded bg-slate-50 dark:bg-slate-900"
+                      />
+                    </label>
+                  ))}
+                </div>
+              )}
 
               <div className="flex-1 min-h-[320px] grid grid-cols-1 lg:grid-cols-3 gap-3">
                 <div className="lg:col-span-2 min-h-0 flex flex-col">
@@ -431,37 +570,172 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                   />
                 </div>
 
-                {/* Watch Variables & Call Stack */}
-                <div className="border border-slate-200 dark:border-slate-800 rounded-md flex flex-col overflow-hidden text-xs">
-                  <div className="px-3 py-2 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 font-semibold">
-                    Watch Variables (Local &amp; Params)
+                {/* Watch Variables, SUSPEND Output & Execution Trace */}
+                <div className="border border-slate-200 dark:border-slate-800 rounded-md flex flex-col overflow-hidden text-xs bg-white dark:bg-slate-950">
+                  <div className="flex items-center bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => setDebugInspectorTab('WATCH')}
+                      className={`flex-1 px-2.5 py-2 font-semibold flex items-center justify-center gap-1 border-b-2 transition-colors ${
+                        debugInspectorTab === 'WATCH'
+                          ? 'border-blue-600 text-blue-700 dark:text-blue-400 bg-white dark:bg-slate-950'
+                          : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <Variable className="w-3.5 h-3.5" />
+                      Variáveis
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDebugInspectorTab('OUTPUT')}
+                      className={`flex-1 px-2.5 py-2 font-semibold flex items-center justify-center gap-1 border-b-2 transition-colors ${
+                        debugInspectorTab === 'OUTPUT'
+                          ? 'border-blue-600 text-blue-700 dark:text-blue-400 bg-white dark:bg-slate-950'
+                          : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <Table2 className="w-3.5 h-3.5" />
+                      Saída ({activeFrame?.outputRows.length ?? 0})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDebugInspectorTab('TRACE')}
+                      className={`flex-1 px-2.5 py-2 font-semibold flex items-center justify-center gap-1 border-b-2 transition-colors ${
+                        debugInspectorTab === 'TRACE'
+                          ? 'border-blue-600 text-blue-700 dark:text-blue-400 bg-white dark:bg-slate-950'
+                          : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <ListTree className="w-3.5 h-3.5" />
+                      Trace ({debugSession?.steps.length ?? 0})
+                    </button>
                   </div>
-                  <div className="flex-1 overflow-auto divide-y divide-slate-100 dark:divide-slate-800 font-mono">
-                    {activeFrame ? (
-                      Object.entries(activeFrame.variables).map(([k, v]) => (
-                        <div key={k} className="px-3 py-1.5 flex items-center justify-between gap-2">
-                          <span className="text-blue-800 dark:text-blue-300 font-medium">{k}</span>
-                          <span className="text-slate-800 dark:text-slate-200 truncate">
-                            {v === null ? <i className="text-slate-400">NULL</i> : String(v)}
-                          </span>
+
+                  {/* Tab 1: Watch Variables */}
+                  {debugInspectorTab === 'WATCH' && (
+                    <div className="flex-1 overflow-auto divide-y divide-slate-100 dark:divide-slate-800 font-mono">
+                      {activeFrame ? (
+                        Object.entries(activeFrame.variables).length === 0 ? (
+                          <div className="p-3 text-slate-400 font-sans">Nenhuma variável declarada.</div>
+                        ) : (
+                          Object.entries(activeFrame.variables).map(([k, v]) => {
+                            const changed = Boolean(activeFrame.changedVars?.includes(k));
+                            return (
+                              <div
+                                key={k}
+                                className={`px-3 py-1.5 flex items-center justify-between gap-2 transition-colors ${
+                                  changed ? 'bg-amber-50 dark:bg-amber-950/40' : ''
+                                }`}
+                              >
+                                <span className="flex items-center gap-1.5 min-w-0">
+                                  <span className="text-blue-800 dark:text-blue-300 font-medium truncate">
+                                    {k}
+                                  </span>
+                                  {changed && (
+                                    <span className="px-1 py-0.2 text-[9px] font-sans font-semibold rounded bg-amber-200/80 dark:bg-amber-800/70 text-amber-900 dark:text-amber-200">
+                                      alterada
+                                    </span>
+                                  )}
+                                </span>
+                                <span
+                                  title={v === null ? 'NULL' : String(v)}
+                                  className="text-slate-800 dark:text-slate-200 truncate max-w-[140px]"
+                                >
+                                  {v === null ? <i className="text-slate-400">NULL</i> : String(v)}
+                                </span>
+                              </div>
+                            );
+                          })
+                        )
+                      ) : (
+                        <div className="p-3 text-slate-400 font-sans">
+                          Pressione <kbd className="font-mono font-semibold">F8</kbd>,{' '}
+                          <kbd className="font-mono font-semibold">F9</kbd> ou clique em{' '}
+                          <b>Iniciar Sessão</b> para inspecionar variáveis passo a passo.
                         </div>
-                      ))
-                    ) : (
-                      <div className="p-3 text-slate-400 font-sans">
-                        Inicie a sessão de depuração para inspecionar variáveis em tempo real.
-                      </div>
-                    )}
-                  </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Tab 2: Output Rows (SUSPEND) */}
+                  {debugInspectorTab === 'OUTPUT' && (
+                    <div className="flex-1 overflow-auto">
+                      {!activeFrame || activeFrame.outputRows.length === 0 ? (
+                        <div className="p-3 text-slate-400">
+                          Nenhuma linha emitida por <code className="font-mono">SUSPEND</code> até este passo.
+                        </div>
+                      ) : (
+                        <table className="w-full text-left border-collapse font-mono text-[11px]">
+                          <thead className="sticky top-0 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
+                            <tr>
+                              <th className="px-2 py-1 text-slate-400">#</th>
+                              {Object.keys(activeFrame.outputRows[0]).map((col) => (
+                                <th key={col} className="px-2 py-1 text-slate-700 dark:text-slate-300">
+                                  {col}
+                                </th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                            {activeFrame.outputRows.map((row, rIdx) => (
+                              <tr key={rIdx}>
+                                <td className="px-2 py-1 text-slate-400">{rIdx + 1}</td>
+                                {Object.values(row).map((val, cIdx) => (
+                                  <td key={cIdx} className="px-2 py-1 truncate max-w-[120px]">
+                                    {val === null ? <i className="text-slate-400">NULL</i> : String(val)}
+                                  </td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Tab 3: Clickable Step Trace */}
+                  {debugInspectorTab === 'TRACE' && (
+                    <div className="flex-1 overflow-auto divide-y divide-slate-100 dark:divide-slate-800 font-mono text-[11px]">
+                      {debugSession ? (
+                        debugSession.steps.map((st, idx) => {
+                          const isCurrent = idx === debugSession.currentStepIndex;
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() =>
+                                setDebugSession({
+                                  ...debugSession,
+                                  currentStepIndex: idx,
+                                  finished: idx >= debugSession.steps.length - 1,
+                                })
+                              }
+                              className={`w-full px-2.5 py-1.5 text-left flex items-center gap-2 transition-colors ${
+                                isCurrent
+                                  ? 'bg-amber-100 dark:bg-amber-900/50 text-amber-950 dark:text-amber-100 font-semibold'
+                                  : 'hover:bg-slate-50 dark:hover:bg-slate-900 text-slate-700 dark:text-slate-300'
+                              }`}
+                            >
+                              <span className="text-slate-400 shrink-0">L{st.lineNumber}</span>
+                              <span className="truncate">{st.statement}</span>
+                            </button>
+                          );
+                        })
+                      ) : (
+                        <div className="p-3 text-slate-400 font-sans">Nenhuma sessão ativa.</div>
+                      )}
+                    </div>
+                  )}
+
                   {activeFrame && (
                     <div className="p-2.5 bg-slate-50 dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 space-y-1">
-                      <div className="font-semibold text-slate-700 dark:text-slate-300">Log do Passo</div>
+                      <div className="font-semibold text-slate-700 dark:text-slate-300">
+                        Linha {activeFrame.lineNumber} · Log do Passo
+                      </div>
                       <div className="text-slate-600 dark:text-slate-400">{activeFrame.log}</div>
                       {debugSession?.error && (
-                        <div className="text-red-600 font-mono">{debugSession.error}</div>
-                      )}
-                      {activeFrame.outputRows.length > 0 && (
-                        <div className="text-emerald-700 dark:text-emerald-400 font-mono">
-                          SUSPEND emitidos: {activeFrame.outputRows.length} linha(s)
+                        <div className="text-red-600 dark:text-red-400 font-mono break-words">
+                          {debugSession.error}
                         </div>
                       )}
                     </div>

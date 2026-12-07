@@ -17,6 +17,37 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.4.1',
+    date: '2026-12-07',
+    headline: 'Depurador PSQL reformulado — atalhos F8/Shift+F8/F9 reais, SELECT ao vivo no Firebird e Watch/Saída/Trace',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Atalhos F8, Shift+F8, F9 e Ctrl+F2 funcionando no Depurador PSQL',
+        description:
+          'Corrigido o bug onde F8 (Step Over) e F9 (Continuar) não respondiam pelo teclado. Agora F8/F9 iniciam e avançam a depuração direto, Shift+F8 volta 1 passo e Ctrl+F2 para a sessão.',
+      },
+      {
+        kind: 'feature',
+        title: 'SELECT e FOR SELECT executados ao vivo no Firebird durante o debug',
+        description:
+          'Consultas de leitura dentro de Stored Procedures agora consultam os dados reais do banco conectado (mantendo INSERT/UPDATE/DELETE simulados com segurança para não alterar dados reais).',
+      },
+      {
+        kind: 'fix',
+        title: 'Novo parser PSQL com suporte a blocos IF/ELSE, WHILE, FOR SELECT e comentários',
+        description:
+          'Suporte completo a blocos BEGIN...END aninhados, IF/ELSE, WHILE, EXIT, LEAVE, DECLARE com valor inicial e comentários /* ... */ multilinha.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Visualizador de código com linha destacada, auto-scroll e painel Watch/Saída/Trace',
+        description:
+          'A linha em execução agora fica destacada por inteiro com seta ▶ e acompanha o scroll; clique no número da linha para breakpoint; variáveis alteradas ficam em destaque e a saída do SUSPEND aparece em tabela.',
+      },
+    ],
+  },
+  {
     version: '1.4.0',
     date: '2026-12-07',
     headline: 'Sprint Produtividade IDE — Command Palette, botão direito no Explorer, seletor nativo e cancelamento SQL',

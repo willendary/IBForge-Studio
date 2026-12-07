@@ -328,6 +328,7 @@ export interface DebugFrame {
   lineNumber: number;
   statement: string;
   variables: Record<string, SqlValue>;
+  changedVars?: string[];
   outputRows: RowRecord[];
   log: string;
 }
@@ -341,4 +342,5 @@ export interface DebugSession {
   steps: DebugFrame[];
   finished: boolean;
   error?: string;
+  usedRealDatabase?: boolean;
 }
