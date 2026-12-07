@@ -69,6 +69,7 @@ import { MetadataSearchTab } from './components/MetadataSearchTab';
 import { DbaSuiteTab, DbaSubTab } from './components/DbaSuiteTab';
 import { DataEngineeringTab, EngineeringSubTab } from './components/DataEngineeringTab';
 import { UpdateModal } from './components/UpdateModal';
+import { SplashScreen } from './components/SplashScreen';
 import {
   BlobViewerModal,
   ConnectDbModal,
@@ -169,6 +170,13 @@ export default function App() {
   const [connectBusy, setConnectBusy] = useState(false);
   const [showDesktopInfo, setShowDesktopInfo] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [showWebSplash, setShowWebSplash] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    const forceSplash = new URLSearchParams(window.location.search).get('splash') === '1';
+    if (forceSplash) return true;
+    // In Electron desktop, the native frameless splash window handles startup animation.
+    return !window.ibforgeDesktop;
+  });
   const [appVersion, setAppVersion] = useState(APP_VERSION);
   const [updaterConfig, setUpdaterConfig] = useState<UpdaterConfig>(() => loadUpdaterConfig());
   const [detectedRelease, setDetectedRelease] = useState<ReleaseInfo | null>(null);
@@ -1547,6 +1555,10 @@ export default function App() {
           onCloseSystemWeb={() => setSystemClosedScreen(true)}
           onClose={() => setShowUpdateModal(false)}
         />
+      )}
+
+      {showWebSplash && (
+        <SplashScreen version={appVersion} onComplete={() => setShowWebSplash(false)} />
       )}
     </div>
   );

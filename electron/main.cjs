@@ -7,7 +7,52 @@ const { spawn } = require('child_process');
 const firebirdEngine = require('./firebirdEngine.cjs');
 
 let mainWindow = null;
+let splashWindow = null;
 let localServer = null;
+
+function getAppIconPath() {
+  const pngPath = path.resolve(__dirname, 'assets', 'icon.png');
+  if (fs.existsSync(pngPath)) return pngPath;
+  const icoPath = path.resolve(__dirname, 'assets', 'icon.ico');
+  if (fs.existsSync(icoPath)) return icoPath;
+  return undefined;
+}
+
+function createSplashWindow() {
+  const iconPath = getAppIconPath();
+  splashWindow = new BrowserWindow({
+    width: 560,
+    height: 370,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    movable: true,
+    center: true,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    show: false,
+    icon: iconPath,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  const splashPath = path.join(__dirname, 'splash.html');
+  splashWindow.loadFile(splashPath, { query: { v: app.getVersion() } });
+
+  splashWindow.once('ready-to-show', () => {
+    if (splashWindow && !splashWindow.isDestroyed()) {
+      splashWindow.show();
+    }
+  });
+
+  splashWindow.on('closed', () => {
+    splashWindow = null;
+  });
+
+  return splashWindow;
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -336,13 +381,19 @@ function startEmbeddedServer() {
 }
 
 function createWindow(url) {
+  const splashStartedAt = Date.now();
+  const minSplashDurationMs = 1750;
+  const iconPath = getAppIconPath();
+
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1024,
     minHeight: 680,
+    show: false,
+    icon: iconPath,
     title: `IBForge Studio v${app.getVersion()} — IDE Completa Firebird & InterBase`,
-    backgroundColor: '#ffffff',
+    backgroundColor: '#0a101d',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -353,6 +404,38 @@ function createWindow(url) {
   Menu.setApplicationMenu(null);
   mainWindow.loadURL(url);
 
+  let revealed = false;
+  const revealMainWindow = () => {
+    if (revealed || !mainWindow || mainWindow.isDestroyed()) return;
+    revealed = true;
+
+    const elapsed = Date.now() - splashStartedAt;
+    const waitMs = Math.max(0, minSplashDurationMs - elapsed);
+
+    setTimeout(() => {
+      if (splashWindow && !splashWindow.isDestroyed()) {
+        splashWindow.webContents.executeJavaScript('window.__closeSplash && window.__closeSplash()').catch(() => {});
+        setTimeout(() => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.show();
+            mainWindow.focus();
+          }
+          if (splashWindow && !splashWindow.isDestroyed()) {
+            splashWindow.close();
+          }
+        }, 280);
+      } else if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    }, waitMs);
+  };
+
+  mainWindow.once('ready-to-show', revealMainWindow);
+
+  // Safety fallback in case ready-to-show is delayed
+  setTimeout(revealMainWindow, 4500);
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
@@ -361,6 +444,8 @@ function createWindow(url) {
 app.whenReady().then(async () => {
   registerUpdaterIpc();
   registerFirebirdIpc();
+
+  createSplashWindow();
 
   if (process.env.ELECTRON_DEV_URL) {
     createWindow(process.env.ELECTRON_DEV_URL);

@@ -12,6 +12,7 @@
     "node_modules/node-firebird/**/*"
   ],
   "win": {
+    "icon": "electron/assets/icon.ico",
     "signAndEditExecutable": false,
     "target": [
       {
@@ -29,6 +30,9 @@
   },
   "nsis": {
     "artifactName": "IBForge-Studio-${version}-Setup.exe",
+    "installerIcon": "electron/assets/icon.ico",
+    "uninstallerIcon": "electron/assets/icon.ico",
+    "installerHeaderIcon": "electron/assets/icon.ico",
     "oneClick": false,
     "allowToChangeInstallationDirectory": true,
     "createDesktopShortcut": true,

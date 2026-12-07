@@ -22,6 +22,7 @@ import {
   BookOpen,
 } from 'lucide-react';
 import { DbEnvironment } from '../engine/types';
+import { IBForgeLogo } from './IBForgeLogo';
 
 export type IdeToolAction =
   | 'new-sql'
@@ -184,9 +185,9 @@ export const MenuBar: React.FC<MenuBarProps> = ({
       <header className="h-10 px-4 flex items-center justify-between gap-6 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
         {/* Zone 1: Brand wordmark */}
         <div className="flex items-center gap-2 whitespace-nowrap shrink-0">
-          <Database className="w-4 h-4 text-blue-700 dark:text-blue-400" aria-hidden="true" />
+          <IBForgeLogo size={22} className="shrink-0 drop-shadow-xs" />
           <span className="font-display font-bold text-sm tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0">
-            IBForge Studio
+            IB<span className="text-orange-600 dark:text-orange-400">Forge</span> Studio
           </span>
           <span className="font-mono text-[10px] text-slate-400 hidden sm:inline">v{currentVersion}</span>
         </div>

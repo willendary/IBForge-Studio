@@ -55,6 +55,35 @@
   background: rgba(148, 163, 184, 0.38);
 }
 
+/* IBForge Logo Subtle Ambient Animations */
+@keyframes ibf-flame-pulse {
+  0%, 100% {
+    transform: scaleY(1) scaleX(1);
+  }
+  50% {
+    transform: scaleY(1.045) scaleX(0.98);
+  }
+}
+
+@keyframes ibf-spark-twinkle {
+  0%, 100% {
+    opacity: 0.95;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.48;
+    transform: scale(0.76);
+  }
+}
+
+.ibf-flame-pulse {
+  animation: ibf-flame-pulse 2.2s ease-in-out infinite;
+}
+
+.ibf-spark-twinkle {
+  animation: ibf-spark-twinkle 1.8s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
