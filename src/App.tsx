@@ -28,6 +28,7 @@ import {
 } from './engine/types';
 import {
   deleteSavedDatabasePassword,
+  desktopCancelQuery,
   desktopCommit,
   desktopConnect,
   desktopDisconnect,
@@ -75,6 +76,7 @@ import { DataEngineeringTab, EngineeringSubTab } from './components/DataEngineer
 import { UpdateModal } from './components/UpdateModal';
 import { SplashScreen } from './components/SplashScreen';
 import { WhatsNewModal } from './components/WhatsNewModal';
+import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { WHATS_NEW_STORAGE_KEY } from './data/changelog';
 import {
   BlobViewerModal,
@@ -114,6 +116,59 @@ GROUP BY c.ID, c.NOME, c.CIDADE, c.UF
 ORDER BY TOTAL_COMPRAS DESC;`;
 
 const STORAGE_KEY = 'ibforge_studio_workspace_v1';
+const SQL_TABS_STORAGE_KEY = 'ibforge_open_sql_tabs_v1';
+
+interface SavedSqlTab {
+  id: string;
+  title: string;
+  dbId: string;
+  sql: string;
+}
+
+function loadSavedSqlTabs(fallbackDb: FirebirdDatabase): { tabs: WorkspaceTab[]; activeTabId: string } {
+  try {
+    const raw = localStorage.getItem(SQL_TABS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed?.tabs) && parsed.tabs.length > 0) {
+        const restored: WorkspaceTab[] = parsed.tabs
+          .filter((t: unknown): t is SavedSqlTab =>
+            Boolean(t && typeof t === 'object' && typeof (t as SavedSqlTab).id === 'string' && typeof (t as SavedSqlTab).sql === 'string')
+          )
+          .slice(0, 20)
+          .map((t: SavedSqlTab) => ({
+            id: t.id,
+            kind: 'SQL' as const,
+            title: t.title || `SQL Editor (${fallbackDb.alias})`,
+            dbId: t.dbId || fallbackDb.id,
+            sql: t.sql,
+            result: null,
+          }));
+        if (restored.length > 0) {
+          const validActive = restored.some((t) => t.id === parsed.activeTabId)
+            ? String(parsed.activeTabId)
+            : restored[0].id;
+          return { tabs: restored, activeTabId: validActive };
+        }
+      }
+    }
+  } catch {
+    // ignore corrupted tab storage
+  }
+  return {
+    tabs: [
+      {
+        id: 'tab-sql-1',
+        kind: 'SQL',
+        title: `SQL Editor (${fallbackDb.alias})`,
+        dbId: fallbackDb.id,
+        sql: INITIAL_SQL,
+        result: null,
+      },
+    ],
+    activeTabId: 'tab-sql-1',
+  };
+}
 
 function nowClock(): string {
   return new Date().toTimeString().slice(0, 8);
@@ -136,20 +191,11 @@ export default function App() {
 
   const [activeDbId, setActiveDbId] = useState<string>(() => databases[0]?.id || '');
 
-  const [tabs, setTabs] = useState<WorkspaceTab[]>(() => {
-    const initialDb = databases[0] || createEmptyDatabaseProfile();
-    return [
-      {
-        id: 'tab-sql-1',
-        kind: 'SQL',
-        title: `SQL Editor (${initialDb.alias})`,
-        dbId: initialDb.id,
-        sql: INITIAL_SQL,
-        result: null,
-      },
-    ];
-  });
-  const [activeTabId, setActiveTabId] = useState<string>('tab-sql-1');
+  const [initialTabBundle] = useState(() =>
+    loadSavedSqlTabs(databases[0] || createEmptyDatabaseProfile())
+  );
+  const [tabs, setTabs] = useState<WorkspaceTab[]>(initialTabBundle.tabs);
+  const [activeTabId, setActiveTabId] = useState<string>(initialTabBundle.activeTabId);
 
   const [sqlHistory, setSqlHistory] = useState<SqlHistoryItem[]>(() => {
     try {
@@ -177,6 +223,7 @@ export default function App() {
   const [showDesktopInfo, setShowDesktopInfo] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [showWhatsNew, setShowWhatsNew] = useState(false);
+  const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [executingTabs, setExecutingTabs] = useState<Record<string, boolean>>({});
   const [showWebSplash, setShowWebSplash] = useState(() => {
     if (typeof window === 'undefined') return false;
@@ -224,6 +271,25 @@ export default function App() {
       // ignore
     }
   }, [appVersion]);
+
+  // Persist open SQL tabs automatically so user work survives restarts
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        const sqlTabs: SavedSqlTab[] = tabs
+          .filter((t): t is Extract<WorkspaceTab, { kind: 'SQL' }> => t.kind === 'SQL')
+          .slice(0, 20)
+          .map((t) => ({ id: t.id, title: t.title, dbId: t.dbId, sql: t.sql }));
+        localStorage.setItem(
+          SQL_TABS_STORAGE_KEY,
+          JSON.stringify({ tabs: sqlTabs, activeTabId })
+        );
+      } catch {
+        // ignore storage quota errors
+      }
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [tabs, activeTabId]);
 
   // Sync theme class on <html>
   useEffect(() => {
@@ -960,6 +1026,9 @@ export default function App() {
         case 'whats-new':
           setShowWhatsNew(true);
           break;
+        case 'command-palette':
+          setShowCommandPalette(true);
+          break;
         case 'dba-transactions':
         case 'dba-index-advisor':
         case 'dba-fragmentation':
@@ -1015,10 +1084,16 @@ export default function App() {
     [activeDb, openNewSqlTab, openOrFocusTab]
   );
 
-  // Global IDE keyboard shortcuts (F12 -> SQL Editor, Ctrl+Shift+M -> Extract Metadata, Ctrl+Shift+F -> Search)
+  // Global IDE keyboard shortcuts (Ctrl+K / Ctrl+Shift+P -> Command Palette, F12 -> SQL Editor, Ctrl+Shift+M -> Extract Metadata, Ctrl+Shift+F -> Search)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'F12' && !e.ctrlKey && !e.metaKey) {
+      if (
+        ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'k') ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p')
+      ) {
+        e.preventDefault();
+        setShowCommandPalette((v) => !v);
+      } else if (e.key === 'F12' && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         handleToolAction('new-sql');
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
@@ -1184,6 +1259,8 @@ export default function App() {
           onOpenSystemQuery={(dbId, sysTable) =>
             openNewSqlTab(dbId, `SELECT * FROM ${sysTable};`, true)
           }
+          onRunQuickSql={(dbId, sql, autoRun) => openNewSqlTab(dbId, sql, Boolean(autoRun))}
+          onNotify={(msg) => setUpdateBannerMsg(msg)}
           onCreateObject={(dbId, category) => setCreateObjModal({ dbId, category })}
           onRegisterDb={() => { setEditingDb(null); setShowRegisterDb(true); }}
           onEditDb={(dbId) => { const db = databases.find((item) => item.id === dbId); if (db) { setEditingDb(db); setShowRegisterDb(true); } }}
@@ -1292,6 +1369,9 @@ export default function App() {
                     history={sqlHistory}
                     isExecuting={Boolean(executingTabs[activeTab.id])}
                     onExecute={(s) => handleExecuteSqlInTab(activeTab.id, tabDb.id, s, false)}
+                    onCancel={() => {
+                      void desktopCancelQuery(tabDb.id);
+                    }}
                     onPrepareOnly={(s) => handleExecuteSqlInTab(activeTab.id, tabDb.id, s, true)}
                     onCommit={(ret) => handleCommit(tabDb.id, ret)}
                     onRollback={(ret) => handleRollback(tabDb.id, ret)}
@@ -1622,6 +1702,23 @@ export default function App() {
           }}
           onCloseSystemWeb={() => setSystemClosedScreen(true)}
           onClose={() => setShowUpdateModal(false)}
+        />
+      )}
+
+      {showCommandPalette && (
+        <CommandPaletteModal
+          databases={databases}
+          activeDb={activeDb}
+          darkMode={darkMode}
+          onClose={() => setShowCommandPalette(false)}
+          onSelectDb={setActiveDbId}
+          onToggleConnect={(dbId) => {
+            void handleToggleConnect(dbId);
+          }}
+          onOpenObject={handleOpenObject}
+          onRunQuickSql={(dbId, sql, autoRun) => openNewSqlTab(dbId, sql, Boolean(autoRun))}
+          onAction={handleToolAction}
+          onToggleTheme={() => setDarkMode((d) => !d)}
         />
       )}
 

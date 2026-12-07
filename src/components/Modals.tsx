@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { X, Save, Laptop, Terminal } from 'lucide-react';
+import { X, Save, Laptop, Terminal, FolderOpen } from 'lucide-react';
 import { FirebirdDatabase } from '../engine/types';
+import { pickDatabaseFile } from '../engine/desktopFirebird';
 import { ObjectCategory } from './DatabaseExplorer';
 import { toHexDump } from '../utils/exportUtils';
 
@@ -106,7 +107,33 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({ onClose, onCre
           </div>
           <div className="col-span-2">
             <label className="block text-slate-600 dark:text-slate-400 mb-1">Caminho do Banco (.FDB / .GDB)</label>
-            <input value={filePath} onChange={(e) => setFilePath(e.target.value)} className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950" />
+            <div className="flex items-center gap-1.5">
+              <input
+                value={filePath}
+                onChange={(e) => setFilePath(e.target.value)}
+                className="flex-1 px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
+              />
+              {typeof window !== 'undefined' && window.ibforgeDesktop?.dialog && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const picked = await pickDatabaseFile(filePath);
+                    if (picked) {
+                      setFilePath(picked);
+                      if (!initialDb && (!alias.trim() || alias === 'NOVO_SISTEMA.FDB')) {
+                        const base = picked.split(/[\\/]/).pop();
+                        if (base) setAlias(base.toUpperCase());
+                      }
+                    }
+                  }}
+                  title="Selecionar arquivo no computador"
+                  className="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 flex items-center gap-1.5 shrink-0 transition-colors"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  Procurar...
+                </button>
+              )}
+            </div>
           </div>
           <div>
             <label className="block text-slate-600 dark:text-slate-400 mb-1">Charset</label>

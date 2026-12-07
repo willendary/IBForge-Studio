@@ -87,6 +87,7 @@ export interface DesktopFirebirdBridge {
   loadMetadata: (dbId: string) => Promise<DesktopMetadataResponse>;
   commit: (dbId: string) => Promise<{ ok: boolean; error?: string }>;
   rollback: (dbId: string) => Promise<{ ok: boolean; error?: string }>;
+  cancel?: (dbId: string) => Promise<{ ok: boolean; cancelled?: boolean; error?: string }>;
 }
 
 export function getDesktopFirebird(): DesktopFirebirdBridge | null {
@@ -209,6 +210,29 @@ export async function desktopRollback(dbId: string): Promise<void> {
   const bridge = getDesktopFirebird();
   if (!bridge) return;
   await bridge.rollback(dbId);
+}
+
+export async function desktopCancelQuery(dbId: string): Promise<boolean> {
+  const bridge = getDesktopFirebird();
+  if (!bridge || !bridge.cancel) return false;
+  try {
+    const res = await bridge.cancel(dbId);
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function pickDatabaseFile(defaultPath?: string): Promise<string | null> {
+  const dlg = typeof window !== 'undefined' ? window.ibforgeDesktop?.dialog : undefined;
+  if (!dlg) return null;
+  try {
+    const res = await dlg.pickDatabaseFile(defaultPath);
+    if (res?.ok && !res.canceled && res.filePath) return res.filePath;
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export async function saveDatabasePassword(

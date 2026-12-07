@@ -508,18 +508,29 @@ async function executeOne(connection, sql, autoCommit) {
 
   const runWithTimeout = async (statementSql) => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error('QUERY_TIMEOUT')), QUERY_TIMEOUT_MS);
+    connection.activeAbortController = controller;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error('QUERY_TIMEOUT'));
+    }, QUERY_TIMEOUT_MS);
     try {
       return await runner.queryAsync(statementSql, [], { withMeta: true, signal: controller.signal });
     } catch (err) {
       if (controller.signal.aborted) {
-        throw new FirebirdEngineError(
-          `Tempo limite (${Math.round(QUERY_TIMEOUT_MS / 1000)}s) excedido ao executar a consulta. Adicione WHERE ou FIRST/ROWS para restringir os dados.`
-        );
+        if (timedOut) {
+          throw new FirebirdEngineError(
+            `Tempo limite (${Math.round(QUERY_TIMEOUT_MS / 1000)}s) excedido ao executar a consulta. Adicione WHERE ou FIRST/ROWS para restringir os dados.`
+          );
+        }
+        throw new FirebirdEngineError('Consulta cancelada pelo usuário.');
       }
       throw err;
     } finally {
       clearTimeout(timer);
+      if (connection.activeAbortController === controller) {
+        connection.activeAbortController = null;
+      }
     }
   };
 
@@ -574,6 +585,7 @@ async function connect({ id, profile, credentials }) {
     profile,
     tx: null,
     autoCommit: false,
+    activeAbortController: null,
     queue: Promise.resolve(),
   };
   connections.set(connection.id, connection);
@@ -603,6 +615,25 @@ async function disconnect(id) {
     // ignore detach failures
   }
   return { ok: true };
+}
+
+async function cancelQuery(id) {
+  const connection = connections.get(String(id || ''));
+  if (!connection) return { ok: false, error: 'Conexão não encontrada.' };
+  let cancelled = false;
+  if (connection.activeAbortController && !connection.activeAbortController.signal.aborted) {
+    connection.activeAbortController.abort(new Error('USER_CANCEL'));
+    cancelled = true;
+  }
+  try {
+    if (connection.db && typeof connection.db.cancel === 'function') {
+      connection.db.cancel(() => {});
+      cancelled = true;
+    }
+  } catch {
+    // Best-effort cancel
+  }
+  return { ok: true, cancelled };
 }
 
 async function query({ id, sql, autoCommit }) {
@@ -1125,6 +1156,7 @@ module.exports = {
   connect,
   disconnect,
   query,
+  cancelQuery,
   executeScript,
   loadMetadata,
   commit: async ({ id }) => {

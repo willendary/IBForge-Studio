@@ -17,6 +17,43 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.4.0',
+    date: '2026-12-07',
+    headline: 'Sprint Produtividade IDE — Command Palette, botão direito no Explorer, seletor nativo e cancelamento SQL',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Paleta de Comandos e Busca Rápida (Ctrl+K / Ctrl+Shift+P)',
+        description:
+          'Pesquise instantaneamente tabelas, views, procedures, triggers, generators, conexões e comandos da IDE pelo teclado. Use Shift+Enter em tabelas/views para rodar SELECT FIRST 100 na hora.',
+      },
+      {
+        kind: 'feature',
+        title: 'Menu de contexto (botão direito) no Database Explorer',
+        description:
+          'Clique com o botão direito em qualquer objeto da árvore para abrir estrutura, executar SELECT FIRST 100, contar registros (COUNT *), consultar GEN_ID, copiar nome ou copiar o DDL completo.',
+      },
+      {
+        kind: 'feature',
+        title: 'Seletor nativo de arquivos .FDB / .GDB do Windows',
+        description:
+          'Botão "Procurar..." na janela de cadastro/edição de conexão para escolher o banco direto pelo Explorer do Windows, preenchendo automaticamente o alias.',
+      },
+      {
+        kind: 'feature',
+        title: 'Cancelamento real de consultas SQL em andamento',
+        description:
+          'Botão "Cancelar" visível durante a execução de queries lentas, enviando cancelamento nativo (op_cancel / fb_cancel_raise) ao servidor Firebird.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Persistência automática das abas SQL abertas',
+        description:
+          'Suas abas de consulta SQL e textos digitados agora são salvos automaticamente e restaurados ao reabrir o IBForge Studio.',
+      },
+    ],
+  },
+  {
     version: '1.3.1',
     date: '2026-12-07',
     headline: 'Conexão automática em Firebird 4/5, limpeza de instaladores e aviso em segundo plano',

@@ -1,6 +1,6 @@
 import type { DesktopFirebirdBridge } from './desktopFirebird';
 
-export const APP_VERSION = '1.3.1';
+export const APP_VERSION = '1.4.0';
 export const DEFAULT_GITHUB_REPO = 'willendary/IBForge-Studio';
 export const UPDATER_CONFIG_KEY = 'ibforge_updater_config_v1';
 
@@ -53,6 +53,15 @@ export interface DesktopCredentialsBridge {
   remove: (dbId: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
+export interface DesktopDialogBridge {
+  pickDatabaseFile: (defaultPath?: string) => Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    filePath?: string;
+    error?: string;
+  }>;
+}
+
 declare global {
   interface Window {
     ibforgeDesktop?: {
@@ -61,6 +70,7 @@ declare global {
       updater?: DesktopUpdaterBridge;
       firebird?: DesktopFirebirdBridge;
       credentials?: DesktopCredentialsBridge;
+      dialog?: DesktopDialogBridge;
     };
   }
 }

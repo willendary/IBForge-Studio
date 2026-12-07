@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -21,8 +21,26 @@ import {
   FolderCog,
   Pencil,
   Trash2,
+  Play,
+  Copy,
+  FileCode2,
+  Calculator,
+  ExternalLink,
 } from 'lucide-react';
 import { FirebirdDatabase } from '../engine/types';
+import { quoteSqlIdentifier } from '../engine/databaseProfile';
+import {
+  generateDomainDDL,
+  generateExceptionDDL,
+  generateFunctionDDL,
+  generateGeneratorDDL,
+  generatePackageDDL,
+  generateProcedureDDL,
+  generateRoleDDL,
+  generateTableDDL,
+  generateTriggerDDL,
+  generateViewDDL,
+} from '../engine/ddlGenerator';
 
 export type ObjectCategory =
   | 'DOMAIN'
@@ -45,6 +63,8 @@ interface DatabaseExplorerProps {
   onToggleConnect: (dbId: string) => void;
   onOpenObject: (dbId: string, category: ObjectCategory, objectName: string) => void;
   onOpenSystemQuery: (dbId: string, systemTableName: string) => void;
+  onRunQuickSql?: (dbId: string, sql: string, autoRun?: boolean) => void;
+  onNotify?: (message: string) => void;
   onCreateObject: (dbId: string, category: ObjectCategory) => void;
   onRegisterDb: () => void;
   onEditDb: (dbId: string) => void;
@@ -72,6 +92,8 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
   onToggleConnect,
   onOpenObject,
   onOpenSystemQuery,
+  onRunQuickSql,
+  onNotify,
   onCreateObject,
   onRegisterDb,
   onEditDb,
@@ -79,6 +101,85 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
 }) => {
   const [filter, setFilter] = useState('');
   const [showSystemTables, setShowSystemTables] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    dbId: string;
+    category: ObjectCategory;
+    objectName: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', close, true);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', close, true);
+    };
+  }, [contextMenu]);
+
+  const getObjectDdl = (db: FirebirdDatabase, category: ObjectCategory, name: string): string | null => {
+    switch (category) {
+      case 'TABLE': {
+        const obj = db.tables.find((t) => t.name === name);
+        return obj ? generateTableDDL(obj, db) : null;
+      }
+      case 'VIEW': {
+        const obj = db.views.find((v) => v.name === name);
+        return obj ? generateViewDDL(obj) : null;
+      }
+      case 'PROCEDURE': {
+        const obj = db.procedures.find((p) => p.name === name);
+        return obj ? generateProcedureDDL(obj) : null;
+      }
+      case 'TRIGGER': {
+        const obj = db.triggers.find((t) => t.name === name);
+        return obj ? generateTriggerDDL(obj) : null;
+      }
+      case 'GENERATOR': {
+        const obj = db.generators.find((g) => g.name === name);
+        return obj ? generateGeneratorDDL(obj) : null;
+      }
+      case 'DOMAIN': {
+        const obj = db.domains.find((d) => d.name === name);
+        return obj ? generateDomainDDL(obj) : null;
+      }
+      case 'EXCEPTION': {
+        const obj = db.exceptions.find((e) => e.name === name);
+        return obj ? generateExceptionDDL(obj) : null;
+      }
+      case 'FUNCTION': {
+        const obj = db.functions.find((f) => f.name === name);
+        return obj ? generateFunctionDDL(obj) : null;
+      }
+      case 'PACKAGE': {
+        const obj = db.packages.find((p) => p.name === name);
+        return obj ? generatePackageDDL(obj) : null;
+      }
+      case 'ROLE': {
+        const obj = db.roles.find((r) => r.name === name);
+        return obj ? generateRoleDDL(obj) : null;
+      }
+      default:
+        return null;
+    }
+  };
+
+  const copyToClipboard = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotify?.(`${label} copiado para a área de transferência.`);
+    } catch {
+      onNotify?.(`Não foi possível copiar ${label.toLowerCase()}.`);
+    }
+  };
   const [expandedDbs, setExpandedDbs] = useState<Record<string, boolean>>({
     'db-prod': true,
     'db-homolog': false,
@@ -377,6 +478,20 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                                       ? onOpenSystemQuery(db.id, it.name)
                                       : onOpenObject(db.id, cat.key, it.name)
                                   }
+                                  onContextMenu={(e) => {
+                                    e.preventDefault();
+                                    const menuW = 228;
+                                    const menuH = 220;
+                                    const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
+                                    const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
+                                    setContextMenu({
+                                      x: Math.max(8, x),
+                                      y: Math.max(8, y),
+                                      dbId: db.id,
+                                      category: cat.key,
+                                      objectName: it.name,
+                                    });
+                                  }}
                                   className="w-full px-2 py-1 rounded text-left text-[12px] font-mono text-slate-700 dark:text-slate-300 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-800 dark:hover:text-blue-200 flex items-center justify-between gap-2 transition-colors"
                                 >
                                   <span className="truncate">{it.name}</span>
@@ -412,6 +527,140 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
           );
         })}
       </div>
+
+      {/* Right-click Context Menu for Explorer Objects */}
+      {contextMenu && (() => {
+        const ctxDb = databases.find((d) => d.id === contextMenu.dbId);
+        const quoted = quoteSqlIdentifier(contextMenu.objectName);
+        const isTabular =
+          contextMenu.category === 'TABLE' ||
+          contextMenu.category === 'VIEW' ||
+          contextMenu.category === 'SYSTEM_TABLE';
+        const ddl = ctxDb ? getObjectDdl(ctxDb, contextMenu.category, contextMenu.objectName) : null;
+
+        return (
+          <div
+            role="menu"
+            style={{ left: contextMenu.x, top: contextMenu.y }}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-50 w-56 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md shadow-xl text-xs"
+          >
+            <div className="px-3 py-1.5 border-b border-slate-100 dark:border-slate-800 font-mono text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate">
+              {contextMenu.objectName}
+            </div>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                if (contextMenu.category === 'SYSTEM_TABLE') {
+                  onOpenSystemQuery(contextMenu.dbId, contextMenu.objectName);
+                } else {
+                  onOpenObject(contextMenu.dbId, contextMenu.category, contextMenu.objectName);
+                }
+                setContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
+              Abrir {contextMenu.category === 'TABLE' ? 'estrutura / dados' : 'objeto'}
+            </button>
+
+            {isTabular && onRunQuickSql && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onRunQuickSql(contextMenu.dbId, `SELECT FIRST 100 * FROM ${quoted};`, true);
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+                >
+                  <Play className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  SELECT FIRST 100 *
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onRunQuickSql(contextMenu.dbId, `SELECT COUNT(*) AS TOTAL_REGISTROS FROM ${quoted};`, true);
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+                >
+                  <Calculator className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  Contar registros (COUNT *)
+                </button>
+              </>
+            )}
+
+            {contextMenu.category === 'PROCEDURE' && onRunQuickSql && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onRunQuickSql(contextMenu.dbId, `SELECT * FROM ${quoted};`, false);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+              >
+                <Play className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
+                Abrir SELECT da Procedure
+              </button>
+            )}
+
+            {contextMenu.category === 'GENERATOR' && onRunQuickSql && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onRunQuickSql(
+                    contextMenu.dbId,
+                    `SELECT GEN_ID(${quoted}, 0) AS VALOR_ATUAL FROM RDB$DATABASE;`,
+                    true
+                  );
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+              >
+                <Hash className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                Consultar valor atual (GEN_ID)
+              </button>
+            )}
+
+            <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                void copyToClipboard(contextMenu.objectName, `Nome "${contextMenu.objectName}"`);
+                setContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+            >
+              <Copy className="w-3.5 h-3.5 text-slate-400" />
+              Copiar nome
+            </button>
+
+            {ddl && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  void copyToClipboard(ddl, `DDL de "${contextMenu.objectName}"`);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+              >
+                <FileCode2 className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400" />
+                Copiar DDL
+              </button>
+            )}
+          </div>
+        );
+      })()}
     </aside>
   );
 };

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, nativeImage, safeStorage } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, nativeImage, safeStorage, dialog } = require('electron');
 const http = require('http');
 const https = require('https');
 const fs = require('fs');
@@ -431,6 +431,35 @@ function registerFirebirdIpc() {
   ipcMain.handle('ibforge:db-rollback', async (_event, dbId) => {
     try {
       return await firebirdEngine.rollback({ id: dbId });
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:db-cancel', async (_event, dbId) => {
+    try {
+      return await firebirdEngine.cancelQuery(dbId);
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:pick-db-file', async (_event, defaultPath) => {
+    try {
+      const targetWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const result = await dialog.showOpenDialog(targetWin, {
+        title: 'Selecionar arquivo de banco Firebird / InterBase',
+        defaultPath: defaultPath ? String(defaultPath) : undefined,
+        filters: [
+          { name: 'Bancos Firebird / InterBase (*.fdb, *.gdb, *.ib)', extensions: ['fdb', 'gdb', 'ib'] },
+          { name: 'Todos os arquivos (*.*)', extensions: ['*'] },
+        ],
+        properties: ['openFile'],
+      });
+      if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
+        return { ok: true, canceled: true };
+      }
+      return { ok: true, canceled: false, filePath: result.filePaths[0] };
     } catch (err) {
       return errorPayload(err);
     }

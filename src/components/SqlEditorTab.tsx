@@ -15,6 +15,7 @@ import {
   AlignLeft,
   ShieldAlert,
   Loader2,
+  Square,
 } from 'lucide-react';
 import {
   FirebirdDatabase,
@@ -50,6 +51,7 @@ interface SqlEditorTabProps {
   history: SqlHistoryItem[];
   isExecuting?: boolean;
   onExecute: (sql: string) => void;
+  onCancel?: () => void;
   onPrepareOnly: (sql: string) => void;
   onCommit: (retaining?: boolean) => void;
   onRollback: (retaining?: boolean) => void;
@@ -131,6 +133,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   history,
   isExecuting = false,
   onExecute,
+  onCancel,
   onPrepareOnly,
   onCommit,
   onRollback,
@@ -246,6 +249,18 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
             )}
             {isExecuting ? 'Executando...' : 'Executar (F9)'}
           </button>
+
+          {isExecuting && onCancel && (
+            <button
+              type="button"
+              onClick={onCancel}
+              title="Cancelar execução da consulta no Firebird"
+              className="px-2.5 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded flex items-center gap-1.5 transition-colors whitespace-nowrap"
+            >
+              <Square className="w-3 h-3 fill-current" aria-hidden="true" />
+              Cancelar
+            </button>
+          )}
 
           <button
             type="button"
@@ -474,7 +489,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
           {subTab === 'DATA' && (
             <>
               {isExecuting ? (
-                <div className="h-full flex flex-col items-center justify-center p-8 text-center text-slate-500 dark:text-slate-400 gap-2">
+                <div className="h-full flex flex-col items-center justify-center p-8 text-center text-slate-500 dark:text-slate-400 gap-2.5">
                   <Loader2 className="w-6 h-6 animate-spin text-blue-600 dark:text-blue-400" />
                   <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
                     Executando consulta em {db.alias}...
@@ -482,6 +497,16 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
                   <p className="text-xs">
                     Aguardando resposta do servidor Firebird (limite padrão: 500 registros / timeout 30s).
                   </p>
+                  {onCancel && (
+                    <button
+                      type="button"
+                      onClick={onCancel}
+                      className="mt-1 px-3 py-1.5 text-xs font-semibold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 hover:bg-red-100 dark:hover:bg-red-900/60 rounded-md inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <Square className="w-3 h-3 fill-current" />
+                      Cancelar consulta
+                    </button>
+                  )}
                 </div>
               ) : !result ? (
                 <div className="h-full flex flex-col items-center justify-center p-8 text-center text-slate-500 dark:text-slate-400">

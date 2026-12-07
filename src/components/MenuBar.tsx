@@ -57,7 +57,8 @@ export type IdeToolAction =
   | 'eng-docs-git'
   | 'eng-scheduler'
   | 'check-updates'
-  | 'whats-new';
+  | 'whats-new'
+  | 'command-palette';
 
 interface MenuBarProps {
   darkMode: boolean;
@@ -244,8 +245,21 @@ export const MenuBar: React.FC<MenuBarProps> = ({
           ))}
         </nav>
 
-        {/* Zone 3: Update Notification Button + Primary Action */}
+        {/* Zone 3: Command Palette + Update Notification Button + Primary Action */}
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => onAction('command-palette')}
+            title="Paleta de Comandos e Busca Rápida (Ctrl+K)"
+            className="hidden sm:flex items-center gap-2 px-2.5 py-1 text-xs text-slate-500 dark:text-slate-400 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600 rounded-md transition-colors whitespace-nowrap shrink-0"
+          >
+            <Search className="w-3 h-3" aria-hidden="true" />
+            <span>Buscar objeto...</span>
+            <kbd className="px-1 py-0.5 text-[10px] font-mono bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 rounded">
+              Ctrl+K
+            </kbd>
+          </button>
+
           {availableUpdateVersion ? (
             <button
               type="button"

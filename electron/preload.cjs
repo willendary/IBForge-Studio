@@ -17,6 +17,10 @@ contextBridge.exposeInMainWorld('ibforgeDesktop', {
     loadMetadata: (dbId) => ipcRenderer.invoke('ibforge:db-metadata', dbId),
     commit: (dbId) => ipcRenderer.invoke('ibforge:db-commit', dbId),
     rollback: (dbId) => ipcRenderer.invoke('ibforge:db-rollback', dbId),
+    cancel: (dbId) => ipcRenderer.invoke('ibforge:db-cancel', dbId),
+  },
+  dialog: {
+    pickDatabaseFile: (defaultPath) => ipcRenderer.invoke('ibforge:pick-db-file', defaultPath),
   },
   credentials: {
     save: (dbId, username, password, role) =>
