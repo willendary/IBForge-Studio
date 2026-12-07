@@ -52,8 +52,42 @@ function quoteIdentifier(name) {
   return `"${String(name).replace(/"/g, '""')}"`;
 }
 
+const DEFAULT_SELECT_LIMIT = 500;
 const MAX_UI_ROWS = 2000;
 const MAX_CELL_CHARS = 131072; // 128 KB per cell to keep Electron IPC fast & safe
+const QUERY_TIMEOUT_MS = 30000;
+
+/**
+ * Strip a single trailing statement terminator (;) outside quotes/comments
+ * and optionally append `ROWS 1 TO <limit+1>` for unbounded SELECT queries so
+ * `SELECT * FROM tabela_gigante` returns instantly instead of fetching 500k rows.
+ */
+function stripTrailingSemicolon(sql) {
+  return String(sql || '').trim().replace(/;\s*$/, '').trim();
+}
+
+function applyDefaultSelectLimit(sql, limit = DEFAULT_SELECT_LIMIT) {
+  const clean = stripTrailingSemicolon(sql);
+  if (!clean) return { sql: clean, appliedLimit: null };
+  // Only apply to plain SELECT / WITH ... SELECT
+  if (!/^(SELECT|WITH)\b/i.test(clean)) return { sql: clean, appliedLimit: null };
+  // Strip string literals & comments for safe keyword detection
+  const stripped = clean
+    .replace(/'(?:''|[^'])*'/g, "''")
+    .replace(/--[^\n]*/g, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  if (
+    /\b(FIRST\s+\d+|SKIP\s+\d+|ROWS\s+\d+|FETCH\s+(FIRST|NEXT)|FOR\s+UPDATE|WITH\s+LOCK|INTO\s+:)\b/i.test(
+      stripped
+    )
+  ) {
+    return { sql: clean, appliedLimit: null };
+  }
+  return {
+    sql: `${clean}\nROWS 1 TO ${limit + 1}`,
+    appliedLimit: limit,
+  };
+}
 
 function normalizeValue(value) {
   if (value === null || value === undefined) return null;
@@ -338,14 +372,16 @@ function requireConnection(id) {
   return connection;
 }
 
-function buildQueryResult(statementType, meta, startedAt) {
+function buildQueryResult(statementType, meta, startedAt, appliedLimit = null) {
   const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
   const rawRows = meta && Array.isArray(meta.rows) ? meta.rows : [];
   const totalReturned = rawRows.length;
-  const truncated = totalReturned > MAX_UI_ROWS;
-  const rows = normalizeRows(truncated ? rawRows.slice(0, MAX_UI_ROWS) : rawRows);
+  const effectiveCap = appliedLimit ? Math.min(appliedLimit, MAX_UI_ROWS) : MAX_UI_ROWS;
+  const hitAutoLimit = Boolean(appliedLimit && totalReturned > appliedLimit);
+  const truncated = hitAutoLimit || totalReturned > effectiveCap;
+  const rows = normalizeRows(truncated ? rawRows.slice(0, effectiveCap) : rawRows);
   const fields = meta && Array.isArray(meta.fields) ? meta.fields : [];
-  const affected = meta && typeof meta.affectedRows === 'number' ? meta.affectedRows : totalReturned;
+  const affected = meta && typeof meta.affectedRows === 'number' ? meta.affectedRows : rows.length;
   const prettyType = statementType === 'SELECT' || statementType === 'EXEC_PROC' ? statementType : statementType;
   return {
     success: true,
@@ -355,9 +391,11 @@ function buildQueryResult(statementType, meta, startedAt) {
     rowsAffected: affected,
     message:
       statementType === 'SELECT'
-        ? truncated
-          ? `Exibindo ${MAX_UI_ROWS} de ${totalReturned} registro(s). Use FIRST/ROWS para filtrar.`
-          : `${totalReturned} registro(s) retornado(s).`
+        ? hitAutoLimit
+          ? `Exibindo os primeiros ${effectiveCap} registros (há mais linhas). Use FIRST/ROWS na consulta para ajustar o limite.`
+          : truncated
+            ? `Exibindo ${effectiveCap} de ${totalReturned} registro(s). Use FIRST/ROWS para filtrar.`
+            : `${totalReturned} registro(s) retornado(s).`
         : `${affected} registro(s) afetado(s).`,
     durationMs: Math.max(0.01, Number(durationMs.toFixed(2))),
     prepareMs: 0,
@@ -413,13 +451,48 @@ async function executeOne(connection, sql, autoCommit) {
   connection.autoCommit = Boolean(autoCommit);
   const tx = await ensureTransaction(connection);
   const runner = tx || connection.db;
-  const meta = await runner.queryAsync(sql, [], { withMeta: true });
+
+  const cleanSql = stripTrailingSemicolon(sql);
+  const limited = statementType === 'SELECT'
+    ? applyDefaultSelectLimit(cleanSql, DEFAULT_SELECT_LIMIT)
+    : { sql: cleanSql, appliedLimit: null };
+
+  const runWithTimeout = async (statementSql) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('QUERY_TIMEOUT')), QUERY_TIMEOUT_MS);
+    try {
+      return await runner.queryAsync(statementSql, [], { withMeta: true, signal: controller.signal });
+    } catch (err) {
+      if (controller.signal.aborted) {
+        throw new FirebirdEngineError(
+          `Tempo limite (${Math.round(QUERY_TIMEOUT_MS / 1000)}s) excedido ao executar a consulta. Adicione WHERE ou FIRST/ROWS para restringir os dados.`
+        );
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  let meta;
+  let appliedLimit = limited.appliedLimit;
+  try {
+    meta = await runWithTimeout(limited.sql);
+  } catch (err) {
+    // If auto-appending ROWS caused a syntax error on an unusual query, retry original SQL once.
+    if (appliedLimit && /token unknown|syntax|ROWS/i.test(String(err && err.message ? err.message : err))) {
+      appliedLimit = null;
+      meta = await runWithTimeout(cleanSql);
+    } else {
+      throw err;
+    }
+  }
 
   if (connection.autoCommit && !tx) {
     // queryAsync already commits each statement.
   }
 
-  return buildQueryResult(statementType, meta, startedAt);
+  return buildQueryResult(statementType, meta, startedAt, appliedLimit);
 }
 
 async function commitConnection(connection) {
@@ -1027,4 +1100,6 @@ module.exports = {
   makeError,
   normalizeValue,
   normalizeRows,
+  applyDefaultSelectLimit,
+  stripTrailingSemicolon,
 };

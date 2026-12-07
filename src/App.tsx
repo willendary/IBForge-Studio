@@ -27,6 +27,7 @@ import {
   TransactionState,
 } from './engine/types';
 import {
+  deleteSavedDatabasePassword,
   desktopCommit,
   desktopConnect,
   desktopDisconnect,
@@ -36,6 +37,8 @@ import {
   desktopRunScript,
   emptyQueryResult,
   getDesktopFirebird,
+  getSavedDatabasePassword,
+  saveDatabasePassword,
 } from './engine/desktopFirebird';
 import {
   clearDatabaseMetadata,
@@ -49,6 +52,7 @@ import {
   APP_VERSION,
   ReleaseInfo,
   UpdaterConfig,
+  compareSemver,
   isValidGithubRepo,
   loadUpdaterConfig,
   parseGitHubRelease,
@@ -70,6 +74,8 @@ import { DbaSuiteTab, DbaSubTab } from './components/DbaSuiteTab';
 import { DataEngineeringTab, EngineeringSubTab } from './components/DataEngineeringTab';
 import { UpdateModal } from './components/UpdateModal';
 import { SplashScreen } from './components/SplashScreen';
+import { WhatsNewModal } from './components/WhatsNewModal';
+import { WHATS_NEW_STORAGE_KEY } from './data/changelog';
 import {
   BlobViewerModal,
   ConnectDbModal,
@@ -170,6 +176,8 @@ export default function App() {
   const [connectBusy, setConnectBusy] = useState(false);
   const [showDesktopInfo, setShowDesktopInfo] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [showWhatsNew, setShowWhatsNew] = useState(false);
+  const [executingTabs, setExecutingTabs] = useState<Record<string, boolean>>({});
   const [showWebSplash, setShowWebSplash] = useState(() => {
     if (typeof window === 'undefined') return false;
     const forceSplash = new URLSearchParams(window.location.search).get('splash') === '1';
@@ -195,6 +203,27 @@ export default function App() {
   } | null>(null);
 
   const hydratedRef = useRef(false);
+
+  // Show "What's New" once whenever a newer version is opened
+  useEffect(() => {
+    try {
+      const lastSeen = localStorage.getItem(WHATS_NEW_STORAGE_KEY);
+      if (!lastSeen || compareSemver(lastSeen, appVersion) < 0) {
+        setShowWhatsNew(true);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [appVersion]);
+
+  const dismissWhatsNew = useCallback(() => {
+    setShowWhatsNew(false);
+    try {
+      localStorage.setItem(WHATS_NEW_STORAGE_KEY, appVersion);
+    } catch {
+      // ignore
+    }
+  }, [appVersion]);
 
   // Sync theme class on <html>
   useEffect(() => {
@@ -450,6 +479,11 @@ export default function App() {
         username: credentials.username,
         role: credentials.role,
       };
+      if (credentials.savePassword && credentials.password) {
+        await saveDatabasePassword(profile.id, credentials.username, credentials.password, credentials.role);
+      } else if (credentials.savePassword === false) {
+        await deleteSavedDatabasePassword(profile.id);
+      }
       const merged = mergeMetadataIntoDatabase(baseProfile, metadata.metadata, response.info);
       setDatabases((prev) => {
         const hadProfile = prev.some((db) => db.id === profile.id);
@@ -496,6 +530,16 @@ export default function App() {
       setUpdateBannerMsg(
         'O motor real Firebird está disponível apenas no aplicativo desktop (IBForge Studio .exe).'
       );
+      return;
+    }
+    const saved = await getSavedDatabasePassword(db.id);
+    if (saved && saved.password) {
+      await connectProfile(db, {
+        username: saved.username || db.username || 'SYSDBA',
+        password: saved.password,
+        role: saved.role ?? db.role,
+        savePassword: true,
+      });
       return;
     }
     setConnectError(null);
@@ -554,11 +598,21 @@ export default function App() {
       const db = databases.find((d) => d.id === dbId);
       if (!db) return;
       const tx = getTxState(dbId);
-      const res = db.connected
-        ? await desktopQuery(dbId, sql, tx.autoCommit)
-        : emptyQueryResult(
-            'Conexão não está aberta. Use o botão Conectar no Database Explorer antes de executar comandos.'
-          );
+      setExecutingTabs((prev) => ({ ...prev, [tabId]: true }));
+      let res: QueryResult;
+      try {
+        res = db.connected
+          ? await desktopQuery(dbId, sql, tx.autoCommit)
+          : emptyQueryResult(
+              'Conexão não está aberta. Use o botão Conectar no Database Explorer antes de executar comandos.'
+            );
+      } finally {
+        setExecutingTabs((prev) => {
+          const next = { ...prev };
+          delete next[tabId];
+          return next;
+        });
+      }
 
       setTabs((prev) =>
         prev.map((t) => (t.id === tabId && t.kind === 'SQL' ? { ...t, sql, result: res } : t))
@@ -893,6 +947,9 @@ export default function App() {
         case 'check-updates':
           setShowUpdateModal(true);
           break;
+        case 'whats-new':
+          setShowWhatsNew(true);
+          break;
         case 'dba-transactions':
         case 'dba-index-advisor':
         case 'dba-fragmentation':
@@ -1223,6 +1280,7 @@ export default function App() {
                     result={activeTab.result}
                     txState={tabTx}
                     history={sqlHistory}
+                    isExecuting={Boolean(executingTabs[activeTab.id])}
                     onExecute={(s) => handleExecuteSqlInTab(activeTab.id, tabDb.id, s, false)}
                     onPrepareOnly={(s) => handleExecuteSqlInTab(activeTab.id, tabDb.id, s, true)}
                     onCommit={(ret) => handleCommit(tabDb.id, ret)}
@@ -1555,6 +1613,10 @@ export default function App() {
           onCloseSystemWeb={() => setSystemClosedScreen(true)}
           onClose={() => setShowUpdateModal(false)}
         />
+      )}
+
+      {showWhatsNew && !showWebSplash && (
+        <WhatsNewModal currentVersion={appVersion} onClose={dismissWhatsNew} />
       )}
 
       {showWebSplash && (

@@ -91,3 +91,19 @@ test('normalizeRows produces IPC structuredClone-safe rows for binary BLOB funct
   assert.equal(cloned[0].BIG, '1234567890123456789');
   assert.equal(cloned[0].SYM, 'Symbol(x)');
 });
+
+test('applyDefaultSelectLimit appends ROWS 1 TO N+1 only to unbounded SELECTs', () => {
+  const simple = engine.applyDefaultSelectLimit('SELECT * FROM recibos;', 500);
+  assert.equal(simple.appliedLimit, 500);
+  assert.equal(simple.sql, 'SELECT * FROM recibos\nROWS 1 TO 501');
+
+  const withFirst = engine.applyDefaultSelectLimit('SELECT FIRST 50 * FROM recibos;', 500);
+  assert.equal(withFirst.appliedLimit, null);
+  assert.equal(withFirst.sql, 'SELECT FIRST 50 * FROM recibos');
+
+  const withRows = engine.applyDefaultSelectLimit('SELECT * FROM recibos ROWS 1 TO 100', 500);
+  assert.equal(withRows.appliedLimit, null);
+
+  const dml = engine.applyDefaultSelectLimit("UPDATE recibos SET status = 'A' WHERE id = 1;", 500);
+  assert.equal(dml.appliedLimit, null);
+});

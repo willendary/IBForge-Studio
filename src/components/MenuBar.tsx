@@ -56,7 +56,8 @@ export type IdeToolAction =
   | 'eng-refactor'
   | 'eng-docs-git'
   | 'eng-scheduler'
-  | 'check-updates';
+  | 'check-updates'
+  | 'whats-new';
 
 interface MenuBarProps {
   darkMode: boolean;
@@ -127,6 +128,7 @@ const MENUS: MenuGroup[] = [
     id: 'desktop',
     label: 'Sistema',
     items: [
+      { label: 'O que há de novo...', action: 'whats-new' },
       { label: 'Verificar Atualizações Automáticas...', action: 'check-updates' },
       { label: 'Empacotamento Desktop (.EXE Electron)', action: 'desktop-export', dividerBefore: true },
     ],

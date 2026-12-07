@@ -10,6 +10,7 @@ export interface FirebirdCredentialsInput {
   password: string;
   role?: string;
   createIfMissing?: boolean;
+  savePassword?: boolean;
 }
 
 interface RegisterDbModalProps {
@@ -30,6 +31,7 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({ onClose, onCre
   const [password, setPassword] = useState('');
   const [role, setRole] = useState(initialDb?.role || '');
   const [createIfMissing, setCreateIfMissing] = useState(false);
+  const [savePassword, setSavePassword] = useState(true);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -75,6 +77,7 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({ onClose, onCre
       password,
       role: role.trim() || undefined,
       createIfMissing,
+      savePassword,
     });
     onClose();
   };
@@ -152,15 +155,21 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({ onClose, onCre
           <label className="col-span-2 flex items-center gap-2 text-slate-600 dark:text-slate-400 cursor-pointer">
             <input
               type="checkbox"
+              checked={savePassword}
+              onChange={(e) => setSavePassword(e.target.checked)}
+              className="rounded border-slate-300 text-blue-700"
+            />
+            Salvar senha com segurança neste computador (criptografia do Windows)
+          </label>
+          <label className="col-span-2 flex items-center gap-2 text-slate-600 dark:text-slate-400 cursor-pointer">
+            <input
+              type="checkbox"
               checked={createIfMissing}
               onChange={(e) => setCreateIfMissing(e.target.checked)}
               className="rounded border-slate-300 text-blue-700"
             />
             Criar o banco se o arquivo ainda não existir
           </label>
-          <p className="col-span-2 text-[11px] text-slate-500">
-            A senha é usada apenas em memória para abrir a conexão e não é gravada no workspace.
-          </p>
         </div>
         <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2">
           <button type="button" onClick={onClose} className="px-3 py-1.5 border border-slate-200 dark:border-slate-700 rounded">
@@ -195,6 +204,7 @@ export const ConnectDbModal: React.FC<ConnectDbModalProps> = ({
   const [password, setPassword] = useState('');
   const [role, setRole] = useState(db.role || '');
   const [createIfMissing, setCreateIfMissing] = useState(false);
+  const [savePassword, setSavePassword] = useState(true);
 
   const handleSubmit = (event: React.FormEvent) => {
     event.preventDefault();
@@ -203,6 +213,7 @@ export const ConnectDbModal: React.FC<ConnectDbModalProps> = ({
       password,
       role: role.trim() || undefined,
       createIfMissing,
+      savePassword,
     });
   };
 
@@ -258,6 +269,15 @@ export const ConnectDbModal: React.FC<ConnectDbModalProps> = ({
               className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
             />
           </div>
+          <label className="flex items-center gap-2 text-slate-600 dark:text-slate-400 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={savePassword}
+              onChange={(e) => setSavePassword(e.target.checked)}
+              className="rounded border-slate-300 text-blue-700"
+            />
+            Salvar senha com segurança neste computador (não pedir novamente)
+          </label>
           <label className="flex items-center gap-2 text-slate-600 dark:text-slate-400 cursor-pointer">
             <input
               type="checkbox"

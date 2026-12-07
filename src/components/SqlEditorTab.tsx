@@ -14,6 +14,7 @@ import {
   FileText,
   AlignLeft,
   ShieldAlert,
+  Loader2,
 } from 'lucide-react';
 import {
   FirebirdDatabase,
@@ -47,6 +48,7 @@ interface SqlEditorTabProps {
   result: QueryResult | null;
   txState: TransactionState;
   history: SqlHistoryItem[];
+  isExecuting?: boolean;
   onExecute: (sql: string) => void;
   onPrepareOnly: (sql: string) => void;
   onCommit: (retaining?: boolean) => void;
@@ -127,6 +129,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   result,
   txState,
   history,
+  isExecuting = false,
   onExecute,
   onPrepareOnly,
   onCommit,
@@ -232,11 +235,16 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
         <div className="flex items-center gap-1.5 flex-wrap">
           <button
             type="button"
+            disabled={isExecuting}
             onClick={() => runWithSafetyCheck(sql, false)}
-            className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded flex items-center gap-1.5 transition-colors whitespace-nowrap"
+            className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 disabled:cursor-wait rounded flex items-center gap-1.5 transition-colors whitespace-nowrap"
           >
-            <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-            Executar (F9)
+            {isExecuting ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+            )}
+            {isExecuting ? 'Executando...' : 'Executar (F9)'}
           </button>
 
           <button
@@ -465,7 +473,17 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
 
           {subTab === 'DATA' && (
             <>
-              {!result ? (
+              {isExecuting ? (
+                <div className="h-full flex flex-col items-center justify-center p-8 text-center text-slate-500 dark:text-slate-400 gap-2">
+                  <Loader2 className="w-6 h-6 animate-spin text-blue-600 dark:text-blue-400" />
+                  <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
+                    Executando consulta em {db.alias}...
+                  </p>
+                  <p className="text-xs">
+                    Aguardando resposta do servidor Firebird (limite padrão: 500 registros / timeout 30s).
+                  </p>
+                </div>
+              ) : !result ? (
                 <div className="h-full flex flex-col items-center justify-center p-8 text-center text-slate-500 dark:text-slate-400">
                   <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
                     Pronto para executar consultas em {db.alias}

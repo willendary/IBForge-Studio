@@ -210,3 +210,47 @@ export async function desktopRollback(dbId: string): Promise<void> {
   if (!bridge) return;
   await bridge.rollback(dbId);
 }
+
+export async function saveDatabasePassword(
+  dbId: string,
+  username: string,
+  password: string,
+  role?: string
+): Promise<boolean> {
+  const cred = typeof window !== 'undefined' ? window.ibforgeDesktop?.credentials : undefined;
+  if (!cred || !password) return false;
+  try {
+    const res = await cred.save(dbId, username, password, role);
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function getSavedDatabasePassword(dbId: string): Promise<FirebirdCredentials | null> {
+  const cred = typeof window !== 'undefined' ? window.ibforgeDesktop?.credentials : undefined;
+  if (!cred) return null;
+  try {
+    const res = await cred.get(dbId);
+    if (res?.ok && res.hasPassword && res.password) {
+      return {
+        username: res.username || 'SYSDBA',
+        password: res.password,
+        role: res.role,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteSavedDatabasePassword(dbId: string): Promise<void> {
+  const cred = typeof window !== 'undefined' ? window.ibforgeDesktop?.credentials : undefined;
+  if (!cred) return;
+  try {
+    await cred.remove(dbId);
+  } catch {
+    // ignore
+  }
+}

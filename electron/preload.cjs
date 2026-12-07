@@ -18,6 +18,12 @@ contextBridge.exposeInMainWorld('ibforgeDesktop', {
     commit: (dbId) => ipcRenderer.invoke('ibforge:db-commit', dbId),
     rollback: (dbId) => ipcRenderer.invoke('ibforge:db-rollback', dbId),
   },
+  credentials: {
+    save: (dbId, username, password, role) =>
+      ipcRenderer.invoke('ibforge:cred-save', { id: dbId, username, password, role }),
+    get: (dbId) => ipcRenderer.invoke('ibforge:cred-get', dbId),
+    remove: (dbId) => ipcRenderer.invoke('ibforge:cred-delete', dbId),
+  },
   updater: {
     getVersion: () => ipcRenderer.invoke('ibforge:get-version'),
     checkForUpdates: (githubRepo) => ipcRenderer.invoke('ibforge:check-update', githubRepo),
