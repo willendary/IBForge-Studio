@@ -17,6 +17,31 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.4.2',
+    date: '2026-12-08',
+    headline: 'Database Explorer em ordem alfabética, busca instantânea por digitação direta e Splash Screen calibrado',
+    items: [
+      {
+        kind: 'improvement',
+        title: 'Ordenação alfabética (A → Z) em todas as categorias do Database Explorer',
+        description:
+          'Tabelas, Views, Procedures, Triggers, Generators, Domínios, Exceptions, Funções, Packages, Roles, Usuários, índices e listas derivadas agora são exibidos em ordem alfabética natural.',
+      },
+      {
+        kind: 'feature',
+        title: 'Busca instantânea por digitação direta (sem precisar clicar no campo de busca)',
+        description:
+          'Basta começar a digitar na barra lateral (ou em qualquer área fora de editores/modais) para filtrar e destacar objetos automaticamente em todas as categorias, com navegação via ↑/↓, Enter para abrir, Esc para limpar e atalho Ctrl+E de qualquer lugar.',
+      },
+      {
+        kind: 'fix',
+        title: 'Tempo de exibição do Splash Screen corrigido na inicialização',
+        description:
+          'O contador mínimo de exibição (2,4s) e as animações da tela inicial agora iniciam exatamente quando o Splash aparece na tela, evitando que ele feche rápido demais antes de ser visualizado.',
+      },
+    ],
+  },
+  {
     version: '1.4.1',
     date: '2026-12-07',
     headline: 'Depurador PSQL reformulado — atalhos F8/Shift+F8/F9 reais, SELECT ao vivo no Firebird e Watch/Saída/Trace',

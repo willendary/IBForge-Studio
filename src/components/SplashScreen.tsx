@@ -8,10 +8,10 @@ interface SplashScreenProps {
 }
 
 const BOOT_STEPS = [
-  { delay: 140, pct: 28, label: 'Inicializando motor Firebird...' },
-  { delay: 560, pct: 62, label: 'Carregando workspace e perfis...' },
-  { delay: 1020, pct: 88, label: 'Preparando interface da IDE...' },
-  { delay: 1420, pct: 100, label: 'Pronto para iniciar' },
+  { delay: 220, pct: 24, label: 'Inicializando motor Firebird...' },
+  { delay: 780, pct: 54, label: 'Carregando workspace e perfis...' },
+  { delay: 1400, pct: 84, label: 'Preparando interface da IDE...' },
+  { delay: 1960, pct: 100, label: 'Pronto para iniciar' },
 ];
 
 /**
@@ -38,13 +38,13 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ version, onComplete 
     timers.push(
       window.setTimeout(() => {
         setVisible(false);
-      }, 1780)
+      }, 2400)
     );
 
     timers.push(
       window.setTimeout(() => {
         onComplete();
-      }, 2120)
+      }, 2740)
     );
 
     return () => {

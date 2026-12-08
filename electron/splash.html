@@ -43,7 +43,12 @@
         justify-content: center;
         padding: 28px 36px 24px;
         animation: cardEnter 0.45s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-        transition: opacity 0.28s ease-out, transform 0.28s ease-out;
+        transition: opacity 0.32s ease-out, transform 0.32s ease-out;
+      }
+
+      .splash-shell.waiting,
+      .splash-shell.waiting * {
+        animation-play-state: paused !important;
       }
 
       .splash-shell.closing {
@@ -310,7 +315,7 @@
     </style>
   </head>
   <body>
-    <div id="splash" class="splash-shell">
+    <div id="splash" class="splash-shell waiting">
       <div class="bg-grid"></div>
       <div class="top-accent"></div>
 
@@ -388,7 +393,7 @@
 
       <div class="brand-title">
         <span class="brand-name">IB<span class="accent">Forge</span> Studio</span>
-        <span id="version-badge" class="version-pill">v1.4.1</span>
+        <span id="version-badge" class="version-pill">v1.4.2</span>
       </div>
       <div class="brand-subtitle">IDE Profissional para Firebird &amp; InterBase</div>
 
@@ -412,30 +417,42 @@
       }
 
       const steps = [
-        { delay: 180, pct: 28, text: 'Inicializando motor Firebird...' },
-        { delay: 620, pct: 58, text: 'Carregando workspace e perfis...' },
-        { delay: 1100, pct: 84, text: 'Preparando interface da IDE...' },
-        { delay: 1520, pct: 100, text: 'Pronto para iniciar' },
+        { delay: 220, pct: 24, text: 'Inicializando motor Firebird...' },
+        { delay: 780, pct: 54, text: 'Carregando workspace e perfis...' },
+        { delay: 1400, pct: 84, text: 'Preparando interface da IDE...' },
+        { delay: 1960, pct: 100, text: 'Pronto para iniciar' },
       ];
 
+      const splashEl = document.getElementById('splash');
       const fillEl = document.getElementById('progress-fill');
       const textEl = document.getElementById('status-text');
       const pctEl = document.getElementById('status-pct');
 
-      steps.forEach((s) => {
-        setTimeout(() => {
-          if (fillEl) fillEl.style.width = s.pct + '%';
-          if (textEl) textEl.textContent = s.text;
-          if (pctEl) pctEl.textContent = s.pct + '%';
-        }, s.delay);
-      });
+      let splashStarted = false;
+      window.__startSplash = () => {
+        if (splashStarted) return;
+        splashStarted = true;
+        if (splashEl) splashEl.classList.remove('waiting');
+        steps.forEach((s) => {
+          setTimeout(() => {
+            if (fillEl) fillEl.style.width = s.pct + '%';
+            if (textEl) textEl.textContent = s.text;
+            if (pctEl) pctEl.textContent = s.pct + '%';
+          }, s.delay);
+        });
+      };
+
+      // Fallback when opened directly outside Electron ready-to-show hook
+      setTimeout(() => {
+        if (!splashStarted) window.__startSplash();
+      }, 1600);
 
       window.__closeSplash = () => {
+        if (splashEl) splashEl.classList.remove('waiting');
         if (fillEl) fillEl.style.width = '100%';
         if (textEl) textEl.textContent = 'Pronto para iniciar';
         if (pctEl) pctEl.textContent = '100%';
-        const el = document.getElementById('splash');
-        if (el) el.classList.add('closing');
+        if (splashEl) splashEl.classList.add('closing');
       };
     </script>
   </body>

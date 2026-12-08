@@ -756,6 +756,17 @@ function cleanName(value) {
   return value === null || value === undefined ? '' : String(value).trim();
 }
 
+function compareObjectNames(a, b) {
+  return String(a ?? '').localeCompare(String(b ?? ''), undefined, {
+    sensitivity: 'base',
+    numeric: true,
+  });
+}
+
+function sortByName(items, key = 'name') {
+  return [...items].sort((a, b) => compareObjectNames(a?.[key], b?.[key]));
+}
+
 function cleanDefault(value) {
   const text = cleanName(value);
   return text.replace(/^DEFAULT\s+/i, '');
@@ -1026,7 +1037,7 @@ async function loadMetadata(id) {
         description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
         columns,
         constraints,
-        indices: indicesByTable.get(name) || [],
+        indices: sortByName(indicesByTable.get(name) || []),
         rows: [],
       });
     }
@@ -1084,67 +1095,83 @@ async function loadMetadata(id) {
         odsVersion: info.odsVersion,
         pageSize: info.pageSize,
         databaseName: info.databaseName,
-        domains: domainRows.map((row) => ({
-          name: cleanName(row.NAME),
-          dataType: typeNameFromField(row),
-          notNull: Number(row.RDB$NULL_FLAG) === 1,
-          defaultValue: row.RDB$DEFAULT_SOURCE ? cleanDefault(row.RDB$DEFAULT_SOURCE) : undefined,
-          charset: row.CHARSET ? cleanName(row.CHARSET) : undefined,
-          description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
-        })),
-        tables,
-        views,
-        procedures: procedureRows.map((row) => ({
-          name: cleanName(row.NAME),
-          params: paramMap.get(cleanName(row.NAME)) || [],
-          body: row.BODY ? cleanName(row.BODY) : '',
-          description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
-        })),
-        triggers: triggerRows.map((row) => {
-          const typeInfo = triggerTypeMap[Number(row.TRIGGER_TYPE)] || {
-            timing: 'BEFORE',
-            events: ['INSERT'],
-          };
-          return {
+        domains: sortByName(
+          domainRows.map((row) => ({
             name: cleanName(row.NAME),
-            tableName: cleanName(row.TABLE_NAME) || undefined,
-            active: Number(row.INACTIVE) !== 1,
-            timing: typeInfo.timing,
-            events: typeInfo.events,
-            position: 0,
+            dataType: typeNameFromField(row),
+            notNull: Number(row.RDB$NULL_FLAG) === 1,
+            defaultValue: row.RDB$DEFAULT_SOURCE ? cleanDefault(row.RDB$DEFAULT_SOURCE) : undefined,
+            charset: row.CHARSET ? cleanName(row.CHARSET) : undefined,
+            description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
+          }))
+        ),
+        tables: sortByName(tables),
+        views: sortByName(views),
+        procedures: sortByName(
+          procedureRows.map((row) => ({
+            name: cleanName(row.NAME),
+            params: paramMap.get(cleanName(row.NAME)) || [],
             body: row.BODY ? cleanName(row.BODY) : '',
             description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
-          };
-        }),
-        generators: generatorRows.map((row) => ({
-          name: cleanName(row.NAME),
-          value: 0,
-          increment: 1,
-          description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
-        })),
-        exceptions: exceptionRows.map((row) => ({
-          name: cleanName(row.NAME),
-          message: row.MESSAGE ? cleanName(row.MESSAGE) : '',
-          description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
-        })),
-        functions: functionRows.map((row) => ({
-          name: cleanName(row.NAME),
-          kind: 'PSQL',
-          params: [],
-          returnType: '',
-          body: row.BODY ? cleanName(row.BODY) : '',
-          description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
-        })),
-        packages: packageRows.map((row) => ({
-          name: cleanName(row.NAME),
-          header: row.HEADER_SOURCE ? cleanName(row.HEADER_SOURCE) : '',
-          body: row.BODY_SOURCE ? cleanName(row.BODY_SOURCE) : '',
-          description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
-        })),
-        roles: roleRows.map((row) => ({
-          name: cleanName(row.NAME),
-          owner: cleanName(row.OWNER),
-        })),
+          }))
+        ),
+        triggers: sortByName(
+          triggerRows.map((row) => {
+            const typeInfo = triggerTypeMap[Number(row.TRIGGER_TYPE)] || {
+              timing: 'BEFORE',
+              events: ['INSERT'],
+            };
+            return {
+              name: cleanName(row.NAME),
+              tableName: cleanName(row.TABLE_NAME) || undefined,
+              active: Number(row.INACTIVE) !== 1,
+              timing: typeInfo.timing,
+              events: typeInfo.events,
+              position: 0,
+              body: row.BODY ? cleanName(row.BODY) : '',
+              description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
+            };
+          })
+        ),
+        generators: sortByName(
+          generatorRows.map((row) => ({
+            name: cleanName(row.NAME),
+            value: 0,
+            increment: 1,
+            description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
+          }))
+        ),
+        exceptions: sortByName(
+          exceptionRows.map((row) => ({
+            name: cleanName(row.NAME),
+            message: row.MESSAGE ? cleanName(row.MESSAGE) : '',
+            description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
+          }))
+        ),
+        functions: sortByName(
+          functionRows.map((row) => ({
+            name: cleanName(row.NAME),
+            kind: 'PSQL',
+            params: [],
+            returnType: '',
+            body: row.BODY ? cleanName(row.BODY) : '',
+            description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
+          }))
+        ),
+        packages: sortByName(
+          packageRows.map((row) => ({
+            name: cleanName(row.NAME),
+            header: row.HEADER_SOURCE ? cleanName(row.HEADER_SOURCE) : '',
+            body: row.BODY_SOURCE ? cleanName(row.BODY_SOURCE) : '',
+            description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
+          }))
+        ),
+        roles: sortByName(
+          roleRows.map((row) => ({
+            name: cleanName(row.NAME),
+            owner: cleanName(row.OWNER),
+          }))
+        ),
         users: [],
         grants,
       },
@@ -1183,4 +1210,6 @@ module.exports = {
   normalizeRows,
   applyDefaultSelectLimit,
   stripTrailingSemicolon,
+  compareObjectNames,
+  sortByName,
 };

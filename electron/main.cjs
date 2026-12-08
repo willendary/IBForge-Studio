@@ -8,6 +8,8 @@ const firebirdEngine = require('./firebirdEngine.cjs');
 
 let mainWindow = null;
 let splashWindow = null;
+let splashShownAt = null;
+let splashReadyPromise = null;
 let localServer = null;
 
 function getAppIcon() {
@@ -53,14 +55,35 @@ function createSplashWindow() {
   const splashPath = path.join(__dirname, 'splash.html');
   splashWindow.loadFile(splashPath, { query: { v: app.getVersion() } });
 
+  splashShownAt = null;
+  let resolveSplashReady = () => {};
+  splashReadyPromise = new Promise((resolve) => {
+    resolveSplashReady = resolve;
+  });
+
+  const splashReadyFallback = setTimeout(() => {
+    if (!splashShownAt) splashShownAt = Date.now();
+    resolveSplashReady();
+  }, 2500);
+
   splashWindow.once('ready-to-show', () => {
+    clearTimeout(splashReadyFallback);
     if (splashWindow && !splashWindow.isDestroyed()) {
       splashWindow.show();
+      splashShownAt = Date.now();
+      splashWindow.webContents
+        .executeJavaScript('window.__startSplash && window.__startSplash()')
+        .catch(() => {});
+    } else {
+      splashShownAt = Date.now();
     }
+    resolveSplashReady();
   });
 
   splashWindow.on('closed', () => {
+    clearTimeout(splashReadyFallback);
     splashWindow = null;
+    resolveSplashReady();
   });
 
   return splashWindow;
@@ -549,8 +572,7 @@ function startEmbeddedServer() {
 }
 
 function createWindow(url) {
-  const splashStartedAt = Date.now();
-  const minSplashDurationMs = 1750;
+  const minSplashVisibleMs = 2400;
   const appIcon = getAppIcon();
 
   mainWindow = new BrowserWindow({
@@ -573,12 +595,16 @@ function createWindow(url) {
   mainWindow.loadURL(url);
 
   let revealed = false;
-  const revealMainWindow = () => {
+  const revealMainWindow = async () => {
     if (revealed || !mainWindow || mainWindow.isDestroyed()) return;
     revealed = true;
 
-    const elapsed = Date.now() - splashStartedAt;
-    const waitMs = Math.max(0, minSplashDurationMs - elapsed);
+    if (splashReadyPromise) {
+      await splashReadyPromise;
+    }
+
+    const elapsedVisible = splashShownAt ? Date.now() - splashShownAt : 0;
+    const waitMs = Math.max(0, minSplashVisibleMs - elapsedVisible);
 
     setTimeout(() => {
       if (splashWindow && !splashWindow.isDestroyed()) {
@@ -591,7 +617,7 @@ function createWindow(url) {
           if (splashWindow && !splashWindow.isDestroyed()) {
             splashWindow.close();
           }
-        }, 280);
+        }, 320);
       } else if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.show();
         mainWindow.focus();
@@ -599,10 +625,14 @@ function createWindow(url) {
     }, waitMs);
   };
 
-  mainWindow.once('ready-to-show', revealMainWindow);
+  mainWindow.once('ready-to-show', () => {
+    void revealMainWindow();
+  });
 
   // Safety fallback in case ready-to-show is delayed
-  setTimeout(revealMainWindow, 4500);
+  setTimeout(() => {
+    void revealMainWindow();
+  }, 7500);
 
   mainWindow.on('closed', () => {
     mainWindow = null;

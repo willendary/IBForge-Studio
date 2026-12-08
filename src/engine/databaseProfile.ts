@@ -6,6 +6,14 @@ import { FirebirdDatabase } from './types';
 
 export const EMPTY_DB_ID = 'db-empty';
 
+export function compareObjectNames(a: string, b: string): number {
+  return a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true });
+}
+
+export function sortByObjectName<T>(items: T[], getName: (item: T) => string): T[] {
+  return [...items].sort((a, b) => compareObjectNames(getName(a), getName(b)));
+}
+
 export function createEmptyDatabaseProfile(): FirebirdDatabase {
   return {
     id: EMPTY_DB_ID,
@@ -89,27 +97,31 @@ export function mergeMetadataIntoDatabase(
   info?: FirebirdConnectionInfo
 ): FirebirdDatabase {
   const previousTables = new Map(profile.tables.map((table) => [table.name, table]));
-  const tables = metadata.tables.map((table) => ({
-    ...table,
-    rows: previousTables.get(table.name)?.rows || [],
-  }));
+  const tables = sortByObjectName(
+    metadata.tables.map((table) => ({
+      ...table,
+      indices: sortByObjectName(table.indices, (idx) => idx.name),
+      rows: previousTables.get(table.name)?.rows || [],
+    })),
+    (table) => table.name
+  );
   return {
     ...profile,
     serverVersion: info?.serverVersion || metadata.serverVersion || profile.serverVersion,
     odsVersion: info?.odsVersion || metadata.odsVersion || profile.odsVersion,
     pageSize: (info?.pageSize || metadata.pageSize || profile.pageSize) as FirebirdDatabase['pageSize'],
     connected: true,
-    domains: metadata.domains,
+    domains: sortByObjectName(metadata.domains, (d) => d.name),
     tables,
-    views: metadata.views,
-    procedures: metadata.procedures,
-    triggers: metadata.triggers,
-    generators: metadata.generators,
-    exceptions: metadata.exceptions,
-    functions: metadata.functions,
-    packages: metadata.packages,
-    roles: metadata.roles,
-    users: metadata.users,
+    views: sortByObjectName(metadata.views, (v) => v.name),
+    procedures: sortByObjectName(metadata.procedures, (p) => p.name),
+    triggers: sortByObjectName(metadata.triggers, (t) => t.name),
+    generators: sortByObjectName(metadata.generators, (g) => g.name),
+    exceptions: sortByObjectName(metadata.exceptions, (e) => e.name),
+    functions: sortByObjectName(metadata.functions, (f) => f.name),
+    packages: sortByObjectName(metadata.packages, (p) => p.name),
+    roles: sortByObjectName(metadata.roles, (r) => r.name),
+    users: sortByObjectName(metadata.users, (u) => u.username),
     grants: metadata.grants,
   };
 }

@@ -107,3 +107,20 @@ test('applyDefaultSelectLimit appends ROWS 1 TO N+1 only to unbounded SELECTs', 
   const dml = engine.applyDefaultSelectLimit("UPDATE recibos SET status = 'A' WHERE id = 1;", 500);
   assert.equal(dml.appliedLimit, null);
 });
+
+test('sortByName orders Firebird metadata alphabetically (case-insensitive and natural numeric)', () => {
+  const unsorted = [
+    { name: 'RECIBOS' },
+    { name: 'caixas' },
+    { name: 'ATENDIMENTOS_10' },
+    { name: 'ATENDIMENTOS_2' },
+    { name: 'CLIENTES' },
+  ];
+  const sorted = engine.sortByName(unsorted);
+  assert.deepEqual(
+    sorted.map((item) => item.name),
+    ['ATENDIMENTOS_2', 'ATENDIMENTOS_10', 'caixas', 'CLIENTES', 'RECIBOS']
+  );
+  // Original array must remain untouched
+  assert.equal(unsorted[0].name, 'RECIBOS');
+});
