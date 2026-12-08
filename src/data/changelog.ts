@@ -17,6 +17,25 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.7.2',
+    date: '2026-12-08',
+    headline: 'Download de atualizações em segundo plano com progresso no topo e detecção automática de pacote já baixado',
+    items: [
+      {
+        kind: 'improvement',
+        title: 'Download de atualização continua em segundo plano ao fechar/ocultar a janela',
+        description:
+          'Fechar a Central de Atualização não perde mais o progresso: o download atômico (.part → .exe) continua normalmente em segundo plano enquanto a barra superior exibe "Baixando XX%".',
+      },
+      {
+        kind: 'feature',
+        title: 'Detecção automática de pacote já baixado — basta clicar para reiniciar',
+        description:
+          'Quando o download termina, o botão superior muda para "Reiniciar p/ vX.Y.Z" (com notificação discreta). Ao clicar novamente — mesmo após fechar a janela ou reabrir o app — o IBForge detecta o instalador já salvo em disco e oferece direto "Reiniciar e Aplicar" sem baixar tudo de novo.',
+      },
+    ],
+  },
+  {
     version: '1.7.1',
     date: '2026-12-08',
     headline: 'Executar apenas a seleção ou a instrução sob o cursor com F9 quando há vários SQLs na mesma aba',

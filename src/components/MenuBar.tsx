@@ -20,8 +20,11 @@ import {
   Sparkles,
   RefreshCw,
   BookOpen,
+  Loader2,
+  RotateCw,
 } from 'lucide-react';
 import { DbEnvironment } from '../engine/types';
+import { UpdateDownloadState } from '../engine/autoUpdater';
 import { IBForgeLogo } from './IBForgeLogo';
 
 export type IdeToolAction =
@@ -68,6 +71,7 @@ interface MenuBarProps {
   activeEnvironment?: DbEnvironment;
   currentVersion: string;
   availableUpdateVersion?: string;
+  updateDownloadState?: UpdateDownloadState;
 }
 
 interface MenuGroup {
@@ -144,6 +148,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   activeEnvironment = 'DESENVOLVIMENTO',
   currentVersion,
   availableUpdateVersion,
+  updateDownloadState,
 }) => {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -260,7 +265,29 @@ export const MenuBar: React.FC<MenuBarProps> = ({
             </kbd>
           </button>
 
-          {availableUpdateVersion ? (
+          {updateDownloadState?.status === 'DOWNLOADING' ? (
+            <button
+              type="button"
+              onClick={() => onAction('check-updates')}
+              title={`Baixando atualização v${updateDownloadState.version || availableUpdateVersion || ''} em segundo plano (${updateDownloadState.percent}%) — clique para acompanhar`}
+              className="px-2.5 py-1 text-xs font-semibold text-blue-900 dark:text-blue-200 bg-blue-100 dark:bg-blue-950/80 border border-blue-300 dark:border-blue-700 hover:bg-blue-200 dark:hover:bg-blue-900 rounded flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+              <span className="font-mono tabular-nums">
+                Baixando {updateDownloadState.percent}%
+              </span>
+            </button>
+          ) : updateDownloadState?.status === 'READY' ? (
+            <button
+              type="button"
+              onClick={() => onAction('check-updates')}
+              title={`Atualização v${updateDownloadState.version || availableUpdateVersion || ''} já baixada — clique para reiniciar e instalar`}
+              className="px-2.5 py-1 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 border border-emerald-800/40 dark:border-emerald-400/30 rounded flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors shadow-xs"
+            >
+              <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
+              Reiniciar p/ v{updateDownloadState.version || availableUpdateVersion}
+            </button>
+          ) : availableUpdateVersion ? (
             <button
               type="button"
               onClick={() => onAction('check-updates')}

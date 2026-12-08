@@ -1,6 +1,6 @@
 import type { DesktopFirebirdBridge } from './desktopFirebird';
 
-export const APP_VERSION = '1.7.1';
+export const APP_VERSION = '1.7.2';
 export const DEFAULT_GITHUB_REPO = 'willendary/IBForge-Studio';
 export const UPDATER_CONFIG_KEY = 'ibforge_updater_config_v1';
 
@@ -25,15 +25,52 @@ export interface ReleaseInfo {
 }
 
 export interface UpdateDownloadProgress {
+  status?: 'IDLE' | 'DOWNLOADING' | 'READY' | 'ERROR';
+  version?: string;
+  fileName?: string;
+  filePath?: string;
   percent: number;
   transferredBytes: number;
   totalBytes: number;
+  error?: string;
 }
+
+export interface UpdateDownloadState {
+  status: 'IDLE' | 'DOWNLOADING' | 'READY' | 'ERROR';
+  version: string;
+  fileName: string;
+  filePath: string;
+  percent: number;
+  transferredBytes: number;
+  totalBytes: number;
+  error: string;
+}
+
+export const EMPTY_UPDATE_DOWNLOAD_STATE: UpdateDownloadState = {
+  status: 'IDLE',
+  version: '',
+  fileName: '',
+  filePath: '',
+  percent: 0,
+  transferredBytes: 0,
+  totalBytes: 0,
+  error: '',
+};
 
 export interface DesktopUpdaterBridge {
   getVersion: () => Promise<string>;
   checkForUpdates: (githubRepo: string) => Promise<{ ok: boolean; release?: Record<string, unknown>; error?: string }>;
-  downloadUpdate: (downloadUrl: string, fileName: string) => Promise<{ ok: boolean; filePath?: string; error?: string }>;
+  getDownloadState?: (query?: {
+    fileName?: string;
+    version?: string;
+    expectedSize?: number;
+  }) => Promise<UpdateDownloadState>;
+  downloadUpdate: (
+    downloadUrl: string,
+    fileName: string,
+    version?: string,
+    expectedSize?: number
+  ) => Promise<{ ok: boolean; filePath?: string; alreadyDownloaded?: boolean; error?: string }>;
   installAndRestart: (filePath: string, mode: 'restart' | 'quit') => Promise<{ ok: boolean; error?: string }>;
   quitApp: () => Promise<void>;
   relaunchApp: () => Promise<void>;

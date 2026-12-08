@@ -258,47 +258,88 @@ function downloadFileWithProgress(urlStr, destPath, onProgress, redirects = 0) {
       reject(new Error('Muitos redirecionamentos durante o download da atualização.'));
       return;
     }
+    const partPath = `${destPath}.part`;
+    const cleanupPart = () => {
+      try {
+        if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+      } catch {
+        // ignore
+      }
+    };
     const client = urlStr.startsWith('https') ? https : http;
     const req = client.get(
       urlStr,
       { headers: { 'User-Agent': `IBForge-Studio/${app.getVersion()}` } },
       (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume();
           downloadFileWithProgress(res.headers.location, destPath, onProgress, redirects + 1)
             .then(resolve)
             .catch(reject);
           return;
         }
         if (res.statusCode && res.statusCode >= 400) {
+          res.resume();
           reject(new Error(`Falha no download (HTTP ${res.statusCode})`));
           return;
         }
         const totalBytes = Number(res.headers['content-length'] || 0);
         let transferredBytes = 0;
-        const fileStream = fs.createWriteStream(destPath);
+        let lastEmitAt = 0;
+        const fileStream = fs.createWriteStream(partPath);
         res.on('data', (chunk) => {
           transferredBytes += chunk.length;
-          const percent = totalBytes > 0 ? Math.min(100, Math.round((transferredBytes / totalBytes) * 100)) : 50;
-          onProgress({ percent, transferredBytes, totalBytes });
+          const now = Date.now();
+          if (now - lastEmitAt >= 120) {
+            lastEmitAt = now;
+            const percent =
+              totalBytes > 0 ? Math.min(99, Math.round((transferredBytes / totalBytes) * 100)) : 50;
+            onProgress({ percent, transferredBytes, totalBytes });
+          }
+        });
+        res.on('error', (err) => {
+          fileStream.destroy();
+          cleanupPart();
+          reject(err);
         });
         res.pipe(fileStream);
         fileStream.on('finish', () => {
-          fileStream.close(() => {
-            onProgress({ percent: 100, transferredBytes, totalBytes: totalBytes || transferredBytes });
-            resolve(destPath);
+          fileStream.close((closeErr) => {
+            if (closeErr) {
+              cleanupPart();
+              reject(closeErr);
+              return;
+            }
+            if (totalBytes > 0 && transferredBytes < totalBytes) {
+              cleanupPart();
+              reject(new Error('Download interrompido antes de concluir. Tente novamente.'));
+              return;
+            }
+            try {
+              if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+              fs.renameSync(partPath, destPath);
+              onProgress({
+                percent: 100,
+                transferredBytes,
+                totalBytes: totalBytes || transferredBytes,
+              });
+              resolve(destPath);
+            } catch (renameErr) {
+              cleanupPart();
+              reject(renameErr);
+            }
           });
         });
         fileStream.on('error', (err) => {
-          try {
-            fs.unlinkSync(destPath);
-          } catch {
-            // ignore
-          }
+          cleanupPart();
           reject(err);
         });
       }
     );
-    req.on('error', reject);
+    req.on('error', (err) => {
+      cleanupPart();
+      reject(err);
+    });
   });
 }
 
@@ -306,23 +347,85 @@ function getUpdatesTempDir() {
   return path.join(app.getPath('temp'), 'ibforge-updates');
 }
 
+function compareSemverTuple(a, b) {
+  const pa = String(a || '0.0.0').replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
+  const pb = String(b || '0.0.0').replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+  }
+  return 0;
+}
+
+function sanitizeInstallerName(fileName) {
+  return path.basename(String(fileName || 'IBForge-Studio-Update.exe')).replace(/[^A-Za-z0-9._-]/g, '_');
+}
+
 function cleanupOldUpdateInstallers(keepFileName = '') {
   try {
     const dir = getUpdatesTempDir();
     if (!fs.existsSync(dir)) return;
+    const currentVersion = app.getVersion();
     for (const entry of fs.readdirSync(dir)) {
       if (keepFileName && entry === keepFileName) continue;
       const fullPath = path.join(dir, entry);
       try {
-        if (fs.statSync(fullPath).isFile()) {
-          fs.unlinkSync(fullPath);
+        if (!fs.statSync(fullPath).isFile()) continue;
+        // Always clean stale partial downloads (.part)
+        if (entry.endsWith('.part')) {
+          if (!keepFileName || entry !== `${keepFileName}.part`) {
+            fs.unlinkSync(fullPath);
+          }
+          continue;
         }
+        // Keep cached newer installers when cleaning up on startup without explicit keepFileName
+        if (!keepFileName) {
+          const verMatch = entry.match(/(\d+\.\d+\.\d+)/);
+          if (verMatch && compareSemverTuple(verMatch[1], currentVersion) > 0) {
+            continue;
+          }
+        }
+        fs.unlinkSync(fullPath);
       } catch {
         // Ignore files that may still be locked by an active installer process
       }
     }
   } catch {
     // Ignore cleanup errors
+  }
+}
+
+let activeUpdateDownload = {
+  status: 'IDLE',
+  version: '',
+  fileName: '',
+  filePath: '',
+  percent: 0,
+  transferredBytes: 0,
+  totalBytes: 0,
+  error: '',
+};
+let activeUpdateDownloadPromise = null;
+
+function broadcastUpdateDownloadState() {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send('ibforge:update-progress', { ...activeUpdateDownload });
+  }
+}
+
+function findCachedInstaller(fileName, expectedSize) {
+  if (!fileName) return null;
+  const safeName = sanitizeInstallerName(fileName);
+  const destPath = path.join(getUpdatesTempDir(), safeName);
+  try {
+    if (!fs.existsSync(destPath)) return null;
+    const stat = fs.statSync(destPath);
+    if (!stat.isFile() || stat.size <= 0) return null;
+    if (expectedSize && Number(expectedSize) > 0 && stat.size !== Number(expectedSize)) {
+      return null;
+    }
+    return { safeName, destPath, size: stat.size };
+  } catch {
+    return null;
   }
 }
 
@@ -342,24 +445,143 @@ function registerUpdaterIpc() {
     }
   });
 
-  ipcMain.handle('ibforge:download-update', async (event, { downloadUrl, fileName }) => {
-    try {
-      const safeName = path.basename(String(fileName || 'IBForge-Studio-Update.exe')).replace(/[^A-Za-z0-9._-]/g, '_');
-      const targetDir = getUpdatesTempDir();
-      if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
-      cleanupOldUpdateInstallers(safeName);
-      const destPath = path.join(targetDir, safeName);
+  ipcMain.handle('ibforge:get-update-download-state', (_event, query = {}) => {
+    const reqName = query && query.fileName ? sanitizeInstallerName(query.fileName) : '';
+    const reqVersion = query && query.version ? String(query.version) : '';
+    const reqSize = query && query.expectedSize ? Number(query.expectedSize) : 0;
 
-      await downloadFileWithProgress(String(downloadUrl), destPath, (progress) => {
-        if (!event.sender.isDestroyed()) {
-          event.sender.send('ibforge:update-progress', progress);
-        }
-      });
-
-      return { ok: true, filePath: destPath };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Erro ao baixar atualização.' };
+    if (activeUpdateDownload.status === 'DOWNLOADING') {
+      if (!reqName || activeUpdateDownload.fileName === reqName) {
+        return { ...activeUpdateDownload };
+      }
     }
+
+    if (
+      activeUpdateDownload.status === 'READY' &&
+      activeUpdateDownload.filePath &&
+      fs.existsSync(activeUpdateDownload.filePath) &&
+      (!reqName || activeUpdateDownload.fileName === reqName)
+    ) {
+      return { ...activeUpdateDownload };
+    }
+
+    if (reqName) {
+      const cached = findCachedInstaller(reqName, reqSize);
+      if (cached) {
+        activeUpdateDownload = {
+          status: 'READY',
+          version: reqVersion || activeUpdateDownload.version,
+          fileName: cached.safeName,
+          filePath: cached.destPath,
+          percent: 100,
+          transferredBytes: cached.size,
+          totalBytes: cached.size,
+          error: '',
+        };
+        return { ...activeUpdateDownload };
+      }
+    }
+
+    return {
+      status: 'IDLE',
+      version: '',
+      fileName: '',
+      filePath: '',
+      percent: 0,
+      transferredBytes: 0,
+      totalBytes: 0,
+      error: '',
+    };
+  });
+
+  ipcMain.handle('ibforge:download-update', async (_event, { downloadUrl, fileName, version, expectedSize }) => {
+    const safeName = sanitizeInstallerName(fileName);
+    const cleanVersion = String(version || '');
+    const targetDir = getUpdatesTempDir();
+    if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
+    const destPath = path.join(targetDir, safeName);
+
+    // If the exact same installer is already downloading in background, join the in-flight promise
+    if (
+      activeUpdateDownloadPromise &&
+      activeUpdateDownload.status === 'DOWNLOADING' &&
+      activeUpdateDownload.fileName === safeName
+    ) {
+      return activeUpdateDownloadPromise;
+    }
+
+    // If the complete installer already exists on disk, return READY immediately without re-downloading
+    const cached = findCachedInstaller(safeName, expectedSize);
+    if (cached) {
+      activeUpdateDownload = {
+        status: 'READY',
+        version: cleanVersion,
+        fileName: cached.safeName,
+        filePath: cached.destPath,
+        percent: 100,
+        transferredBytes: cached.size,
+        totalBytes: cached.size,
+        error: '',
+      };
+      broadcastUpdateDownloadState();
+      return { ok: true, filePath: cached.destPath, alreadyDownloaded: true };
+    }
+
+    cleanupOldUpdateInstallers(safeName);
+
+    activeUpdateDownload = {
+      status: 'DOWNLOADING',
+      version: cleanVersion,
+      fileName: safeName,
+      filePath: '',
+      percent: 1,
+      transferredBytes: 0,
+      totalBytes: Number(expectedSize) || 0,
+      error: '',
+    };
+    broadcastUpdateDownloadState();
+
+    activeUpdateDownloadPromise = (async () => {
+      try {
+        await downloadFileWithProgress(String(downloadUrl), destPath, (progress) => {
+          activeUpdateDownload = {
+            ...activeUpdateDownload,
+            status: 'DOWNLOADING',
+            percent: progress.percent,
+            transferredBytes: progress.transferredBytes,
+            totalBytes: progress.totalBytes || activeUpdateDownload.totalBytes,
+          };
+          broadcastUpdateDownloadState();
+        });
+
+        const finalStat = fs.statSync(destPath);
+        activeUpdateDownload = {
+          status: 'READY',
+          version: cleanVersion,
+          fileName: safeName,
+          filePath: destPath,
+          percent: 100,
+          transferredBytes: finalStat.size,
+          totalBytes: finalStat.size,
+          error: '',
+        };
+        broadcastUpdateDownloadState();
+        return { ok: true, filePath: destPath };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erro ao baixar atualização.';
+        activeUpdateDownload = {
+          ...activeUpdateDownload,
+          status: 'ERROR',
+          error: msg,
+        };
+        broadcastUpdateDownloadState();
+        return { ok: false, error: msg };
+      } finally {
+        activeUpdateDownloadPromise = null;
+      }
+    })();
+
+    return activeUpdateDownloadPromise;
   });
 
   ipcMain.handle('ibforge:install-and-restart', async (_event, { filePath, mode }) => {

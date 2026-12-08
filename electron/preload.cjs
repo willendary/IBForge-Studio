@@ -31,8 +31,9 @@ contextBridge.exposeInMainWorld('ibforgeDesktop', {
   updater: {
     getVersion: () => ipcRenderer.invoke('ibforge:get-version'),
     checkForUpdates: (githubRepo) => ipcRenderer.invoke('ibforge:check-update', githubRepo),
-    downloadUpdate: (downloadUrl, fileName) =>
-      ipcRenderer.invoke('ibforge:download-update', { downloadUrl, fileName }),
+    getDownloadState: (query) => ipcRenderer.invoke('ibforge:get-update-download-state', query || {}),
+    downloadUpdate: (downloadUrl, fileName, version, expectedSize) =>
+      ipcRenderer.invoke('ibforge:download-update', { downloadUrl, fileName, version, expectedSize }),
     installAndRestart: (filePath, mode) =>
       ipcRenderer.invoke('ibforge:install-and-restart', { filePath, mode }),
     quitApp: () => ipcRenderer.invoke('ibforge:quit-app'),

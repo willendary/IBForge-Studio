@@ -54,7 +54,9 @@ import {
 } from './engine/databaseProfile';
 import {
   APP_VERSION,
+  EMPTY_UPDATE_DOWNLOAD_STATE,
   ReleaseInfo,
+  UpdateDownloadState,
   UpdaterConfig,
   compareSemver,
   isValidGithubRepo,
@@ -253,6 +255,9 @@ export default function App() {
   const [appVersion, setAppVersion] = useState(APP_VERSION);
   const [updaterConfig, setUpdaterConfig] = useState<UpdaterConfig>(() => loadUpdaterConfig());
   const [detectedRelease, setDetectedRelease] = useState<ReleaseInfo | null>(null);
+  const [updateDownload, setUpdateDownload] = useState<UpdateDownloadState>(EMPTY_UPDATE_DOWNLOAD_STATE);
+  const showUpdateModalRef = useRef(false);
+  const prevUpdateStatusRef = useRef<UpdateDownloadState['status']>('IDLE');
   const [systemClosedScreen, setSystemClosedScreen] = useState(false);
   const [updateBannerMsg, setUpdateBannerMsg] = useState<string | null>(null);
 
@@ -313,6 +318,203 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
+
+  useEffect(() => {
+    showUpdateModalRef.current = showUpdateModal;
+  }, [showUpdateModal]);
+
+  // Keep updater download progress subscribed at App level so closing UpdateModal never loses progress
+  useEffect(() => {
+    if (!window.ibforgeDesktop?.updater) return;
+    const unsub = window.ibforgeDesktop.updater.onDownloadProgress((p) => {
+      setUpdateDownload((prev) => {
+        const nextStatus = p.status || (p.percent >= 100 && p.filePath ? 'READY' : 'DOWNLOADING');
+        const nextVersion = p.version || prev.version;
+        if (
+          prevUpdateStatusRef.current === 'DOWNLOADING' &&
+          nextStatus === 'READY' &&
+          !showUpdateModalRef.current
+        ) {
+          setUpdateBannerMsg(
+            `Atualização v${nextVersion || ''} baixada em segundo plano! Clique em "Reiniciar p/ v${nextVersion || ''}" no topo quando quiser instalar.`
+          );
+        }
+        prevUpdateStatusRef.current = nextStatus;
+        return {
+          status: nextStatus,
+          version: nextVersion,
+          fileName: p.fileName || prev.fileName,
+          filePath: p.filePath || prev.filePath,
+          percent: p.percent,
+          transferredBytes: p.transferredBytes,
+          totalBytes: p.totalBytes || prev.totalBytes,
+          error: p.error || '',
+        };
+      });
+    });
+    return unsub;
+  }, []);
+
+  // Sync with Electron disk cache / in-flight download whenever a release is detected
+  useEffect(() => {
+    const updater = window.ibforgeDesktop?.updater;
+    if (!updater?.getDownloadState || !detectedRelease?.hasUpdate) return;
+    let cancelled = false;
+    const fileName = detectedRelease.assetName || `IBForge-Studio-${detectedRelease.latestVersion}-Setup.exe`;
+    void updater
+      .getDownloadState({
+        fileName,
+        version: detectedRelease.latestVersion,
+        expectedSize: detectedRelease.assetSizeBytes,
+      })
+      .then((state) => {
+        if (cancelled || !state) return;
+        if (state.status !== 'IDLE') {
+          prevUpdateStatusRef.current = state.status;
+          setUpdateDownload(state);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [detectedRelease]);
+
+  const handleStartUpdateDownload = useCallback(async (release: ReleaseInfo) => {
+    const fileName = release.assetName || `IBForge-Studio-${release.latestVersion}-Setup.exe`;
+    const totalSize = release.assetSizeBytes || 68_420_000;
+
+    if (window.ibforgeDesktop?.updater && release.assetDownloadUrl) {
+      setUpdateDownload((prev) => {
+        if (prev.status === 'READY' && prev.fileName === fileName && prev.filePath) {
+          return prev;
+        }
+        if (prev.status === 'DOWNLOADING' && prev.fileName === fileName) {
+          return prev;
+        }
+        prevUpdateStatusRef.current = 'DOWNLOADING';
+        return {
+          status: 'DOWNLOADING',
+          version: release.latestVersion,
+          fileName,
+          filePath: '',
+          percent: Math.max(prev.fileName === fileName ? prev.percent : 0, 1),
+          transferredBytes: prev.fileName === fileName ? prev.transferredBytes : 0,
+          totalBytes: totalSize,
+          error: '',
+        };
+      });
+
+      const res = await window.ibforgeDesktop.updater.downloadUpdate(
+        release.assetDownloadUrl,
+        fileName,
+        release.latestVersion,
+        release.assetSizeBytes
+      );
+      if (!res.ok || !res.filePath) {
+        prevUpdateStatusRef.current = 'ERROR';
+        setUpdateDownload((prev) => ({
+          ...prev,
+          status: 'ERROR',
+          error: res.error || 'Falha ao baixar o executável da nova versão.',
+        }));
+        return;
+      }
+      prevUpdateStatusRef.current = 'READY';
+      setUpdateDownload({
+        status: 'READY',
+        version: release.latestVersion,
+        fileName,
+        filePath: res.filePath,
+        percent: 100,
+        transferredBytes: totalSize,
+        totalBytes: totalSize,
+        error: '',
+      });
+      if (!showUpdateModalRef.current && !res.alreadyDownloaded) {
+        setUpdateBannerMsg(
+          `Atualização v${release.latestVersion} baixada em segundo plano! Clique em "Reiniciar p/ v${release.latestVersion}" no topo quando quiser instalar.`
+        );
+      }
+      return;
+    }
+
+    // Progressive download for Web Preview mode (persists even if modal is closed)
+    prevUpdateStatusRef.current = 'DOWNLOADING';
+    setUpdateDownload({
+      status: 'DOWNLOADING',
+      version: release.latestVersion,
+      fileName,
+      filePath: '',
+      percent: 10,
+      transferredBytes: Math.round(totalSize * 0.1),
+      totalBytes: totalSize,
+      error: '',
+    });
+    let pct = 10;
+    const timer = window.setInterval(() => {
+      pct = Math.min(100, pct + 18);
+      if (pct >= 100) {
+        window.clearInterval(timer);
+        prevUpdateStatusRef.current = 'READY';
+        setUpdateDownload({
+          status: 'READY',
+          version: release.latestVersion,
+          fileName,
+          filePath: '',
+          percent: 100,
+          transferredBytes: totalSize,
+          totalBytes: totalSize,
+          error: '',
+        });
+        if (!showUpdateModalRef.current) {
+          setUpdateBannerMsg(
+            `Atualização v${release.latestVersion} pronta! Clique em "Reiniciar p/ v${release.latestVersion}" para aplicar.`
+          );
+        }
+      } else {
+        setUpdateDownload((prev) => ({
+          ...prev,
+          status: 'DOWNLOADING',
+          percent: pct,
+          transferredBytes: Math.round((totalSize * pct) / 100),
+          totalBytes: totalSize,
+        }));
+      }
+    }, 180);
+  }, []);
+
+  const handleInstallUpdate = useCallback(
+    async (mode: 'restart' | 'quit'): Promise<string | null> => {
+      if (window.ibforgeDesktop?.updater) {
+        if (updateDownload.filePath) {
+          const res = await window.ibforgeDesktop.updater.installAndRestart(updateDownload.filePath, mode);
+          if (!res.ok) {
+            return res.error || 'Não foi possível iniciar o instalador automaticamente.';
+          }
+          return null;
+        }
+        if (mode === 'quit') {
+          await window.ibforgeDesktop.updater.quitApp();
+          return null;
+        }
+      }
+      if (mode === 'quit') {
+        setSystemClosedScreen(true);
+        setShowUpdateModal(false);
+        return null;
+      }
+      if (detectedRelease) {
+        setAppVersion(detectedRelease.latestVersion);
+        setDetectedRelease(null);
+        setUpdateDownload(EMPTY_UPDATE_DOWNLOAD_STATE);
+        setUpdateBannerMsg(`IBForge Studio atualizado e reiniciado na versão v${detectedRelease.latestVersion} com sucesso!`);
+        setShowUpdateModal(false);
+      }
+      return null;
+    },
+    [detectedRelease, updateDownload.filePath]
+  );
 
   // Auto-check for updates on startup + silently every 30 minutes while open
   useEffect(() => {
@@ -1409,6 +1611,7 @@ export default function App() {
         activeEnvironment={activeDb.environment}
         currentVersion={appVersion}
         availableUpdateVersion={detectedRelease?.hasUpdate ? detectedRelease.latestVersion : undefined}
+        updateDownloadState={updateDownload}
       />
 
       {updateBannerMsg && (
@@ -1926,14 +2129,11 @@ export default function App() {
           currentVersion={appVersion}
           config={updaterConfig}
           release={detectedRelease}
+          downloadState={updateDownload}
           onChangeConfig={setUpdaterConfig}
           onReleaseDetected={setDetectedRelease}
-          onApplyWebUpdate={(nextVer) => {
-            setAppVersion(nextVer);
-            setDetectedRelease(null);
-            setUpdateBannerMsg(`IBForge Studio atualizado e reiniciado na versão v${nextVer} com sucesso!`);
-          }}
-          onCloseSystemWeb={() => setSystemClosedScreen(true)}
+          onStartDownload={handleStartUpdateDownload}
+          onInstallUpdate={handleInstallUpdate}
           onClose={() => setShowUpdateModal(false)}
         />
       )}
