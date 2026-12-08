@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play,
   CheckCircle2,
@@ -16,11 +16,27 @@ import {
   ShieldAlert,
   Loader2,
   Square,
+  Plus,
+  Trash2,
+  Undo2,
+  Save,
+  Code2,
+  Copy,
+  CopyPlus,
+  Check,
+  X,
+  ArrowUp,
+  ArrowDown,
+  Lock,
+  Pencil,
+  Ban,
+  RefreshCw,
 } from 'lucide-react';
 import {
   FirebirdDatabase,
   IsolationLevel,
   QueryResult,
+  RowRecord,
   SqlHistoryItem,
   SqlValue,
   TransactionState,
@@ -41,10 +57,33 @@ import {
   formatFirebirdSql,
   getContextSuggestions,
 } from '../engine/proFeatures';
+import {
+  buildAllGridDmlStatements,
+  detectEditableGridTarget,
+  formatCellForInput,
+  formatTemporalValue,
+  GridDmlStatement,
+  InsertedDraftRow,
+  isDateType,
+  isNumericType,
+  isTimestampType,
+  isTimeType,
+  parseEditedCellInput,
+  valuesAreEquivalent,
+} from '../engine/gridEditEngine';
+
+export interface GridApplyOutcome {
+  ok: boolean;
+  appliedCount: number;
+  committed: boolean;
+  error?: string;
+  failedSql?: string;
+}
 
 interface SqlEditorTabProps {
   db: FirebirdDatabase;
   sql: string;
+  executedSql?: string;
   onChangeSql: (sql: string) => void;
   result: QueryResult | null;
   txState: TransactionState;
@@ -53,11 +92,16 @@ interface SqlEditorTabProps {
   onExecute: (sql: string) => void;
   onCancel?: () => void;
   onPrepareOnly: (sql: string) => void;
-  onCommit: (retaining?: boolean) => void;
-  onRollback: (retaining?: boolean) => void;
+  onApplyGridChanges?: (
+    selectSql: string,
+    statements: GridDmlStatement[],
+    commitAfter: boolean
+  ) => Promise<GridApplyOutcome>;
+  onCommit: (retaining?: boolean) => void | Promise<void>;
+  onRollback: (retaining?: boolean) => void | Promise<void>;
   onToggleAutoCommit: () => void;
   onChangeIsolation: (level: IsolationLevel) => void;
-  onOpenBlob: (title: string, value: string) => void;
+  onOpenBlob: (title: string, value: string, onSave?: (nextVal: string) => void) => void;
 }
 
 const QUICK_SNIPPETS: { label: string; sql: string }[] = [
@@ -124,9 +168,22 @@ SET TERM ; ^`,
 
 type SubTab = 'DATA' | 'PLAN' | 'PERF' | 'MSG' | 'HISTORY';
 
+type CellRef =
+  | { kind: 'EXISTING'; origIdx: number; colName: string }
+  | { kind: 'INSERTED'; tempId: string; colName: string };
+
+type EditingCellState = CellRef & { draft: string };
+
+interface CellContextMenuState {
+  x: number;
+  y: number;
+  cell: CellRef;
+}
+
 export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   db,
   sql,
+  executedSql,
   onChangeSql,
   result,
   txState,
@@ -135,6 +192,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   onExecute,
   onCancel,
   onPrepareOnly,
+  onApplyGridChanges,
   onCommit,
   onRollback,
   onToggleAutoCommit,
@@ -146,6 +204,89 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   const [exportFormat, setExportFormat] = useState<'CSV' | 'XLS' | 'JSON' | 'SQL' | 'HTML' | 'MD'>('CSV');
   const [paramValues, setParamValues] = useState<Record<string, string>>({ P_UF: 'SP' });
   const [pendingDangerSql, setPendingDangerSql] = useState<{ sql: string; reason: string } | null>(null);
+
+  // Editable grid state
+  const [lastQuerySql, setLastQuerySql] = useState<string>(executedSql || sql);
+  const [stagedUpdates, setStagedUpdates] = useState<Record<number, Record<string, SqlValue>>>({});
+  const [insertedRows, setInsertedRows] = useState<InsertedDraftRow[]>([]);
+  const [deletedRowIndices, setDeletedRowIndices] = useState<Set<number>>(new Set());
+  const [selectedCell, setSelectedCell] = useState<CellRef | null>(null);
+  const [editingCell, setEditingCell] = useState<EditingCellState | null>(null);
+  const [sortState, setSortState] = useState<{ colName: string; dir: 'ASC' | 'DESC' } | null>(null);
+  const [showSqlPreview, setShowSqlPreview] = useState(false);
+  const [gridBusy, setGridBusy] = useState(false);
+  const [gridNotice, setGridNotice] = useState<{
+    type: 'success' | 'error' | 'info';
+    message: string;
+    sql?: string;
+  } | null>(null);
+  const [pendingProdGridCommit, setPendingProdGridCommit] = useState<boolean>(false);
+  const [cellContextMenu, setCellContextMenu] = useState<CellContextMenuState | null>(null);
+  const gridContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (executedSql) setLastQuerySql(executedSql);
+  }, [executedSql]);
+
+  // Reset staged edits whenever a fresh query result replaces the dataset
+  useEffect(() => {
+    setStagedUpdates({});
+    setInsertedRows([]);
+    setDeletedRowIndices(new Set());
+    setSelectedCell(null);
+    setEditingCell(null);
+    setSortState(null);
+    setShowSqlPreview(false);
+    setPendingProdGridCommit(false);
+  }, [result]);
+
+  useEffect(() => {
+    if (!cellContextMenu) return;
+    const close = () => setCellContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', close, true);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', close, true);
+    };
+  }, [cellContextMenu]);
+
+  const effectiveSelectSql = executedSql || lastQuerySql || sql;
+  const editableTarget = useMemo(() => {
+    if (!result || !result.success || result.statementType !== 'SELECT' || !db.connected) return null;
+    return detectEditableGridTarget(effectiveSelectSql, db, result.columns);
+  }, [effectiveSelectSql, db, result]);
+
+  const canEditGrid = Boolean(editableTarget && onApplyGridChanges);
+
+  const dmlStatements = useMemo(() => {
+    if (!editableTarget || !result) return [];
+    return buildAllGridDmlStatements(
+      editableTarget,
+      result.rows,
+      stagedUpdates,
+      insertedRows,
+      deletedRowIndices
+    );
+  }, [editableTarget, result, stagedUpdates, insertedRows, deletedRowIndices]);
+
+  const pendingCounts = useMemo(() => {
+    let updates = 0;
+    for (const rIdxStr of Object.keys(stagedUpdates)) {
+      const rIdx = Number(rIdxStr);
+      if (!deletedRowIndices.has(rIdx) && Object.keys(stagedUpdates[rIdx] || {}).length > 0) {
+        updates++;
+      }
+    }
+    const inserts = insertedRows.filter((r) => r.touched.size > 0).length;
+    const deletes = deletedRowIndices.size;
+    return { updates, inserts, deletes, total: updates + inserts + deletes };
+  }, [stagedUpdates, insertedRows, deletedRowIndices]);
 
   const suggestions = useMemo(() => getContextSuggestions(db, sql), [db, sql]);
   const detectedParams = useMemo(() => extractNamedParameters(sql), [sql]);
@@ -172,48 +313,424 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
       }
     }
     setPendingDangerSql(null);
+    setGridNotice(null);
+    setLastQuerySql(finalSql);
     onExecute(finalSql);
     setSubTab('DATA');
   };
 
-  const filteredRows = useMemo(() => {
-    if (!result || !result.rows.length) return [];
+  // Preserve original index across filter + sort so edits always map to exact original rows
+  const displayRows = useMemo(() => {
+    if (!result || !result.rows.length) return [] as { row: RowRecord; origIdx: number }[];
     const q = gridFilter.trim().toLowerCase();
-    if (!q) return result.rows;
-    return result.rows.filter((r) =>
-      Object.values(r).some((v) => v !== null && String(v).toLowerCase().includes(q))
-    );
-  }, [result, gridFilter]);
+    const mapped = result.rows.map((row, origIdx) => {
+      const mods = stagedUpdates[origIdx];
+      const merged = mods ? { ...row, ...mods } : row;
+      return { row: merged, origIdx };
+    });
+    const filtered = q
+      ? mapped.filter(({ row }) =>
+          Object.values(row).some((v) => v !== null && v !== undefined && String(v).toLowerCase().includes(q))
+        )
+      : mapped;
+
+    if (!sortState) return filtered;
+    const { colName, dir } = sortState;
+    const factor = dir === 'ASC' ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      const va = a.row[colName];
+      const vb = b.row[colName];
+      if (va === null || va === undefined) return vb === null || vb === undefined ? 0 : 1;
+      if (vb === null || vb === undefined) return -1;
+      if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * factor;
+      return String(va).localeCompare(String(vb), undefined, { numeric: true, sensitivity: 'base' }) * factor;
+    });
+  }, [result, gridFilter, stagedUpdates, sortState]);
+
+  const colTypeOf = useCallback(
+    (colName: string): string => {
+      if (editableTarget?.columnTypes[colName]) return editableTarget.columnTypes[colName];
+      return result?.columns.find((c) => c.name === colName)?.dataType || 'VARCHAR';
+    },
+    [editableTarget, result]
+  );
+
+  const isColEditable = useCallback(
+    (colName: string): boolean => Boolean(canEditGrid && editableTarget?.editableColumns.has(colName)),
+    [canEditGrid, editableTarget]
+  );
+
+  const getEffectiveValue = useCallback(
+    (cell: CellRef): SqlValue => {
+      if (cell.kind === 'INSERTED') {
+        const draft = insertedRows.find((r) => r.tempId === cell.tempId);
+        return draft ? draft.values[cell.colName] ?? null : null;
+      }
+      const mods = stagedUpdates[cell.origIdx];
+      if (mods && cell.colName in mods) return mods[cell.colName];
+      return result?.rows[cell.origIdx]?.[cell.colName] ?? null;
+    },
+    [insertedRows, stagedUpdates, result]
+  );
+
+  const stageCellValue = useCallback(
+    (cell: CellRef, nextVal: SqlValue) => {
+      if (!isColEditable(cell.colName)) return;
+      const dt = colTypeOf(cell.colName);
+
+      if (cell.kind === 'INSERTED') {
+        setInsertedRows((prev) =>
+          prev.map((r) => {
+            if (r.tempId !== cell.tempId) return r;
+            const touched = new Set(r.touched);
+            touched.add(cell.colName);
+            return { ...r, values: { ...r.values, [cell.colName]: nextVal }, touched };
+          })
+        );
+        return;
+      }
+
+      const originalVal = result?.rows[cell.origIdx]?.[cell.colName] ?? null;
+      setStagedUpdates((prev) => {
+        const existingRowMods = { ...(prev[cell.origIdx] || {}) };
+        if (valuesAreEquivalent(originalVal, nextVal, dt)) {
+          delete existingRowMods[cell.colName];
+        } else {
+          existingRowMods[cell.colName] = nextVal;
+        }
+        const next = { ...prev };
+        if (Object.keys(existingRowMods).length === 0) {
+          delete next[cell.origIdx];
+        } else {
+          next[cell.origIdx] = existingRowMods;
+        }
+        return next;
+      });
+    },
+    [colTypeOf, isColEditable, result]
+  );
+
+  const revertSingleCell = useCallback((origIdx: number, colName: string) => {
+    setStagedUpdates((prev) => {
+      const existingRowMods = { ...(prev[origIdx] || {}) };
+      delete existingRowMods[colName];
+      const next = { ...prev };
+      if (Object.keys(existingRowMods).length === 0) delete next[origIdx];
+      else next[origIdx] = existingRowMods;
+      return next;
+    });
+  }, []);
+
+  const beginEditCell = useCallback(
+    (cell: CellRef) => {
+      if (!isColEditable(cell.colName)) return;
+      if (cell.kind === 'EXISTING' && deletedRowIndices.has(cell.origIdx)) return;
+      const dt = colTypeOf(cell.colName);
+      const curVal = getEffectiveValue(cell);
+      if (dt.toUpperCase().includes('BLOB')) {
+        onOpenBlob(`${editableTarget?.tableName || ''}.${cell.colName}`, curVal === null || curVal === undefined ? '' : String(curVal), (updatedText) => {
+          stageCellValue(cell, updatedText);
+        });
+        return;
+      }
+      setSelectedCell(cell);
+      setEditingCell({ ...cell, draft: formatCellForInput(curVal, dt) });
+      setGridNotice(null);
+    },
+    [colTypeOf, deletedRowIndices, editableTarget, getEffectiveValue, isColEditable, onOpenBlob, stageCellValue]
+  );
+
+  const commitInlineEdit = useCallback(
+    (moveDir?: 'NEXT' | 'PREV') => {
+      if (!editingCell || !result) return;
+      const dt = colTypeOf(editingCell.colName);
+      const parsed = parseEditedCellInput(editingCell.draft, dt);
+      if (parsed.error) {
+        setGridNotice({ type: 'error', message: parsed.error });
+        return;
+      }
+      stageCellValue(editingCell, parsed.value);
+      setGridNotice(null);
+
+      if (moveDir) {
+        const editableCols = result.columns
+          .map((c) => c.name)
+          .filter((name) => isColEditable(name));
+        const idx = editableCols.indexOf(editingCell.colName);
+        const nextIdx = moveDir === 'NEXT' ? idx + 1 : idx - 1;
+        if (nextIdx >= 0 && nextIdx < editableCols.length) {
+          const nextCol = editableCols[nextIdx];
+          const nextCell: CellRef =
+            editingCell.kind === 'INSERTED'
+              ? { kind: 'INSERTED', tempId: editingCell.tempId, colName: nextCol }
+              : { kind: 'EXISTING', origIdx: editingCell.origIdx, colName: nextCol };
+          setEditingCell(null);
+          // Queue next cell edit cleanly
+          requestAnimationFrame(() => beginEditCell(nextCell));
+          return;
+        }
+      }
+      setEditingCell(null);
+    },
+    [beginEditCell, colTypeOf, editingCell, isColEditable, result, stageCellValue]
+  );
+
+  const handleInsertNewRow = useCallback(
+    (cloneFrom?: RowRecord) => {
+      if (!canEditGrid || !editableTarget || !result) return;
+      const tempId = `new-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const values: Record<string, SqlValue> = {};
+      const touched = new Set<string>();
+      const pkSet = new Set(
+        editableTarget.keyMode === 'PRIMARY_KEY' && editableTarget.keyColumns.length === 1
+          ? editableTarget.keyColumns
+          : []
+      );
+
+      for (const col of result.columns) {
+        if (!editableTarget.editableColumns.has(col.name)) continue;
+        if (cloneFrom && !pkSet.has(col.name)) {
+          values[col.name] = cloneFrom[col.name] ?? null;
+          touched.add(col.name);
+        } else {
+          values[col.name] = null;
+        }
+      }
+
+      const newDraft: InsertedDraftRow = { tempId, values, touched };
+      setInsertedRows((prev) => [newDraft, ...prev]);
+      const firstEditable = result.columns.find((c) => editableTarget.editableColumns.has(c.name))?.name;
+      if (firstEditable) {
+        const targetCell: CellRef = { kind: 'INSERTED', tempId, colName: firstEditable };
+        setSelectedCell(targetCell);
+        setEditingCell({
+          ...targetCell,
+          draft: formatCellForInput(values[firstEditable] ?? null, colTypeOf(firstEditable)),
+        });
+      }
+      setGridNotice(null);
+    },
+    [canEditGrid, colTypeOf, editableTarget, result]
+  );
+
+  const handleToggleDeleteSelectedRow = useCallback(
+    (targetCell?: CellRef | null) => {
+      const ref = targetCell ?? selectedCell;
+      if (!ref || !canEditGrid) return;
+      if (ref.kind === 'INSERTED') {
+        setInsertedRows((prev) => prev.filter((r) => r.tempId !== ref.tempId));
+        if (editingCell?.kind === 'INSERTED' && editingCell.tempId === ref.tempId) setEditingCell(null);
+        if (selectedCell?.kind === 'INSERTED' && selectedCell.tempId === ref.tempId) setSelectedCell(null);
+        return;
+      }
+      setDeletedRowIndices((prev) => {
+        const next = new Set(prev);
+        if (next.has(ref.origIdx)) next.delete(ref.origIdx);
+        else next.add(ref.origIdx);
+        return next;
+      });
+      if (editingCell?.kind === 'EXISTING' && editingCell.origIdx === ref.origIdx) {
+        setEditingCell(null);
+      }
+    },
+    [canEditGrid, editingCell, selectedCell]
+  );
+
+  const handleDiscardAllDrafts = useCallback(() => {
+    setStagedUpdates({});
+    setInsertedRows([]);
+    setDeletedRowIndices(new Set());
+    setEditingCell(null);
+    setShowSqlPreview(false);
+    setPendingProdGridCommit(false);
+    setGridNotice({ type: 'info', message: 'Alterações em rascunho descartadas.' });
+  }, []);
+
+  const handleApplyChanges = useCallback(
+    async (commitAfter: boolean, bypassProdGuard = false) => {
+      if (!onApplyGridChanges || !editableTarget || dmlStatements.length === 0) return;
+      if (commitAfter && !bypassProdGuard && db.environment === 'PRODUCAO') {
+        setPendingProdGridCommit(true);
+        return;
+      }
+      setPendingProdGridCommit(false);
+      setEditingCell(null);
+      setGridBusy(true);
+      setGridNotice(null);
+      try {
+        const outcome = await onApplyGridChanges(effectiveSelectSql, dmlStatements, commitAfter);
+        if (outcome.ok) {
+          setStagedUpdates({});
+          setInsertedRows([]);
+          setDeletedRowIndices(new Set());
+          setShowSqlPreview(false);
+          setGridNotice({
+            type: 'success',
+            message: outcome.committed
+              ? `${outcome.appliedCount} alteração(ões) aplicada(s) e confirmada(s) com COMMIT em ${editableTarget.tableName}.`
+              : `${outcome.appliedCount} alteração(ões) aplicada(s) na Transação #${txState.txId}. Clique em Commit para confirmar ou Rollback para desfazer.`,
+          });
+        } else {
+          setGridNotice({
+            type: 'error',
+            message: outcome.error || 'Erro ao aplicar alterações no Firebird.',
+            sql: outcome.failedSql,
+          });
+        }
+      } finally {
+        setGridBusy(false);
+      }
+    },
+    [db.environment, dmlStatements, editableTarget, effectiveSelectSql, onApplyGridChanges, txState.txId]
+  );
+
+  const handleCommitClick = async (retaining = false) => {
+    await onCommit(retaining);
+    setGridNotice({
+      type: 'success',
+      message: retaining
+        ? `COMMIT RETAINING executado na Transação #${txState.txId}.`
+        : `COMMIT executado — alterações gravadas permanentemente no Firebird.`,
+    });
+  };
+
+  const handleRollbackClick = async () => {
+    setStagedUpdates({});
+    setInsertedRows([]);
+    setDeletedRowIndices(new Set());
+    setEditingCell(null);
+    setShowSqlPreview(false);
+    await onRollback(false);
+    if (result?.statementType === 'SELECT' && effectiveSelectSql) {
+      onExecute(effectiveSelectSql);
+    }
+    setGridNotice({
+      type: 'info',
+      message: 'ROLLBACK executado — todas as alterações não confirmadas foram desfeitas e a grade foi recarregada.',
+    });
+  };
+
+  const handleGridKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (editingCell || !selectedCell || !result) return;
+    if (e.key === 'F2' || e.key === 'Enter') {
+      if (isColEditable(selectedCell.colName)) {
+        e.preventDefault();
+        beginEditCell(selectedCell);
+      }
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'Delete' || e.key === '0')) {
+      if (isColEditable(selectedCell.colName)) {
+        e.preventDefault();
+        stageCellValue(selectedCell, null);
+      }
+      return;
+    }
+    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
+      e.preventDefault();
+      const cols = result.columns.map((c) => c.name);
+      const colIdx = cols.indexOf(selectedCell.colName);
+      if (e.key === 'ArrowLeft' && colIdx > 0) {
+        setSelectedCell({ ...selectedCell, colName: cols[colIdx - 1] });
+        return;
+      }
+      if (e.key === 'ArrowRight' && colIdx >= 0 && colIdx < cols.length - 1) {
+        setSelectedCell({ ...selectedCell, colName: cols[colIdx + 1] });
+        return;
+      }
+      const flatRows: ({ kind: 'INSERTED'; tempId: string } | { kind: 'EXISTING'; origIdx: number })[] = [
+        ...insertedRows.map((r) => ({ kind: 'INSERTED' as const, tempId: r.tempId })),
+        ...displayRows.map((r) => ({ kind: 'EXISTING' as const, origIdx: r.origIdx })),
+      ];
+      const curRowPos = flatRows.findIndex((r) =>
+        selectedCell.kind === 'INSERTED'
+          ? r.kind === 'INSERTED' && r.tempId === selectedCell.tempId
+          : r.kind === 'EXISTING' && r.origIdx === selectedCell.origIdx
+      );
+      if (curRowPos < 0) return;
+      const nextRowPos = e.key === 'ArrowUp' ? curRowPos - 1 : curRowPos + 1;
+      if (nextRowPos >= 0 && nextRowPos < flatRows.length) {
+        const nr = flatRows[nextRowPos];
+        setSelectedCell(
+          nr.kind === 'INSERTED'
+            ? { kind: 'INSERTED', tempId: nr.tempId, colName: selectedCell.colName }
+            : { kind: 'EXISTING', origIdx: nr.origIdx, colName: selectedCell.colName }
+        );
+      }
+    }
+  };
 
   const handleExport = () => {
     if (!result || result.columns.length === 0) return;
     const cols = result.columns.map((c) => c.name);
+    const exportRows = displayRows.map((d) => d.row);
     const stamp = new Date().toISOString().slice(0, 10);
+    const tableName = editableTarget?.tableName || 'RESULTADO';
     if (exportFormat === 'CSV') {
-      downloadTextFile(`consulta_${stamp}.csv`, rowsToCsv(cols, filteredRows), 'text/csv;charset=utf-8');
+      downloadTextFile(`consulta_${stamp}.csv`, rowsToCsv(cols, exportRows), 'text/csv;charset=utf-8');
     } else if (exportFormat === 'XLS') {
-      downloadTextFile(`consulta_${stamp}.xls`, rowsToExcelXml('Resultado', cols, filteredRows), 'application/vnd.ms-excel;charset=utf-8');
+      downloadTextFile(`consulta_${stamp}.xls`, rowsToExcelXml('Resultado', cols, exportRows), 'application/vnd.ms-excel;charset=utf-8');
     } else if (exportFormat === 'JSON') {
-      downloadTextFile(`consulta_${stamp}.json`, JSON.stringify(filteredRows, null, 2), 'application/json');
+      downloadTextFile(`consulta_${stamp}.json`, JSON.stringify(exportRows, null, 2), 'application/json');
     } else if (exportFormat === 'SQL') {
-      downloadTextFile(`consulta_${stamp}.sql`, rowsToSqlInserts('RESULTADO', cols, filteredRows), 'text/plain;charset=utf-8');
+      downloadTextFile(`consulta_${stamp}.sql`, rowsToSqlInserts(tableName, cols, exportRows), 'text/plain;charset=utf-8');
     } else if (exportFormat === 'MD') {
-      downloadTextFile(`consulta_${stamp}.md`, rowsToMarkdown(cols, filteredRows), 'text/markdown;charset=utf-8');
+      downloadTextFile(`consulta_${stamp}.md`, rowsToMarkdown(cols, exportRows), 'text/markdown;charset=utf-8');
     } else {
-      downloadTextFile(`consulta_${stamp}.html`, rowsToHtmlTable('Resultado SQL', cols, filteredRows), 'text/html;charset=utf-8');
+      downloadTextFile(`consulta_${stamp}.html`, rowsToHtmlTable('Resultado SQL', cols, exportRows), 'text/html;charset=utf-8');
     }
   };
 
-  const renderCell = (colName: string, val: SqlValue, dataType: string) => {
+  // Numeric column quick statistics for selected column
+  const selectedColumnStats = useMemo(() => {
+    if (!selectedCell || displayRows.length === 0) return null;
+    const dt = colTypeOf(selectedCell.colName);
+    if (!isNumericType(dt)) return null;
+    let count = 0;
+    let sum = 0;
+    let min = Infinity;
+    let max = -Infinity;
+    for (const { row } of displayRows) {
+      const v = row[selectedCell.colName];
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        count++;
+        sum += v;
+        if (v < min) min = v;
+        if (v > max) max = v;
+      }
+    }
+    if (count === 0) return null;
+    return {
+      colName: selectedCell.colName,
+      count,
+      sum,
+      avg: sum / count,
+      min,
+      max,
+    };
+  }, [selectedCell, displayRows, colTypeOf]);
+
+  const renderCellDisplay = (colName: string, val: SqlValue, dataType: string, cellRef: CellRef) => {
     if (val === null || val === undefined) {
       return <span className="italic text-slate-400 dark:text-slate-500 text-[11px]">NULL</span>;
     }
-    const isBlob = dataType.includes('BLOB') || String(val).length > 70 || String(val).includes('\n');
+    if (isDateType(dataType) || isTimestampType(dataType) || isTimeType(dataType)) {
+      return <span className="font-mono tabular-nums">{formatTemporalValue(val, dataType)}</span>;
+    }
+    const isBlob = dataType.toUpperCase().includes('BLOB') || String(val).length > 70 || String(val).includes('\n');
     if (isBlob) {
       return (
         <button
           type="button"
-          onClick={() => onOpenBlob(`${colName} (BLOB)`, String(val))}
+          onClick={(e) => {
+            e.stopPropagation();
+            const editable = isColEditable(colName) && !(cellRef.kind === 'EXISTING' && deletedRowIndices.has(cellRef.origIdx));
+            onOpenBlob(
+              `${colName} (BLOB)`,
+              String(val),
+              editable ? (updated) => stageCellValue(cellRef, updated) : undefined
+            );
+          }}
           className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline text-xs font-mono"
         >
           <FileText className="w-3 h-3 shrink-0" />
@@ -224,12 +741,91 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
     if (typeof val === 'number') {
       return (
         <span className="block text-right font-mono tabular-nums">
-          {Number.isInteger(val) ? val : val.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+          {Number.isInteger(val) ? val : val.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
         </span>
       );
     }
+    if (typeof val === 'boolean') {
+      return <span className="font-mono font-semibold text-purple-700 dark:text-purple-400">{val ? 'TRUE' : 'FALSE'}</span>;
+    }
     return <span className="truncate block max-w-[280px]">{String(val)}</span>;
   };
+
+  const renderInlineEditor = (colName: string, dataType: string) => {
+    if (!editingCell) return null;
+    return (
+      <div
+        className="flex items-center gap-1 -my-0.5 min-w-[140px]"
+        onClick={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => e.stopPropagation()}
+      >
+        <input
+          autoFocus
+          type="text"
+          value={editingCell.draft}
+          onChange={(e) => setEditingCell({ ...editingCell, draft: e.target.value })}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              commitInlineEdit();
+            } else if (e.key === 'Tab') {
+              e.preventDefault();
+              commitInlineEdit(e.shiftKey ? 'PREV' : 'NEXT');
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              setEditingCell(null);
+              setGridNotice(null);
+            }
+          }}
+          placeholder={
+            isDateType(dataType)
+              ? 'AAAA-MM-DD'
+              : isTimestampType(dataType)
+                ? 'AAAA-MM-DD HH:MM:SS'
+                : dataType
+          }
+          aria-label={`Editar ${colName}`}
+          className="flex-1 min-w-[90px] px-1.5 py-0.5 font-mono text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-blue-600 rounded focus:outline-none focus:ring-1 focus:ring-blue-500"
+        />
+        <button
+          type="button"
+          title="Definir como NULL"
+          onClick={() => {
+            stageCellValue(editingCell, null);
+            setEditingCell(null);
+            setGridNotice(null);
+          }}
+          className="px-1 py-0.5 text-[10px] font-mono rounded border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
+        >
+          NULL
+        </button>
+        <button
+          type="button"
+          title="Confirmar edição (Enter)"
+          onClick={() => commitInlineEdit()}
+          className="p-0.5 rounded text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60"
+        >
+          <Check className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          title="Cancelar edição (Esc)"
+          onClick={() => {
+            setEditingCell(null);
+            setGridNotice(null);
+          }}
+          className="p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    );
+  };
+
+  const previewSqlText = useMemo(
+    () => dmlStatements.map((s) => `-- [${s.kind}] ${s.rowLabel}\n${s.sql}`).join('\n\n'),
+    [dmlStatements]
+  );
 
   return (
     <div className="flex flex-col h-full min-h-0">
@@ -289,9 +885,10 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
           {/* Transaction Controls */}
           <button
             type="button"
-            onClick={() => onCommit(false)}
+            onClick={() => void handleCommitClick(false)}
             disabled={txState.pendingOps === 0}
-            className="px-2.5 py-1.5 text-xs font-medium rounded flex items-center gap-1 transition-colors whitespace-nowrap disabled:opacity-40 text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
+            title="Confirmar permanentemente todas as alterações da transação ativa (COMMIT)"
+            className="px-2.5 py-1.5 text-xs font-semibold rounded flex items-center gap-1 transition-colors whitespace-nowrap disabled:opacity-40 text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
           >
             <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
             Commit ({txState.pendingOps})
@@ -299,9 +896,20 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
 
           <button
             type="button"
-            onClick={() => onRollback(false)}
+            onClick={() => void handleCommitClick(true)}
             disabled={txState.pendingOps === 0}
-            className="px-2.5 py-1.5 text-xs font-medium rounded flex items-center gap-1 transition-colors whitespace-nowrap disabled:opacity-40 text-red-800 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 hover:bg-red-100 dark:hover:bg-red-900/50"
+            title="Commit Retaining — confirma mantendo o contexto da transação ativo"
+            className="px-2 py-1.5 text-xs font-medium rounded flex items-center gap-1 transition-colors whitespace-nowrap disabled:opacity-40 text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 hover:bg-teal-100 dark:hover:bg-teal-900/50"
+          >
+            Commit Ret.
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleRollbackClick()}
+            disabled={txState.pendingOps === 0 && pendingCounts.total === 0}
+            title="Desfazer todas as alterações não confirmadas da transação (ROLLBACK) e recarregar a grade"
+            className="px-2.5 py-1.5 text-xs font-semibold rounded flex items-center gap-1 transition-colors whitespace-nowrap disabled:opacity-40 text-red-800 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 hover:bg-red-100 dark:hover:bg-red-900/50"
           >
             <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
             Rollback
@@ -394,7 +1002,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
       )}
 
       {/* Top Pane: SQL Code Editor */}
-      <div className="h-[47%] min-h-[200px] p-3 pb-1.5 flex flex-col">
+      <div className="h-[42%] min-h-[170px] p-3 pb-1.5 flex flex-col">
         <SqlCodeEditor
           value={sql}
           onChange={onChangeSql}
@@ -439,8 +1047,17 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
             ))}
           </div>
 
-          {subTab === 'DATA' && result && result.rows.length > 0 && (
+          {subTab === 'DATA' && result && result.success && result.columns.length > 0 && (
             <div className="flex items-center gap-1.5 pb-1 shrink-0">
+              <button
+                type="button"
+                disabled={isExecuting || gridBusy}
+                onClick={() => onExecute(effectiveSelectSql)}
+                title="Recarregar consulta atual"
+                className="p-1 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isExecuting ? 'animate-spin' : ''}`} />
+              </button>
               <input
                 type="text"
                 value={gridFilter}
@@ -474,8 +1091,293 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
           )}
         </div>
 
+        {/* Editable Data Grid Action Bar */}
+        {subTab === 'DATA' && result && result.success && result.columns.length > 0 && (
+          <div className="mb-1.5 px-2.5 py-1.5 bg-slate-50 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 rounded-md flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {canEditGrid && editableTarget ? (
+                <>
+                  <span
+                    title={`Tabela base: ${editableTarget.tableName} · Chave WHERE: ${editableTarget.keyColumns.join(', ')}`}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+                      editableTarget.keyMode === 'PRIMARY_KEY'
+                        ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                        : editableTarget.keyMode === 'UNIQUE_KEY'
+                          ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border-blue-200 dark:border-blue-800'
+                          : 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                    }`}
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span className="font-mono font-semibold">{editableTarget.tableName}</span>
+                    <span className="opacity-80">
+                      {editableTarget.keyMode === 'PRIMARY_KEY'
+                        ? `(PK: ${editableTarget.keyColumns.join(', ')})`
+                        : editableTarget.keyMode === 'UNIQUE_KEY'
+                          ? `(UNIQUE: ${editableTarget.keyColumns.join(', ')})`
+                          : '(sem PK · WHERE completo)'}
+                    </span>
+                  </span>
+
+                  <div className="h-4 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" />
+
+                  <button
+                    type="button"
+                    disabled={gridBusy}
+                    onClick={() => handleInsertNewRow()}
+                    title="Inserir uma nova linha na grade"
+                    className="px-2 py-1 text-[11px] font-medium bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-blue-50 dark:hover:bg-blue-950/50 text-slate-700 dark:text-slate-200 rounded flex items-center gap-1"
+                  >
+                    <Plus className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                    Nova Linha
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={gridBusy || !selectedCell}
+                    onClick={() => {
+                      if (!selectedCell) return;
+                      const src =
+                        selectedCell.kind === 'INSERTED'
+                          ? insertedRows.find((r) => r.tempId === selectedCell.tempId)?.values
+                          : {
+                              ...(result.rows[selectedCell.origIdx] || {}),
+                              ...(stagedUpdates[selectedCell.origIdx] || {}),
+                            };
+                      if (src) handleInsertNewRow(src);
+                    }}
+                    title="Duplicar a linha selecionada"
+                    className="px-2 py-1 text-[11px] font-medium bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 rounded flex items-center gap-1 disabled:opacity-40"
+                  >
+                    <CopyPlus className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                    Duplicar
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={gridBusy || !selectedCell}
+                    onClick={() => handleToggleDeleteSelectedRow()}
+                    title="Marcar ou desmarcar linha selecionada para exclusão"
+                    className="px-2 py-1 text-[11px] font-medium bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-red-50 dark:hover:bg-red-950/50 text-red-700 dark:text-red-400 rounded flex items-center gap-1 disabled:opacity-40"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    {selectedCell?.kind === 'EXISTING' && deletedRowIndices.has(selectedCell.origIdx)
+                      ? 'Restaurar Linha'
+                      : 'Excluir Linha'}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={
+                      gridBusy ||
+                      !selectedCell ||
+                      !isColEditable(selectedCell.colName) ||
+                      (selectedCell.kind === 'EXISTING' && deletedRowIndices.has(selectedCell.origIdx))
+                    }
+                    onClick={() => selectedCell && stageCellValue(selectedCell, null)}
+                    title="Definir a célula selecionada como NULL (Ctrl+0)"
+                    className="px-2 py-1 text-[11px] font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded flex items-center gap-1 disabled:opacity-40"
+                  >
+                    <Ban className="w-3 h-3" />
+                    NULL
+                  </button>
+                </>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  <Lock className="w-3 h-3" />
+                  Grade somente leitura (use SELECT de tabela única sem JOIN/GROUP BY para editar inline)
+                </span>
+              )}
+            </div>
+
+            {/* Staged Drafts & Transaction Commit/Rollback Actions */}
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {dmlStatements.length > 0 && (
+                <>
+                  <span className="font-mono text-[11px] text-amber-700 dark:text-amber-300 bg-amber-100/80 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 px-2 py-0.5 rounded-full">
+                    {[
+                      pendingCounts.updates > 0 ? `${pendingCounts.updates} alt.` : '',
+                      pendingCounts.inserts > 0 ? `${pendingCounts.inserts} ins.` : '',
+                      pendingCounts.deletes > 0 ? `${pendingCounts.deletes} exc.` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowSqlPreview((v) => !v)}
+                    className={`px-2 py-1 text-[11px] font-medium border rounded flex items-center gap-1 ${
+                      showSqlPreview
+                        ? 'bg-blue-50 dark:bg-blue-950/60 border-blue-400 text-blue-700 dark:text-blue-300'
+                        : 'bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Code2 className="w-3 h-3" />
+                    Ver SQL ({dmlStatements.length})
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={gridBusy}
+                    onClick={handleDiscardAllDrafts}
+                    title="Descartar todas as alterações ainda não aplicadas"
+                    className="px-2 py-1 text-[11px] font-medium bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded flex items-center gap-1"
+                  >
+                    <Undo2 className="w-3 h-3" />
+                    Descartar
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={gridBusy}
+                    onClick={() => void handleApplyChanges(false)}
+                    title="Executa UPDATE/INSERT/DELETE na transação ativa (permite conferir e dar Commit ou Rollback depois)"
+                    className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded flex items-center gap-1 disabled:opacity-50"
+                  >
+                    {gridBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Save className="w-3 h-3" />}
+                    Aplicar (Tx)
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={gridBusy}
+                    onClick={() => void handleApplyChanges(true)}
+                    title="Aplica as alterações e já executa COMMIT no Firebird"
+                    className="px-2.5 py-1 text-[11px] font-semibold text-white bg-emerald-700 hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 rounded flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-3 h-3" />
+                    Aplicar &amp; Commit
+                  </button>
+                </>
+              )}
+
+              {txState.pendingOps > 0 && dmlStatements.length === 0 && (
+                <>
+                  <span className="font-mono text-[11px] text-amber-700 dark:text-amber-300">
+                    Tx #{txState.txId}: {txState.pendingOps} op. pendente(s)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCommitClick(false)}
+                    className="px-2.5 py-1 text-[11px] font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded flex items-center gap-1"
+                  >
+                    <CheckCircle2 className="w-3 h-3" />
+                    Commit ({txState.pendingOps})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleRollbackClick()}
+                    className="px-2.5 py-1 text-[11px] font-semibold text-white bg-red-600 hover:bg-red-700 rounded flex items-center gap-1"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Rollback
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Production Guard for Grid Apply & Commit */}
+        {pendingProdGridCommit && editableTarget && (
+          <div role="alert" className="mb-1.5 px-3 py-2 bg-red-50 dark:bg-red-950/60 border border-red-300 dark:border-red-800 rounded-md flex flex-wrap items-center justify-between gap-2 text-xs text-red-900 dark:text-red-200">
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 shrink-0 text-red-600" />
+              <span>
+                Banco em ambiente <b>PRODUÇÃO</b>: confirmar gravação + COMMIT de{' '}
+                <b>{dmlStatements.length}</b> comando(s) em <code className="font-mono">{editableTarget.tableName}</code>?
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingProdGridCommit(false)}
+                className="px-2.5 py-1 bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 rounded"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleApplyChanges(true, true)}
+                className="px-2.5 py-1 font-semibold text-white bg-red-700 hover:bg-red-800 rounded"
+              >
+                Confirmar e Gravar (COMMIT)
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Grid Notice / Feedback Banner */}
+        {subTab === 'DATA' && gridNotice && (
+          <div
+            role="status"
+            className={`mb-1.5 px-3 py-1.5 rounded-md border text-xs flex items-start justify-between gap-2 ${
+              gridNotice.type === 'error'
+                ? 'bg-red-50 dark:bg-red-950/50 border-red-200 dark:border-red-800 text-red-800 dark:text-red-200'
+                : gridNotice.type === 'success'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                  : 'bg-blue-50 dark:bg-blue-950/50 border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-200'
+            }`}
+          >
+            <div className="min-w-0 space-y-0.5">
+              <div className="font-medium">{gridNotice.message}</div>
+              {gridNotice.sql && (
+                <div className="font-mono text-[11px] opacity-85 truncate">{gridNotice.sql}</div>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setGridNotice(null)}
+              aria-label="Fechar aviso"
+              className="p-0.5 rounded hover:bg-black/5 dark:hover:bg-white/10 shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Collapsible Generated DML SQL Preview */}
+        {subTab === 'DATA' && showSqlPreview && dmlStatements.length > 0 && (
+          <div className="mb-2 border border-blue-200 dark:border-blue-900 rounded-md overflow-hidden bg-white dark:bg-slate-950">
+            <div className="px-3 py-1.5 bg-blue-50/70 dark:bg-blue-950/40 border-b border-blue-200/80 dark:border-blue-900 flex items-center justify-between text-xs">
+              <span className="font-semibold text-blue-900 dark:text-blue-200 flex items-center gap-1.5">
+                <Code2 className="w-3.5 h-3.5" />
+                SQL gerado pela edição na grade ({dmlStatements.length} comando{dmlStatements.length > 1 ? 's' : ''})
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(dmlStatements.map((s) => s.sql).join('\n')).catch(() => {});
+                    setGridNotice({ type: 'info', message: 'Comandos SQL copiados para a área de transferência.' });
+                  }}
+                  className="px-2 py-0.5 text-[11px] bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 rounded hover:bg-blue-100/60 dark:hover:bg-blue-900/50 flex items-center gap-1"
+                >
+                  <Copy className="w-3 h-3" />
+                  Copiar SQL
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSqlPreview(false)}
+                  className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+            <div className="h-32">
+              <SqlCodeEditor value={previewSqlText} readOnly minHeight="110px" ariaLabel="Preview dos comandos SQL da grade" />
+            </div>
+          </div>
+        )}
+
         {/* Sub-tab Body */}
-        <div className="flex-1 min-h-0 overflow-auto border border-slate-200 dark:border-slate-800 rounded-md bg-white dark:bg-slate-950">
+        <div
+          ref={gridContainerRef}
+          tabIndex={0}
+          onKeyDown={handleGridKeyDown}
+          className="flex-1 min-h-0 overflow-auto border border-slate-200 dark:border-slate-800 rounded-md bg-white dark:bg-slate-950 focus:outline-none"
+        >
           {/* Error Banner */}
           {result && !result.success && (
             <div role="alert" className="p-4 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200 border-b border-red-200 dark:border-red-900 text-xs space-y-1">
@@ -514,7 +1416,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
                     Pronto para executar consultas em {db.alias}
                   </p>
                   <p className="text-xs mt-1">
-                    Pressione <span className="font-mono font-semibold">F9</span> ou clique em Executar para visualizar dados, plano de execução e estatísticas.
+                    Pressione <span className="font-mono font-semibold">F9</span> ou clique em Executar para visualizar e editar dados, plano de execução e estatísticas.
                   </p>
                 </div>
               ) : result.success && result.columns.length === 0 ? (
@@ -528,39 +1430,216 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
                 <table className="w-full text-left border-collapse text-xs">
                   <thead className="sticky top-0 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 z-10">
                     <tr>
-                      <th className="px-2.5 py-2 font-mono text-[11px] font-medium text-slate-400 border-r border-slate-200 dark:border-slate-800 w-10 text-right">
+                      <th className="px-2.5 py-2 font-mono text-[11px] font-medium text-slate-400 border-r border-slate-200 dark:border-slate-800 w-12 text-right select-none">
                         #
                       </th>
-                      {result.columns.map((col) => (
-                        <th
-                          key={col.name}
-                          className="px-3 py-2 font-mono font-semibold text-slate-800 dark:text-slate-200 border-r border-slate-200 dark:border-slate-800 whitespace-nowrap"
-                        >
-                          <div>{col.name}</div>
-                          <div className="text-[10px] font-normal text-slate-400">{col.dataType}</div>
-                        </th>
-                      ))}
+                      {result.columns.map((col) => {
+                        const isPk =
+                          editableTarget?.keyMode === 'PRIMARY_KEY' &&
+                          editableTarget.keyColumns.includes(col.name);
+                        const isComputed = editableTarget?.computedColumns.has(col.name);
+                        const isSorted = sortState?.colName === col.name;
+                        return (
+                          <th
+                            key={col.name}
+                            onClick={() =>
+                              setSortState((prev) =>
+                                !prev || prev.colName !== col.name
+                                  ? { colName: col.name, dir: 'ASC' }
+                                  : prev.dir === 'ASC'
+                                    ? { colName: col.name, dir: 'DESC' }
+                                    : null
+                              )
+                            }
+                            title={`Clique para ordenar por ${col.name}${isPk ? ' (Chave Primária)' : isComputed ? ' (Coluna calculada - somente leitura)' : ''}`}
+                            className="px-3 py-2 font-mono font-semibold text-slate-800 dark:text-slate-200 border-r border-slate-200 dark:border-slate-800 whitespace-nowrap cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800/80 select-none"
+                          >
+                            <div className="flex items-center gap-1">
+                              <span>{col.name}</span>
+                              {isPk && (
+                                <span className="px-1 py-0.2 text-[9px] rounded bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-300 font-sans font-bold">
+                                  PK
+                                </span>
+                              )}
+                              {isComputed && (
+                                <span className="px-1 py-0.2 text-[9px] rounded bg-slate-200 dark:bg-slate-800 text-slate-500 font-sans">
+                                  CALC
+                                </span>
+                              )}
+                              {isSorted &&
+                                (sortState.dir === 'ASC' ? (
+                                  <ArrowUp className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                                ) : (
+                                  <ArrowDown className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                                ))}
+                            </div>
+                            <div className="text-[10px] font-normal text-slate-400">
+                              {colTypeOf(col.name)}
+                            </div>
+                          </th>
+                        );
+                      })}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                    {filteredRows.map((row, rIdx) => (
+                    {/* Newly Inserted Draft Rows */}
+                    {insertedRows.map((draft, iIdx) => (
                       <tr
-                        key={rIdx}
-                        className="hover:bg-blue-50/50 dark:hover:bg-blue-950/30 transition-colors"
+                        key={draft.tempId}
+                        className="bg-emerald-50/70 dark:bg-emerald-950/25 hover:bg-emerald-50 dark:hover:bg-emerald-950/35 transition-colors"
                       >
-                        <td className="px-2.5 py-1.5 font-mono text-[11px] text-slate-400 border-r border-slate-100 dark:border-slate-800 text-right">
-                          {rIdx + 1}
+                        <td className="px-2 py-1.5 font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-400 border-r border-emerald-200/70 dark:border-emerald-900/60 text-right select-none">
+                          +{iIdx + 1}
                         </td>
-                        {result.columns.map((col) => (
-                          <td
-                            key={col.name}
-                            className="px-3 py-1.5 text-slate-800 dark:text-slate-200 border-r border-slate-100 dark:border-slate-800 whitespace-nowrap"
-                          >
-                            {renderCell(col.name, row[col.name], col.dataType)}
-                          </td>
-                        ))}
+                        {result.columns.map((col) => {
+                          const cellRef: CellRef = { kind: 'INSERTED', tempId: draft.tempId, colName: col.name };
+                          const isSelected =
+                            selectedCell?.kind === 'INSERTED' &&
+                            selectedCell.tempId === draft.tempId &&
+                            selectedCell.colName === col.name;
+                          const isEditing =
+                            editingCell?.kind === 'INSERTED' &&
+                            editingCell.tempId === draft.tempId &&
+                            editingCell.colName === col.name;
+                          const editable = isColEditable(col.name);
+                          const val = draft.values[col.name] ?? null;
+                          const dt = colTypeOf(col.name);
+
+                          return (
+                            <td
+                              key={col.name}
+                              onClick={() => setSelectedCell(cellRef)}
+                              onDoubleClick={() => beginEditCell(cellRef)}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                setSelectedCell(cellRef);
+                                setCellContextMenu({
+                                  x: Math.max(8, Math.min(e.clientX, window.innerWidth - 230)),
+                                  y: Math.max(8, Math.min(e.clientY, window.innerHeight - 280)),
+                                  cell: cellRef,
+                                });
+                              }}
+                              className={`px-3 py-1.5 border-r border-emerald-100 dark:border-emerald-900/40 whitespace-nowrap ${
+                                editable ? 'cursor-text' : 'opacity-60 cursor-not-allowed'
+                              } ${isSelected ? 'ring-2 ring-inset ring-blue-500 bg-blue-50/50 dark:bg-blue-950/40' : ''}`}
+                            >
+                              {isEditing
+                                ? renderInlineEditor(col.name, dt)
+                                : draft.touched.has(col.name)
+                                  ? renderCellDisplay(col.name, val, dt, cellRef)
+                                  : <span className="italic text-emerald-700/60 dark:text-emerald-400/60 text-[11px]">padrão / NULL</span>}
+                            </td>
+                          );
+                        })}
                       </tr>
                     ))}
+
+                    {/* Existing Rows from Firebird Query */}
+                    {displayRows.map(({ row, origIdx }) => {
+                      const isDeleted = deletedRowIndices.has(origIdx);
+                      const rowMods = stagedUpdates[origIdx];
+                      const hasRowMods = Boolean(rowMods && Object.keys(rowMods).length > 0);
+                      const isRowSelected =
+                        selectedCell?.kind === 'EXISTING' && selectedCell.origIdx === origIdx;
+
+                      return (
+                        <tr
+                          key={origIdx}
+                          className={`transition-colors ${
+                            isDeleted
+                              ? 'bg-red-50/80 dark:bg-red-950/35 text-red-700/80 dark:text-red-300/80 line-through'
+                              : hasRowMods
+                                ? 'bg-amber-50/35 dark:bg-amber-950/15 hover:bg-amber-50/60 dark:hover:bg-amber-950/25'
+                                : isRowSelected
+                                  ? 'bg-blue-50/40 dark:bg-blue-950/25'
+                                  : 'hover:bg-blue-50/40 dark:hover:bg-blue-950/25'
+                          }`}
+                        >
+                          <td
+                            className={`px-2 py-1.5 font-mono text-[11px] border-r border-slate-100 dark:border-slate-800 text-right select-none ${
+                              isDeleted
+                                ? 'text-red-600 dark:text-red-400 font-bold'
+                                : hasRowMods
+                                  ? 'text-amber-700 dark:text-amber-400 font-bold'
+                                  : 'text-slate-400'
+                            }`}
+                          >
+                            {isDeleted ? `-${origIdx + 1}` : hasRowMods ? `*${origIdx + 1}` : origIdx + 1}
+                          </td>
+                          {result.columns.map((col) => {
+                            const cellRef: CellRef = { kind: 'EXISTING', origIdx, colName: col.name };
+                            const isSelected =
+                              selectedCell?.kind === 'EXISTING' &&
+                              selectedCell.origIdx === origIdx &&
+                              selectedCell.colName === col.name;
+                            const isEditing =
+                              editingCell?.kind === 'EXISTING' &&
+                              editingCell.origIdx === origIdx &&
+                              editingCell.colName === col.name;
+                            const isModified = Boolean(!isDeleted && rowMods && col.name in rowMods);
+                            const editable = isColEditable(col.name) && !isDeleted;
+                            const dt = colTypeOf(col.name);
+                            const origVal = result.rows[origIdx]?.[col.name];
+
+                            return (
+                              <td
+                                key={col.name}
+                                onClick={() => setSelectedCell(cellRef)}
+                                onDoubleClick={() => beginEditCell(cellRef)}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  setSelectedCell(cellRef);
+                                  setCellContextMenu({
+                                    x: Math.max(8, Math.min(e.clientX, window.innerWidth - 230)),
+                                    y: Math.max(8, Math.min(e.clientY, window.innerHeight - 280)),
+                                    cell: cellRef,
+                                  });
+                                }}
+                                title={
+                                  isModified
+                                    ? `Alterado — Original: ${origVal === null || origVal === undefined ? 'NULL' : formatCellForInput(origVal, dt)}`
+                                    : editable
+                                      ? 'Duplo clique ou F2 para editar'
+                                      : undefined
+                                }
+                                className={`px-3 py-1.5 border-r border-slate-100 dark:border-slate-800 whitespace-nowrap ${
+                                  isDeleted
+                                    ? 'text-red-700/80 dark:text-red-300/80'
+                                    : 'text-slate-800 dark:text-slate-200'
+                                } ${
+                                  isModified
+                                    ? 'bg-amber-100/80 dark:bg-amber-900/40 ring-1 ring-inset ring-amber-400/70'
+                                    : ''
+                                } ${
+                                  isSelected
+                                    ? 'ring-2 ring-inset ring-blue-500'
+                                    : ''
+                                } ${editable ? 'cursor-text' : ''}`}
+                              >
+                                {isEditing
+                                  ? renderInlineEditor(col.name, dt)
+                                  : renderCellDisplay(col.name, row[col.name], dt, cellRef)}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      );
+                    })}
+
+                    {displayRows.length === 0 && insertedRows.length === 0 && (
+                      <tr>
+                        <td
+                          colSpan={result.columns.length + 1}
+                          className="px-4 py-8 text-center text-xs text-slate-400"
+                        >
+                          {gridFilter
+                            ? 'Nenhum registro corresponde ao filtro.'
+                            : canEditGrid
+                              ? 'A consulta retornou 0 registros. Clique em "Nova Linha" para inserir diretamente na grade.'
+                              : 'A consulta retornou 0 registros.'}
+                        </td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               ) : null}
@@ -736,7 +1815,195 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
             </div>
           )}
         </div>
+
+        {/* Compact Data Grid Footer (Row Count + Numeric Stats + Shortcuts) */}
+        {subTab === 'DATA' && result && result.success && result.columns.length > 0 && (
+          <div className="mt-1 px-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+            <div className="flex items-center gap-3 font-mono">
+              <span>
+                {displayRows.length} de {result.rows.length} reg.
+                {insertedRows.length > 0 ? ` (+${insertedRows.length} nova)` : ''}
+              </span>
+              {selectedColumnStats && (
+                <span className="text-blue-700 dark:text-blue-400">
+                  {selectedColumnStats.colName}: Soma={selectedColumnStats.sum.toLocaleString('pt-BR', { maximumFractionDigits: 2 })} · Média={selectedColumnStats.avg.toLocaleString('pt-BR', { maximumFractionDigits: 2 })} · Mín={selectedColumnStats.min} · Máx={selectedColumnStats.max}
+                </span>
+              )}
+            </div>
+            <span className="text-[10px]">
+              {canEditGrid
+                ? 'Duplo clique ou F2 edita · Tab próxima célula · Ctrl+0 NULL · Botão direito ações'
+                : 'Clique na coluna para ordenar · Botão direito copia valor'}
+            </span>
+          </div>
+        )}
       </div>
+
+      {/* Right-click Cell Context Menu */}
+      {cellContextMenu && result && (() => {
+        const { cell } = cellContextMenu;
+        const dt = colTypeOf(cell.colName);
+        const curVal = getEffectiveValue(cell);
+        const editable =
+          isColEditable(cell.colName) &&
+          !(cell.kind === 'EXISTING' && deletedRowIndices.has(cell.origIdx));
+        const isModified =
+          cell.kind === 'EXISTING' &&
+          Boolean(stagedUpdates[cell.origIdx] && cell.colName in stagedUpdates[cell.origIdx]);
+        const isDeleted = cell.kind === 'EXISTING' && deletedRowIndices.has(cell.origIdx);
+        const rowData: RowRecord =
+          cell.kind === 'INSERTED'
+            ? insertedRows.find((r) => r.tempId === cell.tempId)?.values || {}
+            : { ...(result.rows[cell.origIdx] || {}), ...(stagedUpdates[cell.origIdx] || {}) };
+
+        return (
+          <div
+            role="menu"
+            style={{ left: cellContextMenu.x, top: cellContextMenu.y }}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-50 w-56 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md shadow-xl text-xs"
+          >
+            <div className="px-3 py-1.5 border-b border-slate-100 dark:border-slate-800 font-mono text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate">
+              {cell.colName} <span className="font-normal opacity-75">({dt})</span>
+            </div>
+
+            {editable && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    beginEditCell(cell);
+                    setCellContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+                >
+                  <Pencil className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  Editar célula (F2)
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    stageCellValue(cell, null);
+                    setCellContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+                >
+                  <Ban className="w-3.5 h-3.5 text-slate-400" />
+                  Definir como NULL
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onOpenBlob(
+                      `${editableTarget?.tableName || ''}.${cell.colName}`,
+                      curVal === null || curVal === undefined ? '' : formatCellForInput(curVal, dt),
+                      (updated) => stageCellValue(cell, updated)
+                    );
+                    setCellContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+                >
+                  <FileText className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
+                  Abrir / Editar texto longo (BLOB)
+                </button>
+              </>
+            )}
+
+            {isModified && cell.kind === 'EXISTING' && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  revertSingleCell(cell.origIdx, cell.colName);
+                  setCellContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/50 flex items-center gap-2"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+                Desfazer alteração desta célula
+              </button>
+            )}
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const text = curVal === null || curVal === undefined ? 'NULL' : formatCellForInput(curVal, dt);
+                navigator.clipboard?.writeText(text).catch(() => {});
+                setCellContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+            >
+              <Copy className="w-3.5 h-3.5 text-slate-400" />
+              Copiar valor da célula
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const insertSql = rowsToSqlInserts(
+                  editableTarget?.tableName || 'TABELA',
+                  result.columns.map((c) => c.name),
+                  [rowData]
+                );
+                navigator.clipboard?.writeText(insertSql).catch(() => {});
+                setGridNotice({ type: 'info', message: 'SQL INSERT da linha copiado.' });
+                setCellContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+            >
+              <Code2 className="w-3.5 h-3.5 text-orange-500" />
+              Copiar linha como SQL INSERT
+            </button>
+
+            {canEditGrid && (
+              <>
+                <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    handleInsertNewRow();
+                    setCellContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+                >
+                  <Plus className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  Inserir nova linha
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    handleInsertNewRow(rowData);
+                    setCellContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+                >
+                  <CopyPlus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  Duplicar esta linha
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    handleToggleDeleteSelectedRow(cell);
+                    setCellContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center gap-2"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {isDeleted ? 'Restaurar linha' : 'Marcar linha para exclusão'}
+                </button>
+              </>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 };

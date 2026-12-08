@@ -8,6 +8,12 @@ import { IBEBLOCK_TEMPLATES, runIbeBlock } from './ibeblock';
 import { createPsqlDebugSession, createPsqlDebugSessionAsync } from './psqlDebugger';
 import { tokenizeSqlByLine } from './sqlHighlighter';
 import { formatFolderBreadcrumb, normalizeStoredFolders } from './databaseProfile';
+import {
+  buildAllGridDmlStatements,
+  detectEditableGridTarget,
+  parseEditedCellInput,
+  toFirebirdSqlLiteral,
+} from './gridEditEngine';
 
 test('SELECT with LEFT JOIN, GROUP BY, aggregates, and ORDER BY works accurately', () => {
   const [prod] = createInitialDatabases();
@@ -401,4 +407,62 @@ test('Database folders normalize cycles/orphans and build hierarchical breadcrum
   assert.equal(formatFolderBreadcrumb('f3', normalized), 'Clientes / Sul / Porto Alegre');
   assert.equal(normalized.find((f) => f.id === 'f-orphan')?.parentId, undefined);
   assert.equal(normalized.find((f) => f.id === 'f-cyc-a')?.parentId, undefined);
+});
+
+test('Editable SQL grid detects single-table PK, blocks JOIN/GROUP BY, parses pt-BR numbers/dates, and builds safe DML', () => {
+  const [prod] = createInitialDatabases();
+  const clientes = prod.tables.find((t) => t.name === 'CLIENTES')!;
+  const cols = clientes.columns.map((c) => ({ name: c.name, dataType: c.dataType }));
+
+  const target = detectEditableGridTarget('SELECT FIRST 50 * FROM CLIENTES c WHERE c.ATIVO = \'S\'', prod, cols);
+  assert.ok(target);
+  assert.equal(target.tableName, 'CLIENTES');
+  assert.equal(target.keyMode, 'PRIMARY_KEY');
+  assert.deepEqual(target.keyColumns, ['ID']);
+
+  // JOIN and GROUP BY must remain read-only
+  assert.equal(
+    detectEditableGridTarget('SELECT c.ID FROM CLIENTES c LEFT JOIN PEDIDOS p ON p.CLIENTE_ID = c.ID', prod, [{ name: 'ID', dataType: 'INTEGER' }]),
+    null
+  );
+  assert.equal(
+    detectEditableGridTarget('SELECT UF, COUNT(*) FROM CLIENTES GROUP BY UF', prod, [{ name: 'UF', dataType: 'CHAR(2)' }]),
+    null
+  );
+
+  // pt-BR numeric & date input parsing
+  assert.deepEqual(parseEditedCellInput('1.234,56', 'NUMERIC(15,2)'), { value: 1234.56 });
+  assert.deepEqual(parseEditedCellInput('18/01/2008', 'DATE'), { value: '2008-01-18' });
+  assert.deepEqual(parseEditedCellInput('18/01/2008 14:30', 'TIMESTAMP'), { value: '2008-01-18 14:30:00' });
+  assert.ok(parseEditedCellInput('abc', 'INTEGER').error);
+  assert.equal(toFirebirdSqlLiteral("O'Brien", 'VARCHAR(60)'), "'O''Brien'");
+
+  // Build UPDATE + INSERT + DELETE batch
+  const stmts = buildAllGridDmlStatements(
+    target,
+    [
+      { ID: 1, NOME: 'Antigo', UF: 'SP' },
+      { ID: 2, NOME: 'Remover', UF: 'RS' },
+    ],
+    { 0: { NOME: "Novo 'Cliente'", UF: null } },
+    [
+      {
+        tempId: 'n1',
+        values: { NOME: 'Inserido', UF: 'SC', LIMITE_CREDITO: 5000.5 },
+        touched: new Set(['NOME', 'UF', 'LIMITE_CREDITO']),
+      },
+    ],
+    new Set([1])
+  );
+
+  assert.equal(stmts.length, 3);
+  assert.equal(stmts[0].kind, 'DELETE');
+  assert.equal(stmts[0].sql, 'DELETE FROM "CLIENTES" WHERE "ID" = 2;');
+  assert.equal(stmts[1].kind, 'UPDATE');
+  assert.equal(stmts[1].sql, 'UPDATE "CLIENTES" SET "NOME" = \'Novo \'\'Cliente\'\'\', "UF" = NULL WHERE "ID" = 1;');
+  assert.equal(stmts[2].kind, 'INSERT');
+  assert.equal(
+    stmts[2].sql,
+    'INSERT INTO "CLIENTES" ("NOME", "UF", "LIMITE_CREDITO") VALUES (\'Inserido\', \'SC\', 5000.5);'
+  );
 });

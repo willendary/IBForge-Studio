@@ -17,6 +17,31 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.7.0',
+    date: '2026-12-08',
+    headline: 'Edição completa direto na Grade de Dados SQL com Aplicar na Transação, Commit, Commit Retaining e Rollback',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Edição inline completa na grade de resultados SQL (UPDATE, INSERT, DELETE e BLOB)',
+        description:
+          'Dê duplo clique ou F2 em qualquer célula de consultas de tabela única (com detecção automática de PK / UNIQUE) para editar valores, navegar com Tab/Shift+Tab/Setas, definir NULL (Ctrl+0), editar BLOBs, inserir novas linhas, duplicar ou marcar linhas para exclusão.',
+      },
+      {
+        kind: 'feature',
+        title: 'Controle completo de transação na grade: Preview SQL, Aplicar (Tx), Commit, Commit Ret. e Rollback',
+        description:
+          'Inspecione todos os comandos UPDATE/INSERT/DELETE gerados antes de aplicar, grave na transação explícita ativa (permitindo conferir triggers e decidir entre Commit, Commit Retaining ou Rollback com recarga automática da grade) ou use Aplicar & Commit direto (com proteção extra em Produção).',
+      },
+      {
+        kind: 'improvement',
+        title: 'Datas/Timestamps limpos, ordenação por coluna, menu de contexto e estatísticas numéricas',
+        description:
+          'Colunas DATE/TIMESTAMP agora exibem e aceitam datas limpas (AAAA-MM-DD ou DD/MM/AAAA) e números em formato pt-BR; clique na coluna para ordenar, use o botão direito para ações rápidas e veja Soma/Média/Mín/Máx no rodapé ao selecionar colunas numéricas.',
+      },
+    ],
+  },
+  {
     version: '1.6.0',
     date: '2026-12-08',
     headline: 'Database Folders (Pastas de Bancos estilo IBExpert) com subpastas, cores e arrastar e soltar',

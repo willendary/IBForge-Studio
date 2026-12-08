@@ -63,7 +63,8 @@ import {
 } from './engine/autoUpdater';
 import { MenuBar, IdeToolAction } from './components/MenuBar';
 import { DatabaseExplorer, ObjectCategory } from './components/DatabaseExplorer';
-import { SqlEditorTab } from './components/SqlEditorTab';
+import { GridApplyOutcome, SqlEditorTab } from './components/SqlEditorTab';
+import { GridDmlStatement } from './engine/gridEditEngine';
 import { TableEditorTab } from './components/TableEditorTab';
 import { ObjectEditorTab } from './components/ObjectEditorTab';
 import { DatabaseDesignerTab } from './components/DatabaseDesignerTab';
@@ -91,7 +92,7 @@ import {
 } from './components/Modals';
 
 type WorkspaceTab =
-  | { id: string; kind: 'SQL'; title: string; dbId: string; sql: string; result: QueryResult | null }
+  | { id: string; kind: 'SQL'; title: string; dbId: string; sql: string; executedSql?: string; result: QueryResult | null }
   | { id: string; kind: 'TABLE'; title: string; dbId: string; tableName: string }
   | { id: string; kind: 'OBJECT'; title: string; dbId: string; category: ObjectCategory; objectName: string }
   | { id: string; kind: 'DESIGNER'; title: string; dbId: string }
@@ -722,7 +723,6 @@ export default function App() {
     const db = databases.find((d) => d.id === dbId);
     const tx = getTxState(dbId);
     await desktopRollback(dbId);
-    await refreshMetadata(dbId);
     setTxMap((prev) => ({
       ...prev,
       [dbId]: {
@@ -741,6 +741,106 @@ export default function App() {
       );
     }
   };
+
+  const handleApplyGridChanges = useCallback(
+    async (
+      tabId: string,
+      dbId: string,
+      selectSql: string,
+      statements: GridDmlStatement[],
+      commitAfter: boolean
+    ): Promise<GridApplyOutcome> => {
+      const db = databases.find((d) => d.id === dbId);
+      if (!db || !db.connected) {
+        return { ok: false, appliedCount: 0, committed: false, error: 'Banco desconectado.' };
+      }
+      const tx = getTxState(dbId);
+      let appliedCount = 0;
+
+      for (const stmt of statements) {
+        // Execute inside explicit transaction so multi-row edits can be committed or rolled back together
+        const res = await desktopQuery(dbId, stmt.sql, false);
+        setSqlHistory((prev) => [
+          {
+            id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            databaseAlias: db.alias,
+            sql: stmt.sql,
+            executedAt: nowClock(),
+            durationMs: res.durationMs,
+            rowsAffected: res.rowsAffected,
+            success: res.success,
+            error: res.error,
+          },
+          ...prev.slice(0, 59),
+        ]);
+        pushTrace(
+          db.alias,
+          tx.txId,
+          res.success ? 'STATEMENT_EXECUTE' : 'ERROR',
+          stmt.sql,
+          res.durationMs,
+          res.rowsAffected
+        );
+        if (!res.success) {
+          if (appliedCount > 0) {
+            setTxMap((prev) => {
+              const current = prev[dbId] || tx;
+              return { ...prev, [dbId]: { ...current, pendingOps: current.pendingOps + appliedCount } };
+            });
+          }
+          return {
+            ok: false,
+            appliedCount,
+            committed: false,
+            error: res.error || 'Erro ao aplicar alteração no Firebird.',
+            failedSql: stmt.sql,
+          };
+        }
+        appliedCount++;
+      }
+
+      const shouldCommit = commitAfter || tx.autoCommit;
+      if (shouldCommit) {
+        await desktopCommit(dbId);
+        setTxMap((prev) => {
+          const current = prev[dbId] || tx;
+          return {
+            ...prev,
+            [dbId]: { ...current, txId: current.txId + 1, pendingOps: 0, snapshot: undefined },
+          };
+        });
+        pushTrace(
+          db.alias,
+          tx.txId,
+          'TRANSACTION_COMMIT',
+          `COMMIT WORK (${appliedCount} alteração(ões) pela grade)`
+        );
+      } else {
+        setTxMap((prev) => {
+          const current = prev[dbId] || tx;
+          return {
+            ...prev,
+            [dbId]: { ...current, pendingOps: current.pendingOps + appliedCount },
+          };
+        });
+      }
+
+      // Reload the SELECT grid within the active transaction so triggers/defaults reflect immediately
+      const refreshed = await desktopQuery(dbId, selectSql, shouldCommit ? tx.autoCommit : false);
+      if (refreshed.success) {
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === tabId && t.kind === 'SQL'
+              ? { ...t, executedSql: selectSql, result: refreshed }
+              : t
+          )
+        );
+      }
+
+      return { ok: true, appliedCount, committed: shouldCommit };
+    },
+    [databases, getTxState, pushTrace]
+  );
 
   const handleExecuteSqlInTab = useCallback(
     async (tabId: string, dbId: string, sql: string, prepareOnly = false) => {
@@ -764,7 +864,9 @@ export default function App() {
       }
 
       setTabs((prev) =>
-        prev.map((t) => (t.id === tabId && t.kind === 'SQL' ? { ...t, sql, result: res } : t))
+        prev.map((t) =>
+          t.id === tabId && t.kind === 'SQL' ? { ...t, sql, executedSql: sql, result: res } : t
+        )
       );
 
       if (!prepareOnly) {
@@ -1449,6 +1551,7 @@ export default function App() {
                   <SqlEditorTab
                     db={tabDb}
                     sql={activeTab.sql}
+                    executedSql={activeTab.executedSql}
                     onChangeSql={(nextSql) =>
                       setTabs((prev) =>
                         prev.map((t) =>
@@ -1465,6 +1568,9 @@ export default function App() {
                       void desktopCancelQuery(tabDb.id);
                     }}
                     onPrepareOnly={(s) => handleExecuteSqlInTab(activeTab.id, tabDb.id, s, true)}
+                    onApplyGridChanges={(selectSql, statements, commitAfter) =>
+                      handleApplyGridChanges(activeTab.id, tabDb.id, selectSql, statements, commitAfter)
+                    }
                     onCommit={(ret) => handleCommit(tabDb.id, ret)}
                     onRollback={(ret) => handleRollback(tabDb.id, ret)}
                     onToggleAutoCommit={() =>
@@ -1479,7 +1585,7 @@ export default function App() {
                         [tabDb.id]: { ...tabTx, isolation: iso },
                       }))
                     }
-                    onOpenBlob={(title, value) => setBlobModal({ title, value })}
+                    onOpenBlob={(title, value, onSave) => setBlobModal({ title, value, onSave })}
                   />
                 );
               })()
