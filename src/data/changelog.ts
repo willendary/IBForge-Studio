@@ -17,6 +17,31 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.5.1',
+    date: '2026-12-08',
+    headline: 'Correção crítica no Depurador PSQL para SELECT com CASE...END, IN AUTONOMOUS TRANSACTION e WHEN ANY DO',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Depurador PSQL não interrompe mais em SELECT/IF com CASE ... END',
+        description:
+          'Corrigido o bug onde a palavra END de uma expressão CASE ... END dentro de um SELECT era confundida com o END da procedure, impedindo continuar com F8 após o SQL.',
+      },
+      {
+        kind: 'fix',
+        title: 'Parâmetros NULL tipados, colunas sem alias (MAX/COALESCE) e datas ISO no SELECT INTO ao vivo',
+        description:
+          'Parâmetros vazios (NULL) em expressões como CASE :TIPO agora recebem CAST(NULL AS <tipo>), múltiplas colunas sem alias (MAX(...), COALESCE(...)) não colidem mais na atribuição INTO, e datas DATE/TIMESTAMP são formatadas corretamente para o Firebird.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Suporte a IN AUTONOMOUS TRANSACTION DO, WHEN ANY DO e IF (EXISTS (SELECT ...)) ao vivo',
+        description:
+          'Blocos autônomos (mantendo DML simulado com segurança), tratadores de exceção WHEN ANY/SQLCODE/EXCEPTION e condições IF (EXISTS (SELECT ...)) agora são interpretados corretamente passo a passo.',
+      },
+    ],
+  },
+  {
     version: '1.5.0',
     date: '2026-12-08',
     headline: 'Syntax Highlighting Firebird SQL/PSQL em toda a IDE e inspeção de variáveis ao passar o mouse no Debug',

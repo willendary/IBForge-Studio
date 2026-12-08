@@ -304,3 +304,84 @@ test('SQL/PSQL highlighter classifies keywords, datatypes, builtins, params, com
   assert.ok(joinLine.some((t) => t.value === 'MON$STATEMENTS' && t.type === 'systemObject'));
   assert.ok(joinLine.some((t) => t.value === ':V_ATT' && t.type === 'parameter'));
 });
+
+test('PSQL Debugger handles CASE..END inside SELECT INTO, typed NULLs, unaliased MAX(), IN AUTONOMOUS TRANSACTION, and WHEN ANY DO', async () => {
+  const [prod] = createInitialDatabases();
+  const executedSqls: string[] = [];
+  const complexProc = {
+    name: 'SP_CASE_AND_AUTONOMOUS',
+    params: [
+      { name: 'TIPO', dataType: 'VARCHAR(1)', direction: 'IN' as const },
+      { name: 'O_A', dataType: 'NUMERIC(15,2)', direction: 'OUT' as const },
+      { name: 'O_B', dataType: 'NUMERIC(15,2)', direction: 'OUT' as const },
+      { name: 'O_FLAG', dataType: 'VARCHAR(1)', direction: 'OUT' as const },
+    ],
+    body: [
+      "DECLARE VARIABLE V_TMP INTEGER = 0;",
+      "BEGIN",
+      "  SELECT",
+      "    CASE :TIPO",
+      "      WHEN 'T' THEN 10",
+      "      ELSE 20",
+      "    END AS VAL_A,",
+      "    MAX(COALESCE(X.V1, 0)),",
+      "    MAX(COALESCE(X.V2, 0))",
+      "  FROM TABELA_TESTE X",
+      "  INTO :V_TMP, :O_A, :O_B;",
+      "  IF (V_TMP = 20) THEN",
+      "  BEGIN",
+      "    IN AUTONOMOUS TRANSACTION DO",
+      "    BEGIN",
+      "      UPDATE TABELA_TESTE SET V1 = :O_A;",
+      "    END",
+      "    O_FLAG = 'T';",
+      "    WHEN ANY DO BEGIN END",
+      "  END",
+      "  SUSPEND;",
+      "END",
+    ].join('\n'),
+  };
+
+  const session = await createPsqlDebugSessionAsync(
+    prod,
+    complexProc,
+    { TIPO: null },
+    [],
+    {
+      runQuery: async (sql) => {
+        executedSqls.push(sql);
+        // Must cast typed NULL so Firebird accepts `CASE CAST(NULL AS VARCHAR(1))`
+        assert.match(sql, /CAST\(NULL AS VARCHAR\(1\)\)/i);
+        // Must give unique aliases to the two unaliased MAX(...) expressions
+        assert.match(sql, /AS __DBG_COL_1/i);
+        assert.match(sql, /AS __DBG_COL_2/i);
+        return {
+          success: true,
+          statementType: 'SELECT',
+          columns: [
+            { name: 'VAL_A', dataType: 'INTEGER' },
+            { name: '__DBG_COL_1', dataType: 'NUMERIC(15,2)' },
+            { name: '__DBG_COL_2', dataType: 'NUMERIC(15,2)' },
+          ],
+          rows: [{ VAL_A: 20, __DBG_COL_1: 111.5, __DBG_COL_2: 222.75 }],
+          rowsAffected: 1,
+          message: '1 registro(s)',
+          durationMs: 1,
+          prepareMs: 0,
+          perfStats: [],
+        };
+      },
+    }
+  );
+
+  assert.equal(session.error, undefined);
+  assert.equal(executedSqls.length, 1);
+  // Must step well past the SELECT..CASE..END all the way through IN AUTONOMOUS TRANSACTION to SUSPEND
+  assert.ok(session.steps.length >= 6);
+  const lastStep = session.steps[session.steps.length - 1];
+  assert.equal(lastStep.statement, 'SUSPEND');
+  assert.equal(lastStep.outputRows.length, 1);
+  assert.equal(lastStep.outputRows[0].O_A, 111.5);
+  assert.equal(lastStep.outputRows[0].O_B, 222.75);
+  assert.equal(lastStep.outputRows[0].O_FLAG, 'T');
+});

@@ -27,10 +27,12 @@ interface Token {
 
 type PsqlNode =
   | { kind: 'BLOCK'; line: number; body: PsqlNode[] }
+  | { kind: 'AUTONOMOUS'; line: number; body: PsqlNode }
+  | { kind: 'WHEN_HANDLER'; line: number; clause: string; body: PsqlNode }
   | { kind: 'IF'; line: number; condition: string; thenBranch: PsqlNode; elseBranch?: PsqlNode }
   | { kind: 'WHILE'; line: number; condition: string; body: PsqlNode }
-  | { kind: 'FOR_SELECT'; line: number; selectSql: string; intoVars: string[]; body: PsqlNode }
-  | { kind: 'SELECT_INTO'; line: number; selectSql: string; intoVars: string[]; raw: string }
+  | { kind: 'FOR_SELECT'; line: number; selectSql: string; selectTokens: Token[]; intoVars: string[]; body: PsqlNode }
+  | { kind: 'SELECT_INTO'; line: number; selectSql: string; selectTokens: Token[]; intoVars: string[]; raw: string }
   | { kind: 'SUSPEND'; line: number }
   | { kind: 'EXIT'; line: number }
   | { kind: 'LEAVE'; line: number }
@@ -38,6 +40,15 @@ type PsqlNode =
   | { kind: 'ASSIGN'; line: number; target: string; expr: string; raw: string }
   | { kind: 'DML'; line: number; raw: string }
   | { kind: 'STMT'; line: number; raw: string };
+
+const KEYWORDS_SPACE_BEFORE_PAREN = new Set([
+  'SELECT', 'FROM', 'WHERE', 'JOIN', 'ON', 'AND', 'OR', 'NOT', 'IN', 'EXISTS',
+  'WHEN', 'THEN', 'ELSE', 'CASE', 'IF', 'WHILE', 'VALUES', 'SET', 'AS', 'INTO',
+  'UNION', 'ALL', 'ANY', 'SOME', 'BETWEEN', 'HAVING', 'RETURN', 'RETURNING',
+]);
+
+const SAFE_CAST_TYPE_RE =
+  /^(?:VAR)?CHAR\s*\(\s*\d+\s*\)|^N?(?:VAR)?CHAR\s*\(\s*\d+\s*\)|^(?:SMALL|BIG)?INT(?:EGER|128)?$|^NUMERIC\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\)$|^DECIMAL\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\)$|^DOUBLE\s+PRECISION$|^FLOAT$|^REAL$|^DATE$|^TIME$|^TIMESTAMP$|^BOOLEAN$/i;
 
 /**
  * Tokenize PSQL source while accurately stripping single-line (--), multi-line (/* * /) comments
@@ -130,7 +141,6 @@ function tokenizePsql(source: string): Token[] {
       const startLine = line;
       let word = '';
       while (i < n && /[A-Za-z0-9_$.]/.test(source[i])) {
-        // Don't consume trailing dot unless numeric decimal
         if (source[i] === '.' && !/^\d+$/.test(word) && !/[A-Za-z0-9_$]/.test(source[i + 1] || '')) {
           break;
         }
@@ -165,15 +175,23 @@ function joinTokens(tokens: Token[]): string {
       out += t.value;
       continue;
     }
-    const noSpaceBefore = t.value === ',' || t.value === ';' || t.value === ')' || t.value === '.';
+    const noSpaceBefore =
+      t.value === ',' ||
+      t.value === ';' ||
+      t.value === ')' ||
+      t.value === '.' ||
+      (t.value === '(' && prev.type === 'WORD' && !KEYWORDS_SPACE_BEFORE_PAREN.has(prev.upper));
     const noSpaceAfter = prev.value === '(' || prev.value === ':' || prev.value === '.';
     out += (noSpaceBefore || noSpaceAfter ? '' : ' ') + t.value;
   }
   return out.trim();
 }
 
-function extractDeclaredVariables(tokens: Token[], beginTokenIdx: number): { name: string; defaultExpr?: string }[] {
-  const result: { name: string; defaultExpr?: string }[] = [];
+function extractDeclaredVariables(
+  tokens: Token[],
+  beginTokenIdx: number
+): { name: string; dataType?: string; defaultExpr?: string }[] {
+  const result: { name: string; dataType?: string; defaultExpr?: string }[] = [];
   let i = 0;
   const limit = beginTokenIdx >= 0 ? beginTokenIdx : tokens.length;
 
@@ -186,7 +204,6 @@ function extractDeclaredVariables(tokens: Token[], beginTokenIdx: number): { nam
       if (i < limit && tokens[i].type === 'WORD') {
         const name = tokens[i].upper.replace(/^"|"$/g, '');
         i++;
-        // Collect until ';' and check for '= <defaultExpr>' or 'DEFAULT <defaultExpr>'
         const rest: Token[] = [];
         while (i < limit && tokens[i].value !== ';') {
           rest.push(tokens[i]);
@@ -195,13 +212,197 @@ function extractDeclaredVariables(tokens: Token[], beginTokenIdx: number): { nam
         const eqIdx = rest.findIndex(
           (t) => t.value === '=' || (t.type === 'WORD' && t.upper === 'DEFAULT')
         );
+        const typeTokens = eqIdx >= 0 ? rest.slice(0, eqIdx) : rest;
+        const dataType = typeTokens.length > 0 ? joinTokens(typeTokens) : undefined;
         const defaultExpr = eqIdx >= 0 ? joinTokens(rest.slice(eqIdx + 1)) : undefined;
-        result.push({ name, defaultExpr });
+        result.push({ name, dataType, defaultExpr });
       }
     }
     i++;
   }
   return result;
+}
+
+const POST_INTO_CLAUSES = new Set([
+  'FROM', 'WHERE', 'GROUP', 'HAVING', 'ORDER', 'PLAN', 'ROWS', 'FETCH', 'UNION', 'AS', 'FOR',
+]);
+
+/**
+ * Splits a top-level `SELECT ... INTO :v1, :v2` (or `SELECT ... INTO :v1 FROM ...` or `WITH ... SELECT ... INTO ...`)
+ * cleanly using token depth awareness so subqueries and nested CASE...END expressions never confuse it.
+ */
+function splitSelectIntoTokens(
+  stmtTokens: Token[]
+): { selectTokens: Token[]; selectSql: string; intoVars: string[] } | null {
+  if (stmtTokens.length === 0) return null;
+  const firstUpper = stmtTokens[0].type === 'WORD' ? stmtTokens[0].upper : '';
+  if (firstUpper !== 'SELECT' && firstUpper !== 'WITH') return null;
+
+  let parenDepth = 0;
+  let caseDepth = 0;
+  let intoIdx = -1;
+
+  for (let i = 0; i < stmtTokens.length; i++) {
+    const t = stmtTokens[i];
+    if (t.value === '(') parenDepth++;
+    else if (t.value === ')') parenDepth = Math.max(0, parenDepth - 1);
+    else if (t.type === 'WORD' && t.upper === 'CASE') caseDepth++;
+    else if (t.type === 'WORD' && t.upper === 'END' && caseDepth > 0) caseDepth--;
+    else if (parenDepth === 0 && caseDepth === 0 && t.type === 'WORD' && t.upper === 'INTO') {
+      intoIdx = i;
+      break;
+    }
+  }
+
+  if (intoIdx < 0) return null;
+
+  // Collect INTO target variables until end of statement or a top-level post-INTO SQL clause (e.g. FROM)
+  let afterIntoIdx = stmtTokens.length;
+  for (let i = intoIdx + 1; i < stmtTokens.length; i++) {
+    const t = stmtTokens[i];
+    if (t.type === 'WORD' && POST_INTO_CLAUSES.has(t.upper)) {
+      afterIntoIdx = i;
+      break;
+    }
+  }
+
+  const varTokens = stmtTokens.slice(intoIdx + 1, afterIntoIdx);
+  const intoVars = joinTokens(varTokens)
+    .split(',')
+    .map((v) => v.trim().replace(/^:/, '').replace(/^"|"$/g, '').toUpperCase())
+    .filter(Boolean);
+
+  if (intoVars.length === 0) return null;
+
+  const selectTokens = [...stmtTokens.slice(0, intoIdx), ...stmtTokens.slice(afterIntoIdx)];
+  const selectSql = joinTokens(selectTokens);
+  return { selectTokens, selectSql, intoVars };
+}
+
+/**
+ * Ensures every projection in a top-level SELECT list has a unique column alias so that
+ * drivers returning row objects (like node-firebird) never collapse duplicate unaliased
+ * expressions such as multiple `MAX(...)` or `COALESCE(...)` calls into a single property.
+ */
+function ensureUniqueSelectAliases(selectTokens: Token[]): { sql: string; aliasKeys: string[] | null } {
+  // Locate top-level SELECT (skipping optional WITH CTEs)
+  let parenDepth = 0;
+  let caseDepth = 0;
+  let selectIdx = -1;
+  for (let i = 0; i < selectTokens.length; i++) {
+    const t = selectTokens[i];
+    if (t.value === '(') parenDepth++;
+    else if (t.value === ')') parenDepth = Math.max(0, parenDepth - 1);
+    else if (t.type === 'WORD' && t.upper === 'CASE') caseDepth++;
+    else if (t.type === 'WORD' && t.upper === 'END' && caseDepth > 0) caseDepth--;
+    else if (parenDepth === 0 && caseDepth === 0 && t.type === 'WORD' && t.upper === 'SELECT') {
+      selectIdx = i;
+      break;
+    }
+  }
+  if (selectIdx < 0) return { sql: joinTokens(selectTokens), aliasKeys: null };
+
+  // Skip FIRST <n|(...)>, SKIP <n|(...)>, DISTINCT, ALL
+  let projStart = selectIdx + 1;
+  while (projStart < selectTokens.length) {
+    const t = selectTokens[projStart];
+    if (t.type === 'WORD' && (t.upper === 'DISTINCT' || t.upper === 'ALL')) {
+      projStart++;
+      continue;
+    }
+    if (t.type === 'WORD' && (t.upper === 'FIRST' || t.upper === 'SKIP')) {
+      projStart++;
+      if (projStart < selectTokens.length && selectTokens[projStart].value === '(') {
+        let d = 1;
+        projStart++;
+        while (projStart < selectTokens.length && d > 0) {
+          if (selectTokens[projStart].value === '(') d++;
+          else if (selectTokens[projStart].value === ')') d--;
+          projStart++;
+        }
+      } else if (projStart < selectTokens.length) {
+        if (selectTokens[projStart].value === ':') projStart += 2;
+        else projStart++;
+      }
+      continue;
+    }
+    break;
+  }
+
+  // Find top-level FROM and split projections on top-level commas
+  let fromIdx = -1;
+  const projections: Token[][] = [];
+  let current: Token[] = [];
+  parenDepth = 0;
+  caseDepth = 0;
+
+  for (let i = projStart; i < selectTokens.length; i++) {
+    const t = selectTokens[i];
+    if (t.value === '(') parenDepth++;
+    else if (t.value === ')') parenDepth = Math.max(0, parenDepth - 1);
+    else if (t.type === 'WORD' && t.upper === 'CASE') caseDepth++;
+    else if (t.type === 'WORD' && t.upper === 'END' && caseDepth > 0) caseDepth--;
+    else if (parenDepth === 0 && caseDepth === 0 && t.type === 'WORD' && t.upper === 'FROM') {
+      fromIdx = i;
+      break;
+    } else if (parenDepth === 0 && caseDepth === 0 && t.value === ',') {
+      projections.push(current);
+      current = [];
+      continue;
+    }
+    current.push(t);
+  }
+  if (current.length > 0) projections.push(current);
+  if (fromIdx < 0 || projections.length === 0) {
+    return { sql: joinTokens(selectTokens), aliasKeys: null };
+  }
+
+  // Bail out cleanly on SELECT * / SELECT t.*
+  for (const proj of projections) {
+    if (proj.some((t) => t.value === '*' || t.value.endsWith('.*'))) {
+      return { sql: joinTokens(selectTokens), aliasKeys: null };
+    }
+  }
+
+  const seenAliases = new Set<string>();
+  const aliasKeys: string[] = [];
+  const rewrittenProjections: string[] = [];
+
+  for (let pIdx = 0; pIdx < projections.length; pIdx++) {
+    const proj = projections[pIdx];
+    const last = proj[proj.length - 1];
+    const prev = proj[proj.length - 2];
+
+    let existingAlias: string | null = null;
+    let stripTrailingAs = false;
+
+    if (prev && prev.type === 'WORD' && prev.upper === 'AS' && last?.type === 'WORD') {
+      existingAlias = last.value.replace(/^"|"$/g, '').toUpperCase();
+      stripTrailingAs = true;
+    } else if (proj.length === 1 && last?.type === 'WORD') {
+      const dotParts = last.value.split('.');
+      existingAlias = dotParts[dotParts.length - 1].replace(/^"|"$/g, '').toUpperCase();
+    }
+
+    if (existingAlias && !seenAliases.has(existingAlias)) {
+      seenAliases.add(existingAlias);
+      aliasKeys.push(existingAlias);
+      rewrittenProjections.push(joinTokens(proj));
+    } else {
+      const dbgAlias = `__DBG_COL_${pIdx}`;
+      seenAliases.add(dbgAlias);
+      aliasKeys.push(dbgAlias);
+      const exprTokens = stripTrailingAs ? proj.slice(0, -2) : proj;
+      rewrittenProjections.push(`${joinTokens(exprTokens)} AS ${dbgAlias}`);
+    }
+  }
+
+  const prefix = joinTokens(selectTokens.slice(0, projStart));
+  const suffix = joinTokens(selectTokens.slice(fromIdx));
+  return {
+    sql: `${prefix} ${rewrittenProjections.join(', ')} ${suffix}`.trim(),
+    aliasKeys,
+  };
 }
 
 function parsePsqlBody(tokens: Token[], startIdx: number): { nodes: PsqlNode[]; executableLines: number[] } {
@@ -214,15 +415,24 @@ function parsePsqlBody(tokens: Token[], startIdx: number): { nodes: PsqlNode[]; 
   const collectUntilSemicolon = (): Token[] => {
     const collected: Token[] = [];
     let parenDepth = 0;
+    let caseDepth = 0;
     while (pos < tokens.length) {
       const t = peek();
       if (!t) break;
-      if (t.value === '(') parenDepth++;
-      else if (t.value === ')') parenDepth = Math.max(0, parenDepth - 1);
-      else if (t.value === ';' && parenDepth === 0) {
+      if (t.value === '(') {
+        parenDepth++;
+      } else if (t.value === ')') {
+        parenDepth = Math.max(0, parenDepth - 1);
+      } else if (t.type === 'WORD' && t.upper === 'CASE') {
+        caseDepth++;
+      } else if (t.type === 'WORD' && t.upper === 'END') {
+        if (caseDepth > 0) {
+          caseDepth--;
+        } else if (parenDepth === 0) {
+          break;
+        }
+      } else if (t.value === ';' && parenDepth === 0 && caseDepth === 0) {
         consume();
-        break;
-      } else if (t.type === 'WORD' && t.upper === 'END' && parenDepth === 0) {
         break;
       }
       collected.push(consume());
@@ -233,12 +443,19 @@ function parsePsqlBody(tokens: Token[], startIdx: number): { nodes: PsqlNode[]; 
   const collectBalancedCondition = (stopKeyword: string): string => {
     const condTokens: Token[] = [];
     let parenDepth = 0;
+    let caseDepth = 0;
     while (pos < tokens.length) {
       const t = peek();
       if (!t) break;
-      if (t.value === '(') parenDepth++;
-      else if (t.value === ')') parenDepth = Math.max(0, parenDepth - 1);
-      else if (parenDepth === 0 && t.type === 'WORD' && t.upper === stopKeyword) {
+      if (t.value === '(') {
+        parenDepth++;
+      } else if (t.value === ')') {
+        parenDepth = Math.max(0, parenDepth - 1);
+      } else if (t.type === 'WORD' && t.upper === 'CASE') {
+        caseDepth++;
+      } else if (t.type === 'WORD' && t.upper === 'END' && caseDepth > 0) {
+        caseDepth--;
+      } else if (parenDepth === 0 && caseDepth === 0 && t.type === 'WORD' && t.upper === stopKeyword) {
         consume();
         break;
       }
@@ -293,6 +510,33 @@ function parsePsqlBody(tokens: Token[], startIdx: number): { nodes: PsqlNode[]; 
       return { kind: 'BLOCK', line, body };
     }
 
+    // IN AUTONOMOUS TRANSACTION DO <stmt>
+    if (
+      first.type === 'WORD' &&
+      first.upper === 'IN' &&
+      peek(1)?.type === 'WORD' &&
+      peek(1)?.upper === 'AUTONOMOUS' &&
+      peek(2)?.type === 'WORD' &&
+      peek(2)?.upper === 'TRANSACTION'
+    ) {
+      const line = first.line;
+      consume(); // IN
+      consume(); // AUTONOMOUS
+      consume(); // TRANSACTION
+      if (peek()?.type === 'WORD' && peek()?.upper === 'DO') consume();
+      const body = parseStatement() || { kind: 'BLOCK', line, body: [] };
+      return { kind: 'AUTONOMOUS', line, body };
+    }
+
+    // WHEN ANY / WHEN SQLCODE ... / WHEN GDSCODE ... / WHEN EXCEPTION ... DO <stmt>
+    if (first.type === 'WORD' && first.upper === 'WHEN') {
+      const line = first.line;
+      consume();
+      const clause = collectBalancedCondition('DO');
+      const body = parseStatement() || { kind: 'BLOCK', line, body: [] };
+      return { kind: 'WHEN_HANDLER', line, clause, body };
+    }
+
     // IF (...) THEN <stmt> [ELSE <stmt>]
     if (first.type === 'WORD' && first.upper === 'IF') {
       const line = first.line;
@@ -325,34 +569,33 @@ function parsePsqlBody(tokens: Token[], startIdx: number): { nodes: PsqlNode[]; 
       executableLines.push(line);
       const headerTokens: Token[] = [];
       let parenDepth = 0;
+      let caseDepth = 0;
       while (pos < tokens.length) {
         const t = peek();
         if (!t) break;
         if (t.value === '(') parenDepth++;
         else if (t.value === ')') parenDepth = Math.max(0, parenDepth - 1);
-        else if (parenDepth === 0 && t.type === 'WORD' && t.upper === 'DO') {
+        else if (t.type === 'WORD' && t.upper === 'CASE') caseDepth++;
+        else if (t.type === 'WORD' && t.upper === 'END' && caseDepth > 0) caseDepth--;
+        else if (parenDepth === 0 && caseDepth === 0 && t.type === 'WORD' && t.upper === 'DO') {
           consume();
           break;
         }
         headerTokens.push(consume());
       }
-      const headerText = joinTokens(headerTokens);
-      const intoMatch = headerText.match(/^(SELECT[\s\S]+?)\s+INTO\s+([\s\S]+)$/i);
+      const split = splitSelectIntoTokens(headerTokens);
       const body = parseStatement() || { kind: 'BLOCK', line, body: [] };
-      if (intoMatch) {
-        const intoVars = intoMatch[2]
-          .split(',')
-          .map((v) => v.trim().replace(/^:/, '').replace(/^"|"$/g, '').toUpperCase())
-          .filter(Boolean);
+      if (split) {
         return {
           kind: 'FOR_SELECT',
           line,
-          selectSql: intoMatch[1].trim(),
-          intoVars,
+          selectSql: split.selectSql,
+          selectTokens: split.selectTokens,
+          intoVars: split.intoVars,
           body,
         };
       }
-      return { kind: 'STMT', line, raw: `FOR ${headerText}` };
+      return { kind: 'STMT', line, raw: `FOR ${joinTokens(headerTokens)}` };
     }
 
     // Simple semicolon-terminated statement
@@ -377,17 +620,14 @@ function parsePsqlBody(tokens: Token[], startIdx: number): { nodes: PsqlNode[]; 
       };
     }
 
-    const selIntoMatch = raw.match(/^(SELECT[\s\S]+?)\s+INTO\s+([\s\S]+)$/i);
-    if (selIntoMatch) {
-      const intoVars = selIntoMatch[2]
-        .split(',')
-        .map((v) => v.trim().replace(/^:/, '').replace(/^"|"$/g, '').toUpperCase())
-        .filter(Boolean);
+    const selInto = splitSelectIntoTokens(stmtTokens);
+    if (selInto) {
       return {
         kind: 'SELECT_INTO',
         line,
-        selectSql: selIntoMatch[1].trim(),
-        intoVars,
+        selectSql: selInto.selectSql,
+        selectTokens: selInto.selectTokens,
+        intoVars: selInto.intoVars,
         raw,
       };
     }
@@ -425,14 +665,37 @@ function parsePsqlBody(tokens: Token[], startIdx: number): { nodes: PsqlNode[]; 
   return { nodes, executableLines: Array.from(new Set(executableLines)) };
 }
 
-function sqlLiteralForDebug(val: SqlValue): string {
-  if (val === null || val === undefined) return 'NULL';
+function sqlLiteralForDebug(val: SqlValue, dataType?: string): string {
+  if (val === null || val === undefined) {
+    if (dataType) {
+      const cleanType = dataType.replace(/\s+/g, ' ').trim();
+      if (SAFE_CAST_TYPE_RE.test(cleanType)) {
+        return `CAST(NULL AS ${cleanType})`;
+      }
+    }
+    return 'NULL';
+  }
   if (typeof val === 'number') return Number.isFinite(val) ? String(val) : 'NULL';
   if (typeof val === 'boolean') return val ? 'TRUE' : 'FALSE';
-  return `'${String(val).replace(/'/g, "''")}'`;
+  const str = String(val);
+  // Format ISO timestamps returned by node-firebird into Firebird-compatible DATE/TIMESTAMP literals
+  const isoMatch = str.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$/);
+  if (isoMatch) {
+    if (dataType && /^DATE$/i.test(dataType.trim())) {
+      return `'${isoMatch[1]}'`;
+    }
+    if (dataType && /^TIMESTAMP$/i.test(dataType.trim())) {
+      return `'${isoMatch[1]} ${isoMatch[2]}'`;
+    }
+  }
+  return `'${str.replace(/'/g, "''")}'`;
 }
 
-function bindPsqlVariablesInSql(sql: string, vars: Record<string, SqlValue>): string {
+function bindPsqlVariablesInSql(
+  sql: string,
+  vars: Record<string, SqlValue>,
+  varTypes: Record<string, string> = {}
+): string {
   // Replace :VARNAME outside single-quoted string literals
   let out = '';
   let i = 0;
@@ -455,9 +718,9 @@ function bindPsqlVariablesInSql(sql: string, vars: Record<string, SqlValue>): st
       while (j < sql.length && /[A-Za-z0-9_$]/.test(sql[j])) j++;
       const varName = sql.slice(i + 1, j).toUpperCase();
       if (varName in vars) {
-        out += sqlLiteralForDebug(vars[varName]);
+        out += sqlLiteralForDebug(vars[varName], varTypes[varName]);
       } else {
-        out += 'NULL';
+        out += sqlLiteralForDebug(null, varTypes[varName]);
       }
       i = j;
       continue;
@@ -466,6 +729,76 @@ function bindPsqlVariablesInSql(sql: string, vars: Record<string, SqlValue>): st
     i++;
   }
   return out;
+}
+
+/**
+ * Replaces both `:VAR` and bare PSQL variable names (outside string literals and subqueries)
+ * with SQL literals so Firebird can evaluate complex PSQL conditions/expressions via RDB$DATABASE.
+ */
+function bindPsqlExprForLiveFirebird(
+  expr: string,
+  vars: Record<string, SqlValue>,
+  varTypes: Record<string, string>
+): string {
+  const tokens = tokenizePsql(expr);
+  const outTokens: Token[] = [];
+  let subqueryDepth = 0;
+  let parenDepth = 0;
+  const subqueryParenStack: number[] = [];
+
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    const prev = tokens[i - 1];
+    const next = tokens[i + 1];
+
+    if (t.value === '(') {
+      parenDepth++;
+      if (next && next.type === 'WORD' && (next.upper === 'SELECT' || next.upper === 'WITH')) {
+        subqueryDepth++;
+        subqueryParenStack.push(parenDepth);
+      }
+      outTokens.push(t);
+      continue;
+    }
+    if (t.value === ')') {
+      if (subqueryParenStack.length > 0 && subqueryParenStack[subqueryParenStack.length - 1] === parenDepth) {
+        subqueryParenStack.pop();
+        subqueryDepth = Math.max(0, subqueryDepth - 1);
+      }
+      parenDepth = Math.max(0, parenDepth - 1);
+      outTokens.push(t);
+      continue;
+    }
+
+    // :VAR always binds anywhere (including inside EXISTS (SELECT ... WHERE x = :VAR))
+    if (t.value === ':' && next && next.type === 'WORD') {
+      const vn = next.upper.replace(/^"|"$/g, '');
+      const lit = sqlLiteralForDebug(vn in vars ? vars[vn] : null, varTypes[vn]);
+      outTokens.push({ type: 'WORD', value: lit, upper: lit, line: t.line });
+      i++;
+      continue;
+    }
+
+    // Bare variable name outside subqueries (not preceded by '.' and not a function call followed by '(')
+    if (
+      subqueryDepth === 0 &&
+      t.type === 'WORD' &&
+      !t.value.includes('.') &&
+      prev?.value !== '.' &&
+      next?.value !== '('
+    ) {
+      const vn = t.upper.replace(/^"|"$/g, '');
+      if (vn in vars) {
+        const lit = sqlLiteralForDebug(vars[vn], varTypes[vn]);
+        outTokens.push({ type: 'WORD', value: lit, upper: lit, line: t.line });
+        continue;
+      }
+    }
+
+    outTokens.push(t);
+  }
+
+  return joinTokens(outTokens);
 }
 
 function capCursorSql(sql: string, maxRows: number): string {
@@ -495,6 +828,89 @@ function evalPsqlCond(cond: string, vars: Record<string, SqlValue>, db: Firebird
   }
 }
 
+function needsLiveFirebirdEval(text: string): boolean {
+  const stripped = text.replace(/'(?:''|[^'])*'/g, "''");
+  return /\b(EXISTS|SELECT|CASE|CAST|IIF|DECODE|NULLIF|EXTRACT|DATEDIFF|DATEADD|SUBSTRING|ROUND|TRUNC|LPAD|RPAD|IS\s+(?:NOT\s+)?DISTINCT|SIMILAR\s+TO|CURRENT_DATE|CURRENT_TIME|CURRENT_TIMESTAMP)\b/i.test(
+    stripped
+  );
+}
+
+async function evalPsqlCondAsync(
+  cond: string,
+  vars: Record<string, SqlValue>,
+  varTypes: Record<string, string>,
+  db: FirebirdDatabase,
+  runQuery?: (sql: string) => Promise<QueryResult>
+): Promise<boolean> {
+  const useLive = Boolean(runQuery) && needsLiveFirebirdEval(cond);
+  if (!useLive) {
+    const cleaned = cond.trim().replace(/:([A-Za-z_][A-Za-z0-9_$]*)/g, '$1');
+    try {
+      return evaluateCondition(cleaned, vars, db, vars);
+    } catch {
+      // Fall through to live Firebird evaluation if available
+    }
+  }
+  if (runQuery) {
+    try {
+      const bound = bindPsqlExprForLiveFirebird(cond, vars, varTypes);
+      const res = await runQuery(`SELECT CASE WHEN (${bound}) THEN 1 ELSE 0 END AS RES FROM RDB$DATABASE`);
+      if (res.success && res.rows.length > 0) {
+        const firstVal = Object.values(res.rows[0])[0];
+        return Number(firstVal) === 1;
+      }
+    } catch {
+      // Fallback to local evaluation below
+    }
+  }
+  return evalPsqlCond(cond, vars, db);
+}
+
+async function evalPsqlExprAsync(
+  expr: string,
+  vars: Record<string, SqlValue>,
+  varTypes: Record<string, string>,
+  db: FirebirdDatabase,
+  runQuery?: (sql: string) => Promise<QueryResult>
+): Promise<SqlValue> {
+  const useLive = Boolean(runQuery) && needsLiveFirebirdEval(expr);
+  if (!useLive) {
+    const cleaned = expr.trim().replace(/:([A-Za-z_][A-Za-z0-9_$]*)/g, '$1');
+    try {
+      const localVal = evaluateExpression(cleaned, vars, db, vars);
+      if (localVal !== undefined) return localVal;
+    } catch {
+      // Fall through to live Firebird evaluation if available
+    }
+  }
+  if (runQuery) {
+    try {
+      const bound = bindPsqlExprForLiveFirebird(expr, vars, varTypes);
+      const res = await runQuery(`SELECT (${bound}) AS VAL FROM RDB$DATABASE`);
+      if (res.success && res.rows.length > 0) {
+        return (Object.values(res.rows[0])[0] as SqlValue) ?? null;
+      }
+    } catch {
+      // Fallback to local evaluation below
+    }
+  }
+  return evalPsqlExpr(expr, vars, db);
+}
+
+function extractRowValuesByPosition(row: RowRecord | undefined, aliasKeys: string[] | null): SqlValue[] {
+  if (!row) return [];
+  if (aliasKeys && aliasKeys.length > 0) {
+    const rowByUpper = new Map<string, SqlValue>();
+    for (const [k, v] of Object.entries(row)) {
+      rowByUpper.set(k.toUpperCase(), v);
+    }
+    if (aliasKeys.every((k) => rowByUpper.has(k))) {
+      return aliasKeys.map((k) => rowByUpper.get(k) ?? null);
+    }
+  }
+  return Object.values(row);
+}
+
 function diffVars(prev: Record<string, SqlValue>, next: Record<string, SqlValue>): string[] {
   const changed: string[] = [];
   for (const key of Object.keys(next)) {
@@ -515,10 +931,12 @@ function prepareInitialState(
   const beginLine = beginIdx >= 0 ? tokens[beginIdx].line : 1;
 
   const vars: Record<string, SqlValue> = {};
+  const varTypes: Record<string, string> = {};
   const outParams = proc.params.filter((p) => p.direction === 'OUT');
 
   for (const p of proc.params) {
     const up = p.name.toUpperCase();
+    if (p.dataType) varTypes[up] = p.dataType;
     if (p.direction === 'IN') {
       vars[up] =
         up in inputParams
@@ -534,6 +952,9 @@ function prepareInitialState(
   }
 
   for (const decl of extractDeclaredVariables(tokens, beginIdx)) {
+    if (decl.dataType && !(decl.name in varTypes)) {
+      varTypes[decl.name] = decl.dataType;
+    }
     if (!(decl.name in vars)) {
       vars[decl.name] = decl.defaultExpr ? evalPsqlExpr(decl.defaultExpr, vars, db) : null;
     }
@@ -541,14 +962,14 @@ function prepareInitialState(
 
   const parsed = parsePsqlBody(tokens, beginIdx >= 0 ? beginIdx : 0);
 
-  return { db, lines, vars, outParams, beginLine, parsed };
+  return { db, lines, vars, varTypes, outParams, beginLine, parsed };
 }
 
 /**
  * Asynchronous PSQL step-by-step debugger.
- * When `options.runQuery` is provided (connected real Firebird database), `SELECT ... INTO`
- * and `FOR SELECT ... INTO` execute LIVE read-only queries against Firebird while keeping
- * DML (INSERT/UPDATE/DELETE) safely simulated so debugging never corrupts production data.
+ * When `options.runQuery` is provided (connected real Firebird database), `SELECT ... INTO`,
+ * `FOR SELECT ... INTO`, and `IF (EXISTS (SELECT ...))` execute LIVE read-only queries against
+ * Firebird while keeping DML (INSERT/UPDATE/DELETE) safely simulated so debugging never corrupts data.
  */
 export async function createPsqlDebugSessionAsync(
   dbInput: FirebirdDatabase,
@@ -559,7 +980,7 @@ export async function createPsqlDebugSessionAsync(
 ): Promise<DebugSession> {
   const maxSteps = options.maxSteps ?? 400;
   const maxCursorRows = options.maxCursorRows ?? 100;
-  const { db, lines, vars, outParams, beginLine, parsed } = prepareInitialState(
+  const { db, lines, vars, varTypes, outParams, beginLine, parsed } = prepareInitialState(
     dbInput,
     proc,
     inputParams
@@ -591,19 +1012,38 @@ export async function createPsqlDebugSessionAsync(
     });
   };
 
-  const runSelectQuery = async (rawSelectSql: string, capRows: number): Promise<QueryResult> => {
-    const bound = bindPsqlVariablesInSql(rawSelectSql, vars);
+  const runSelectQuery = async (
+    rawSelectSql: string,
+    selectTokens: Token[],
+    capRows: number
+  ): Promise<{ res: QueryResult; aliasKeys: string[] | null }> => {
+    const aliased = options.runQuery ? ensureUniqueSelectAliases(selectTokens) : { sql: rawSelectSql, aliasKeys: null };
+    const bound = bindPsqlVariablesInSql(aliased.sql, vars, varTypes);
     if (options.runQuery) {
       const capped = capCursorSql(bound, capRows);
       const res = await options.runQuery(capped);
-      if (res.success) return res;
+      if (res.success) return { res, aliasKeys: aliased.aliasKeys };
       // Retry without auto-cap if syntax clashed with ROWS
       if (capped !== bound && /token unknown|syntax|ROWS/i.test(res.error || '')) {
-        return await options.runQuery(bound);
+        const retryUncapped = await options.runQuery(bound);
+        if (retryUncapped.success) return { res: retryUncapped, aliasKeys: aliased.aliasKeys };
       }
-      return res;
+      // Retry with original un-aliased SQL if alias rewriting conflicted
+      if (aliased.sql !== rawSelectSql) {
+        const origBound = bindPsqlVariablesInSql(rawSelectSql, vars, varTypes);
+        const origCapped = capCursorSql(origBound, capRows);
+        const retryOrig = await options.runQuery(origCapped);
+        if (retryOrig.success) return { res: retryOrig, aliasKeys: null };
+        if (origCapped !== origBound && /token unknown|syntax|ROWS/i.test(retryOrig.error || '')) {
+          const retryOrigUncapped = await options.runQuery(origBound);
+          return { res: retryOrigUncapped, aliasKeys: null };
+        }
+        return { res: retryOrig, aliasKeys: null };
+      }
+      return { res, aliasKeys: aliased.aliasKeys };
     }
-    return executeSql(db, bound);
+    const fallbackBound = bindPsqlVariablesInSql(rawSelectSql, vars, varTypes);
+    return { res: executeSql(db, fallbackBound), aliasKeys: null };
   };
 
   pushFrame(
@@ -619,15 +1059,50 @@ export async function createPsqlDebugSessionAsync(
 
     switch (node.kind) {
       case 'BLOCK': {
+        const statements: PsqlNode[] = [];
+        const whenHandlers: Extract<PsqlNode, { kind: 'WHEN_HANDLER' }>[] = [];
         for (const child of node.body) {
-          if (exited || leaveLoop) break;
-          await execNode(child);
+          if (child.kind === 'WHEN_HANDLER') whenHandlers.push(child);
+          else statements.push(child);
+        }
+        try {
+          for (const child of statements) {
+            if (exited || leaveLoop) break;
+            await execNode(child);
+          }
+        } catch (blockErr) {
+          const anyHandler = whenHandlers.find((h) => /\bANY\b/i.test(h.clause)) || whenHandlers[0];
+          if (anyHandler) {
+            const msg = blockErr instanceof Error ? blockErr.message : String(blockErr);
+            pushFrame(
+              anyHandler.line,
+              `WHEN ${anyHandler.clause} DO`,
+              `Exceção capturada pelo bloco WHEN ${anyHandler.clause}: ${msg}`
+            );
+            await execNode(anyHandler.body);
+          } else {
+            throw blockErr;
+          }
         }
         return;
       }
 
+      case 'AUTONOMOUS': {
+        pushFrame(
+          node.line,
+          'IN AUTONOMOUS TRANSACTION DO',
+          'Entrando em bloco IN AUTONOMOUS TRANSACTION (DML mantido simulado com segurança).'
+        );
+        await execNode(node.body);
+        return;
+      }
+
+      case 'WHEN_HANDLER': {
+        return;
+      }
+
       case 'IF': {
-        const cond = evalPsqlCond(node.condition, vars, db);
+        const cond = await evalPsqlCondAsync(node.condition, vars, varTypes, db, options.runQuery);
         pushFrame(
           node.line,
           `IF (${node.condition.slice(0, 72)})`,
@@ -644,7 +1119,7 @@ export async function createPsqlDebugSessionAsync(
       case 'WHILE': {
         let iter = 0;
         while (!exited && !leaveLoop) {
-          const cond = evalPsqlCond(node.condition, vars, db);
+          const cond = await evalPsqlCondAsync(node.condition, vars, varTypes, db, options.runQuery);
           iter++;
           pushFrame(
             node.line,
@@ -662,8 +1137,12 @@ export async function createPsqlDebugSessionAsync(
       }
 
       case 'FOR_SELECT': {
-        const res = await runSelectQuery(node.selectSql, maxCursorRows);
-        if (!res.success) throw new Error(res.error || 'Erro ao executar FOR SELECT.');
+        const { res, aliasKeys } = await runSelectQuery(node.selectSql, node.selectTokens, maxCursorRows);
+        if (!res.success) {
+          const errMsg = res.error || 'Erro ao executar FOR SELECT.';
+          pushFrame(node.line, 'FOR SELECT (erro)', `Erro no FOR SELECT: ${errMsg}`);
+          throw new Error(errMsg);
+        }
         if (res.rows.length === 0) {
           pushFrame(
             node.line,
@@ -674,7 +1153,7 @@ export async function createPsqlDebugSessionAsync(
         }
         for (let rIdx = 0; rIdx < res.rows.length; rIdx++) {
           if (exited) break;
-          const vals = Object.values(res.rows[rIdx]);
+          const vals = extractRowValuesByPosition(res.rows[rIdx], aliasKeys);
           node.intoVars.forEach((vn, idx) => {
             vars[vn] = vals[idx] ?? null;
           });
@@ -693,11 +1172,16 @@ export async function createPsqlDebugSessionAsync(
       }
 
       case 'SELECT_INTO': {
-        const res = await runSelectQuery(node.selectSql, 1);
-        if (!res.success) throw new Error(res.error || 'Erro ao executar SELECT INTO.');
+        const { res, aliasKeys } = await runSelectQuery(node.selectSql, node.selectTokens, 1);
+        if (!res.success) {
+          const errMsg = res.error || 'Erro ao executar SELECT INTO.';
+          pushFrame(node.line, node.raw.slice(0, 84), `Erro no SELECT INTO: ${errMsg}`);
+          throw new Error(errMsg);
+        }
         const firstRow = res.rows[0];
+        const vals = extractRowValuesByPosition(firstRow, aliasKeys);
         node.intoVars.forEach((vn, idx) => {
-          vars[vn] = firstRow ? Object.values(firstRow)[idx] ?? null : null;
+          vars[vn] = firstRow ? vals[idx] ?? null : null;
         });
         pushFrame(
           node.line,
@@ -743,13 +1227,19 @@ export async function createPsqlDebugSessionAsync(
       }
 
       case 'ASSIGN': {
-        vars[node.target] = evalPsqlExpr(node.expr, vars, db);
+        vars[node.target] = await evalPsqlExprAsync(
+          node.expr,
+          vars,
+          varTypes,
+          db,
+          options.runQuery
+        );
         pushFrame(node.line, node.raw.slice(0, 84), `Variável ${node.target} = ${vars[node.target]}`);
         return;
       }
 
       case 'DML': {
-        const bound = bindPsqlVariablesInSql(node.raw, vars);
+        const bound = bindPsqlVariablesInSql(node.raw, vars, varTypes);
         if (!options.runQuery) {
           const res = executeSql(db, bound);
           if (!res.success) throw new Error(res.error);
@@ -805,7 +1295,7 @@ export function createPsqlDebugSession(
   initialBreakpoints: number[] = []
 ): DebugSession {
   const maxSteps = 400;
-  const { db, lines, vars, outParams, beginLine, parsed } = prepareInitialState(
+  const { db, lines, vars, varTypes, outParams, beginLine, parsed } = prepareInitialState(
     dbInput,
     proc,
     inputParams
@@ -844,11 +1334,35 @@ export function createPsqlDebugSession(
   const execNodeSync = (node: PsqlNode): void => {
     if (exited || leaveLoop) return;
     switch (node.kind) {
-      case 'BLOCK':
+      case 'BLOCK': {
+        const statements: PsqlNode[] = [];
+        const whenHandlers: Extract<PsqlNode, { kind: 'WHEN_HANDLER' }>[] = [];
         for (const child of node.body) {
-          if (exited || leaveLoop) break;
-          execNodeSync(child);
+          if (child.kind === 'WHEN_HANDLER') whenHandlers.push(child);
+          else statements.push(child);
         }
+        try {
+          for (const child of statements) {
+            if (exited || leaveLoop) break;
+            execNodeSync(child);
+          }
+        } catch (blockErr) {
+          const anyHandler = whenHandlers.find((h) => /\bANY\b/i.test(h.clause)) || whenHandlers[0];
+          if (anyHandler) {
+            const msg = blockErr instanceof Error ? blockErr.message : String(blockErr);
+            pushFrame(anyHandler.line, `WHEN ${anyHandler.clause} DO`, `Exceção capturada: ${msg}`);
+            execNodeSync(anyHandler.body);
+          } else {
+            throw blockErr;
+          }
+        }
+        return;
+      }
+      case 'AUTONOMOUS':
+        pushFrame(node.line, 'IN AUTONOMOUS TRANSACTION DO', 'Bloco IN AUTONOMOUS TRANSACTION.');
+        execNodeSync(node.body);
+        return;
+      case 'WHEN_HANDLER':
         return;
       case 'IF': {
         const cond = evalPsqlCond(node.condition, vars, db);
@@ -877,7 +1391,7 @@ export function createPsqlDebugSession(
         return;
       }
       case 'FOR_SELECT': {
-        const res = executeSql(db, bindPsqlVariablesInSql(node.selectSql, vars));
+        const res = executeSql(db, bindPsqlVariablesInSql(node.selectSql, vars, varTypes));
         if (!res.success) throw new Error(res.error);
         for (let rIdx = 0; rIdx < res.rows.length; rIdx++) {
           if (exited) break;
@@ -899,7 +1413,7 @@ export function createPsqlDebugSession(
         return;
       }
       case 'SELECT_INTO': {
-        const res = executeSql(db, bindPsqlVariablesInSql(node.selectSql, vars));
+        const res = executeSql(db, bindPsqlVariablesInSql(node.selectSql, vars, varTypes));
         if (!res.success) throw new Error(res.error);
         const firstRow = res.rows[0];
         node.intoVars.forEach((vn, idx) => {
@@ -938,7 +1452,7 @@ export function createPsqlDebugSession(
         pushFrame(node.line, node.raw.slice(0, 84), `Variável ${node.target} = ${vars[node.target]}`);
         return;
       case 'DML': {
-        const res = executeSql(db, bindPsqlVariablesInSql(node.raw, vars));
+        const res = executeSql(db, bindPsqlVariablesInSql(node.raw, vars, varTypes));
         if (!res.success) throw new Error(res.error);
         if (res.mutatedDatabase) Object.assign(db, res.mutatedDatabase);
         pushFrame(node.line, node.raw.slice(0, 84), `DML PSQL (simulado no depurador): ${res.message}`);
