@@ -865,7 +865,7 @@ export default function App() {
 
       setTabs((prev) =>
         prev.map((t) =>
-          t.id === tabId && t.kind === 'SQL' ? { ...t, sql, executedSql: sql, result: res } : t
+          t.id === tabId && t.kind === 'SQL' ? { ...t, executedSql: sql, result: res } : t
         )
       );
 

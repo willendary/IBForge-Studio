@@ -17,6 +17,25 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.7.1',
+    date: '2026-12-08',
+    headline: 'Executar apenas a seleção ou a instrução sob o cursor com F9 quando há vários SQLs na mesma aba',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Executar seleção ou bloco sob o cursor (F9 / Ctrl+Enter)',
+        description:
+          'Quando há múltiplas consultas na mesma aba do Editor SQL, selecione um trecho (mesmo uma subquery) e pressione F9 — ou apenas posicione o cursor dentro da instrução desejada e pressione F9 — para executar somente aquele comando sem perder os demais SQLs da aba.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Indicação visual inteligente no botão Executar e suporte a blocos PSQL',
+        description:
+          'O botão alterna automaticamente para "Executar Seleção (F9)" quando há texto selecionado ou mostra o índice da instrução sob o cursor (ex.: 2/3), respeitando strings, comentários, SET TERM e blocos BEGIN...END / EXECUTE BLOCK.',
+      },
+    ],
+  },
+  {
     version: '1.7.0',
     date: '2026-12-08',
     headline: 'Edição completa direto na Grade de Dados SQL com Aplicar na Transação, Commit, Commit Retaining e Rollback',

@@ -14,7 +14,8 @@ interface SqlCodeEditorProps {
   value: string;
   onChange?: (next: string) => void;
   readOnly?: boolean;
-  onExecuteShortcut?: () => void;
+  onExecuteShortcut?: (selection: { start: number; end: number }) => void;
+  onSelectionChange?: (selection: { start: number; end: number }) => void;
   placeholder?: string;
   ariaLabel?: string;
   minHeight?: string;
@@ -109,6 +110,7 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
   onChange,
   readOnly = false,
   onExecuteShortcut,
+  onSelectionChange,
   placeholder,
   ariaLabel = 'Editor de código SQL',
   minHeight = '180px',
@@ -202,10 +204,24 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
     [cancelCloseTooltip]
   );
 
+  const reportSelection = useCallback(
+    (el: HTMLTextAreaElement) => {
+      onSelectionChange?.({
+        start: el.selectionStart ?? 0,
+        end: el.selectionEnd ?? 0,
+      });
+    },
+    [onSelectionChange]
+  );
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if ((e.key === 'F9' || ((e.ctrlKey || e.metaKey) && e.key === 'Enter')) && onExecuteShortcut) {
       e.preventDefault();
-      onExecuteShortcut();
+      e.stopPropagation();
+      const el = e.currentTarget;
+      const sel = { start: el.selectionStart ?? 0, end: el.selectionEnd ?? 0 };
+      onSelectionChange?.(sel);
+      onExecuteShortcut(sel);
       return;
     }
     if (e.key === 'Tab' && !readOnly && onChange) {
@@ -502,9 +518,16 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
           <textarea
             ref={textareaRef}
             value={value}
-            onChange={(e) => onChange?.(e.target.value)}
+            onChange={(e) => {
+              onChange?.(e.target.value);
+              reportSelection(e.currentTarget);
+            }}
             onScroll={syncScrollPositions}
             onKeyDown={handleKeyDown}
+            onSelect={(e) => reportSelection(e.currentTarget)}
+            onKeyUp={(e) => reportSelection(e.currentTarget)}
+            onMouseUp={(e) => reportSelection(e.currentTarget)}
+            onClick={(e) => reportSelection(e.currentTarget)}
             readOnly={readOnly}
             spellCheck={false}
             autoCapitalize="off"

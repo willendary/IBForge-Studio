@@ -14,6 +14,7 @@ import {
   parseEditedCellInput,
   toFirebirdSqlLiteral,
 } from './gridEditEngine';
+import { resolveSqlToExecute, splitSqlStatementsWithRanges } from './sqlStatementSplitter';
 
 test('SELECT with LEFT JOIN, GROUP BY, aggregates, and ORDER BY works accurately', () => {
   const [prod] = createInitialDatabases();
@@ -465,4 +466,52 @@ test('Editable SQL grid detects single-table PK, blocks JOIN/GROUP BY, parses pt
     stmts[2].sql,
     'INSERT INTO "CLIENTES" ("NOME", "UF", "LIMITE_CREDITO") VALUES (\'Inserido\', \'SC\', 5000.5);'
   );
+});
+
+test('SQL statement splitter resolves explicit selection, cursor statement among multiple queries, and PSQL BEGIN..END blocks', () => {
+  const multiSql = [
+    '-- consulta 1',
+    "SELECT * FROM RECIBOS WHERE TALAORECIBO = 'A;B';",
+    '',
+    'SELECT * FROM CLIENTES WHERE ID = 10;',
+    '',
+    'EXECUTE BLOCK RETURNS (X INTEGER) AS',
+    'BEGIN',
+    '  X = 1;',
+    '  SUSPEND;',
+    'END;',
+  ].join('\n');
+
+  const spans = splitSqlStatementsWithRanges(multiSql);
+  assert.equal(spans.length, 3);
+  assert.equal(spans[0].sql, "SELECT * FROM RECIBOS WHERE TALAORECIBO = 'A;B'");
+  assert.equal(spans[1].sql, 'SELECT * FROM CLIENTES WHERE ID = 10');
+  assert.match(spans[2].sql, /^EXECUTE BLOCK[\s\S]+SUSPEND;\nEND$/);
+
+  // 1. Explicit selection executes ONLY the selected fragment (even a partial subquery)
+  const subStart = multiSql.indexOf('SELECT * FROM CLIENTES');
+  const subEnd = subStart + 'SELECT * FROM CLIENTES'.length;
+  const selTarget = resolveSqlToExecute(multiSql, subStart, subEnd);
+  assert.equal(selTarget.mode, 'SELECTION');
+  assert.equal(selTarget.sql, 'SELECT * FROM CLIENTES');
+
+  // 2. No selection, cursor inside 2nd query -> runs only 2nd query
+  const cursorIn2 = multiSql.indexOf('WHERE ID = 10') + 3;
+  const cur2Target = resolveSqlToExecute(multiSql, cursorIn2, cursorIn2);
+  assert.equal(cur2Target.mode, 'STATEMENT_AT_CURSOR');
+  assert.equal(cur2Target.statementIndex, 1);
+  assert.equal(cur2Target.totalStatements, 3);
+  assert.equal(cur2Target.sql, 'SELECT * FROM CLIENTES WHERE ID = 10');
+
+  // 3. No selection, cursor inside EXECUTE BLOCK internal semicolon -> runs entire EXECUTE BLOCK
+  const cursorInBlock = multiSql.indexOf('X = 1;') + 2;
+  const blockTarget = resolveSqlToExecute(multiSql, cursorInBlock, cursorInBlock);
+  assert.equal(blockTarget.mode, 'STATEMENT_AT_CURSOR');
+  assert.equal(blockTarget.statementIndex, 2);
+  assert.match(blockTarget.sql, /^EXECUTE BLOCK/);
+
+  // 4. Cursor right after ';' of statement 1 -> runs statement 1
+  const afterSemi1 = spans[0].terminatorEnd;
+  const semi1Target = resolveSqlToExecute(multiSql, afterSemi1, afterSemi1);
+  assert.equal(semi1Target.statementIndex, 0);
 });

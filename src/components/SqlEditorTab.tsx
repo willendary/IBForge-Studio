@@ -71,6 +71,7 @@ import {
   parseEditedCellInput,
   valuesAreEquivalent,
 } from '../engine/gridEditEngine';
+import { resolveSqlToExecute } from '../engine/sqlStatementSplitter';
 
 export interface GridApplyOutcome {
   ok: boolean;
@@ -204,6 +205,10 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   const [exportFormat, setExportFormat] = useState<'CSV' | 'XLS' | 'JSON' | 'SQL' | 'HTML' | 'MD'>('CSV');
   const [paramValues, setParamValues] = useState<Record<string, string>>({ P_UF: 'SP' });
   const [pendingDangerSql, setPendingDangerSql] = useState<{ sql: string; reason: string } | null>(null);
+  const [editorSelection, setEditorSelection] = useState<{ start: number; end: number }>({
+    start: 0,
+    end: 0,
+  });
 
   // Editable grid state
   const [lastQuerySql, setLastQuerySql] = useState<string>(executedSql || sql);
@@ -289,35 +294,69 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   }, [stagedUpdates, insertedRows, deletedRowIndices]);
 
   const suggestions = useMemo(() => getContextSuggestions(db, sql), [db, sql]);
-  const detectedParams = useMemo(() => extractNamedParameters(sql), [sql]);
+  const executionTarget = useMemo(
+    () => resolveSqlToExecute(sql, editorSelection.start, editorSelection.end),
+    [sql, editorSelection.start, editorSelection.end]
+  );
+  const detectedParams = useMemo(() => extractNamedParameters(executionTarget.sql || sql), [executionTarget.sql, sql]);
 
-  const resolveSqlWithParams = (rawSql: string): string => {
-    if (detectedParams.length === 0) return rawSql;
-    const bound = bindNamedParameters(rawSql, paramValues);
-    if (/^\s*EXECUTE\s+BLOCK\b/i.test(bound)) {
-      const bodyMatch = bound.match(/\bBEGIN\b([\s\S]*)\bEND\b/i);
-      const inner = bodyMatch ? bodyMatch[1] : bound;
-      const stmtMatch = inner.match(/\b(SELECT|INSERT|UPDATE|DELETE)\b[\s\S]*?;/i);
-      if (stmtMatch) return stmtMatch[0];
-    }
-    return bound;
-  };
-
-  const runWithSafetyCheck = (rawSql: string, bypassGuard = false) => {
-    const finalSql = resolveSqlWithParams(rawSql);
-    if (!bypassGuard) {
-      const safety = analyzeSqlSafety(db, finalSql);
-      if (safety.dangerous) {
-        setPendingDangerSql({ sql: finalSql, reason: safety.reason });
-        return;
+  const resolveSqlWithParams = useCallback(
+    (rawSql: string): string => {
+      const localParams = extractNamedParameters(rawSql);
+      if (localParams.length === 0) return rawSql;
+      const bound = bindNamedParameters(rawSql, paramValues);
+      if (/^\s*EXECUTE\s+BLOCK\b/i.test(bound)) {
+        const bodyMatch = bound.match(/\bBEGIN\b([\s\S]*)\bEND\b/i);
+        const inner = bodyMatch ? bodyMatch[1] : bound;
+        const stmtMatch = inner.match(/\b(SELECT|INSERT|UPDATE|DELETE)\b[\s\S]*?;/i);
+        if (stmtMatch) return stmtMatch[0];
       }
-    }
-    setPendingDangerSql(null);
-    setGridNotice(null);
-    setLastQuerySql(finalSql);
-    onExecute(finalSql);
-    setSubTab('DATA');
-  };
+      return bound;
+    },
+    [paramValues]
+  );
+
+  const runWithSafetyCheck = useCallback(
+    (rawSql: string, bypassGuard = false) => {
+      const finalSql = resolveSqlWithParams(rawSql).trim();
+      if (!finalSql) return;
+      if (!bypassGuard) {
+        const safety = analyzeSqlSafety(db, finalSql);
+        if (safety.dangerous) {
+          setPendingDangerSql({ sql: finalSql, reason: safety.reason });
+          return;
+        }
+      }
+      setPendingDangerSql(null);
+      setGridNotice(null);
+      setLastQuerySql(finalSql);
+      onExecute(finalSql);
+      setSubTab('DATA');
+    },
+    [db, onExecute, resolveSqlWithParams]
+  );
+
+  const runActiveSql = useCallback(
+    (overrideSelection?: { start: number; end: number }) => {
+      const sel = overrideSelection ?? editorSelection;
+      const target = resolveSqlToExecute(sql, sel.start, sel.end);
+      runWithSafetyCheck(target.sql, false);
+    },
+    [editorSelection, runWithSafetyCheck, sql]
+  );
+
+  // Global F9 shortcut when SQL tab is visible (even if focus moved to grid/toolbar)
+  useEffect(() => {
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'F9' || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
+      if (isExecuting) return;
+      e.preventDefault();
+      runActiveSql();
+    };
+    window.addEventListener('keydown', onWindowKeyDown);
+    return () => window.removeEventListener('keydown', onWindowKeyDown);
+  }, [isExecuting, runActiveSql]);
 
   // Preserve original index across filter + sort so edits always map to exact original rows
   const displayRows = useMemo(() => {
@@ -835,7 +874,15 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
           <button
             type="button"
             disabled={isExecuting}
-            onClick={() => runWithSafetyCheck(sql, false)}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => runActiveSql()}
+            title={
+              executionTarget.mode === 'SELECTION'
+                ? 'Executa apenas o trecho selecionado (F9 ou Ctrl+Enter)'
+                : executionTarget.mode === 'STATEMENT_AT_CURSOR'
+                  ? `Executa apenas a instrução sob o cursor (${(executionTarget.statementIndex ?? 0) + 1} de ${executionTarget.totalStatements}) — F9 ou Ctrl+Enter`
+                  : 'Executar consulta SQL (F9 ou Ctrl+Enter)'
+            }
             className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 disabled:cursor-wait rounded flex items-center gap-1.5 transition-colors whitespace-nowrap"
           >
             {isExecuting ? (
@@ -843,7 +890,16 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
             ) : (
               <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
             )}
-            {isExecuting ? 'Executando...' : 'Executar (F9)'}
+            {isExecuting
+              ? 'Executando...'
+              : executionTarget.mode === 'SELECTION'
+                ? 'Executar Seleção (F9)'
+                : 'Executar (F9)'}
+            {!isExecuting && executionTarget.mode === 'STATEMENT_AT_CURSOR' && executionTarget.totalStatements > 1 && (
+              <span className="ml-0.5 px-1.5 py-0.2 rounded bg-white/20 font-mono text-[10px]">
+                {(executionTarget.statementIndex ?? 0) + 1}/{executionTarget.totalStatements}
+              </span>
+            )}
           </button>
 
           {isExecuting && onCancel && (
@@ -861,7 +917,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
           <button
             type="button"
             onClick={() => {
-              onPrepareOnly(resolveSqlWithParams(sql));
+              onPrepareOnly(resolveSqlWithParams(executionTarget.sql || sql));
               setSubTab('PLAN');
             }}
             className="px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded flex items-center gap-1.5 transition-colors whitespace-nowrap"
@@ -1006,9 +1062,10 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
         <SqlCodeEditor
           value={sql}
           onChange={onChangeSql}
-          onExecuteShortcut={() => runWithSafetyCheck(sql, false)}
+          onSelectionChange={setEditorSelection}
+          onExecuteShortcut={(sel) => runActiveSql(sel)}
           ariaLabel="Editor de comando SQL Firebird"
-          placeholder="Digite uma consulta SQL Firebird (SELECT, INSERT, UPDATE, DELETE, EXECUTE BLOCK, DDL) e pressione F9..."
+          placeholder="Digite uma ou mais consultas SQL Firebird e pressione F9 (executa a seleção ou a instrução sob o cursor)..."
           suggestions={suggestions}
         />
       </div>
