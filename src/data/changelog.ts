@@ -17,6 +17,25 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.5.0',
+    date: '2026-12-08',
+    headline: 'Syntax Highlighting Firebird SQL/PSQL em toda a IDE e inspeção de variáveis ao passar o mouse no Debug',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Coloração de sintaxe (Syntax Highlighting) Firebird SQL e PSQL',
+        description:
+          'Palavras-chave (SELECT, JOIN, WHERE, BEGIN/END, FOR/WHILE), tipos de dados (VARCHAR, NUMERIC, INTEGER), funções nativas (COALESCE, COUNT, SUBSTRING, LEFT), parâmetros (:VAR), strings, números, objetos RDB$/MON$ e comentários agora são destacados em cores em todos os editores SQL, DDL e no Depurador PSQL (temas claro e escuro).',
+      },
+      {
+        kind: 'feature',
+        title: 'Inspeção em tempo real ao passar o mouse (Hover DataTips) no Depurador PSQL',
+        description:
+          'Durante a depuração de Stored Procedures, passe o mouse sobre qualquer variável ou parâmetro (:P_ID, V_TOTAL, etc.) direto no código para ver imediatamente seu valor atual, tipo de dado, direção (IN/OUT/VAR), destaque de alteração no passo e botão rápido de cópia — atualizando ao vivo conforme você avança com F8/F9.',
+      },
+    ],
+  },
+  {
     version: '1.4.2',
     date: '2026-12-08',
     headline: 'Database Explorer em ordem alfabética, busca instantânea por digitação direta e Splash Screen calibrado',

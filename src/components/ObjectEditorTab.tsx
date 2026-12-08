@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Play,
   Save,
@@ -35,7 +35,21 @@ import {
 } from '../engine/ddlGenerator';
 import { createPsqlDebugSessionAsync } from '../engine/psqlDebugger';
 import { sqlLiteral } from '../engine/sqlUtils';
-import { SqlCodeEditor } from './SqlCodeEditor';
+import { DebugVariableMeta, SqlCodeEditor } from './SqlCodeEditor';
+
+function extractDeclaredVarTypes(body: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  const regex = /\bDECLARE\s+(?:VARIABLE\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s+([^;=]+?)(?=\s*(?:=|DEFAULT|;))/gi;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(body)) !== null) {
+    const name = match[1].toUpperCase();
+    const rawType = match[2].replace(/\s+/g, ' ').trim();
+    if (name && rawType) {
+      map[name] = rawType;
+    }
+  }
+  return map;
+}
 
 interface ObjectEditorTabProps {
   db: FirebirdDatabase;
@@ -252,6 +266,47 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [category, proc, procTab, handleStepOver, handleStepBack, handleRunToBreakpoint]);
+
+  const debugHoverVariables = useMemo<Record<string, DebugVariableMeta> | undefined>(() => {
+    if (category !== 'PROCEDURE' || !proc) return undefined;
+    const paramByUpper = new Map(proc.params.map((p) => [p.name.toUpperCase(), p]));
+    const declaredTypes = extractDeclaredVarTypes(procBody);
+    const frame = debugSession ? debugSession.steps[debugSession.currentStepIndex] : null;
+    const result: Record<string, DebugVariableMeta> = {};
+
+    if (frame) {
+      for (const [k, v] of Object.entries(frame.variables)) {
+        const up = k.toUpperCase();
+        const param = paramByUpper.get(up);
+        const displayName = param?.name ?? k;
+        result[displayName] = {
+          value: v,
+          kind: param ? param.direction : 'VAR',
+          dataType: param?.dataType ?? declaredTypes[up],
+          changed: Boolean(frame.changedVars?.includes(k)),
+        };
+      }
+      return result;
+    }
+
+    // Before session starts, allow previewing configured IN parameter values on hover
+    const inParamsList = proc.params.filter((p) => p.direction === 'IN');
+    if (inParamsList.length === 0) return undefined;
+    for (const p of inParamsList) {
+      const raw = procParamInputs[p.name] ?? '';
+      let parsed: SqlValue = null;
+      if (raw.trim() !== '') {
+        parsed = !Number.isNaN(Number(raw)) ? Number(raw) : raw;
+      }
+      result[p.name] = {
+        value: parsed,
+        kind: 'IN',
+        dataType: p.dataType,
+        preExecution: true,
+      };
+    }
+    return result;
+  }, [category, proc, procBody, debugSession, procParamInputs]);
 
   // RENDER PROCEDURE
   if (category === 'PROCEDURE' && proc) {
@@ -526,8 +581,8 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                   )}
                   <span>
                     {debugSession
-                      ? `Passo ${debugSession.currentStepIndex + 1}/${debugSession.steps.length} · Linha ${activeFrame?.lineNumber ?? '-'}${debugSession.finished ? ' (Fim)' : ''}`
-                      : 'Clique no número da linha para breakpoint · F8/F9 inicia direto'}
+                      ? `Passo ${debugSession.currentStepIndex + 1}/${debugSession.steps.length} · Linha ${activeFrame?.lineNumber ?? '-'}${debugSession.finished ? ' (Fim)' : ''} · Passe o mouse sobre variáveis`
+                      : 'Clique na linha para breakpoint · F8/F9 inicia direto · Hover inspeciona variáveis'}
                   </span>
                 </div>
               </div>
@@ -566,6 +621,7 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                         prev.includes(ln) ? prev.filter((x) => x !== ln) : [...prev, ln]
                       )
                     }
+                    debugVariables={debugHoverVariables}
                     ariaLabel={`Código PSQL no depurador para ${proc.name}`}
                   />
                 </div>

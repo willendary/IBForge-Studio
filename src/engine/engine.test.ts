@@ -6,6 +6,7 @@ import { extractDatabaseMetadata, generateTableDDL, getTableDependencies } from 
 import { compareDatabases, compareTableData, buildSyncScript } from './comparer';
 import { IBEBLOCK_TEMPLATES, runIbeBlock } from './ibeblock';
 import { createPsqlDebugSession, createPsqlDebugSessionAsync } from './psqlDebugger';
+import { tokenizeSqlByLine } from './sqlHighlighter';
 
 test('SELECT with LEFT JOIN, GROUP BY, aggregates, and ORDER BY works accurately', () => {
   const [prod] = createInitialDatabases();
@@ -259,4 +260,47 @@ END`,
   assert.equal(lastStep.outputRows[0].O_TOTAL, 105);
   assert.equal(lastStep.outputRows[1].O_TOTAL, 207);
   assert.ok(session.steps.some((s) => s.changedVars?.includes('O_TOTAL')));
+});
+
+test('SQL/PSQL highlighter classifies keywords, datatypes, builtins, params, comments, strings, numbers and preserves exact text', () => {
+  const sample = [
+    '-- consulta de teste',
+    '/* comentario',
+    '   multilinha */',
+    "DECLARE VARIABLE V_NOME VARCHAR(60) = 'O''Brien';",
+    'SELECT LEFT(r.NOME, 10), COALESCE(:P_ID, 0), 123.45',
+    '  FROM RDB$RELATIONS r',
+    '  LEFT JOIN MON$STATEMENTS m ON m.MON$ATTACHMENT_ID = :V_ATT',
+    ' WHERE r.RDB$SYSTEM_FLAG = 0;',
+  ].join('\n');
+
+  const lines = tokenizeSqlByLine(sample);
+  assert.equal(lines.length, 8);
+  // Exact character fidelity is mandatory for overlay alignment
+  const reconstructed = lines.map((line) => line.map((t) => t.value).join('')).join('\n');
+  assert.equal(reconstructed, sample);
+
+  assert.equal(lines[0][0].type, 'comment');
+  assert.equal(lines[1][0].type, 'comment');
+  assert.equal(lines[2][0].type, 'comment');
+
+  const declLine = lines[3];
+  assert.ok(declLine.some((t) => t.value === 'DECLARE' && t.type === 'keyword'));
+  assert.ok(declLine.some((t) => t.value === 'VARCHAR' && t.type === 'datatype'));
+  assert.ok(declLine.some((t) => t.value === "'O''Brien'" && t.type === 'string'));
+
+  const selectLine = lines[4];
+  assert.ok(selectLine.some((t) => t.value === 'SELECT' && t.type === 'keyword'));
+  assert.ok(selectLine.some((t) => t.value === 'LEFT' && t.type === 'builtin'));
+  assert.ok(selectLine.some((t) => t.value === 'COALESCE' && t.type === 'builtin'));
+  assert.ok(selectLine.some((t) => t.value === ':P_ID' && t.type === 'parameter'));
+  assert.ok(selectLine.some((t) => t.value === '123.45' && t.type === 'number'));
+
+  const fromLine = lines[5];
+  assert.ok(fromLine.some((t) => t.value === 'RDB$RELATIONS' && t.type === 'systemObject'));
+
+  const joinLine = lines[6];
+  assert.ok(joinLine.some((t) => t.value === 'LEFT' && t.type === 'keyword'));
+  assert.ok(joinLine.some((t) => t.value === 'MON$STATEMENTS' && t.type === 'systemObject'));
+  assert.ok(joinLine.some((t) => t.value === ':V_ATT' && t.type === 'parameter'));
 });
