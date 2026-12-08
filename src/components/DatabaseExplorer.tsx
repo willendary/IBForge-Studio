@@ -19,6 +19,10 @@ import {
   Plug,
   Unplug,
   FolderCog,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  FolderInput,
   Pencil,
   Trash2,
   Play,
@@ -27,9 +31,15 @@ import {
   Calculator,
   ExternalLink,
   X,
+  Check,
 } from 'lucide-react';
-import { FirebirdDatabase } from '../engine/types';
-import { quoteSqlIdentifier, sortByObjectName } from '../engine/databaseProfile';
+import { DatabaseFolder, DatabaseFolderColor, FirebirdDatabase } from '../engine/types';
+import {
+  compareObjectNames,
+  formatFolderBreadcrumb,
+  quoteSqlIdentifier,
+  sortByObjectName,
+} from '../engine/databaseProfile';
 import {
   generateDomainDDL,
   generateExceptionDDL,
@@ -59,6 +69,7 @@ export type ObjectCategory =
 
 interface DatabaseExplorerProps {
   databases: FirebirdDatabase[];
+  folders: DatabaseFolder[];
   activeDbId: string;
   onSelectDb: (dbId: string) => void;
   onToggleConnect: (dbId: string) => void;
@@ -67,9 +78,14 @@ interface DatabaseExplorerProps {
   onRunQuickSql?: (dbId: string, sql: string, autoRun?: boolean) => void;
   onNotify?: (message: string) => void;
   onCreateObject: (dbId: string, category: ObjectCategory) => void;
-  onRegisterDb: () => void;
+  onRegisterDb: (folderId?: string) => void;
   onEditDb: (dbId: string) => void;
   onDeleteDb: (dbId: string) => void;
+  onCreateFolder: (name: string, parentId?: string, color?: DatabaseFolderColor) => void;
+  onRenameFolder: (folderId: string, name: string) => void;
+  onChangeFolderColor: (folderId: string, color: DatabaseFolderColor) => void;
+  onDeleteFolder: (folderId: string) => void;
+  onMoveDbToFolder: (dbId: string, folderId?: string) => void;
 }
 
 const SYSTEM_TABLES = [
@@ -85,6 +101,25 @@ const SYSTEM_TABLES = [
   'RDB$RELATIONS',
   'RDB$TRIGGERS',
 ];
+
+const FOLDER_COLOR_OPTIONS: { id: DatabaseFolderColor; label: string; iconCls: string; dotCls: string }[] = [
+  { id: 'amber', label: 'Âmbar (padrão)', iconCls: 'text-amber-500 dark:text-amber-400', dotCls: 'bg-amber-500' },
+  { id: 'blue', label: 'Azul', iconCls: 'text-blue-600 dark:text-blue-400', dotCls: 'bg-blue-600' },
+  { id: 'emerald', label: 'Esmeralda', iconCls: 'text-emerald-600 dark:text-emerald-400', dotCls: 'bg-emerald-600' },
+  { id: 'red', label: 'Vermelho', iconCls: 'text-red-600 dark:text-red-400', dotCls: 'bg-red-600' },
+  { id: 'violet', label: 'Violeta', iconCls: 'text-violet-600 dark:text-violet-400', dotCls: 'bg-violet-600' },
+  { id: 'slate', label: 'Cinza', iconCls: 'text-slate-500 dark:text-slate-400', dotCls: 'bg-slate-500' },
+];
+
+function getFolderIconColor(color?: DatabaseFolderColor): string {
+  return FOLDER_COLOR_OPTIONS.find((c) => c.id === color)?.iconCls ?? FOLDER_COLOR_OPTIONS[0].iconCls;
+}
+
+type ExplorerContextMenu =
+  | { kind: 'OBJECT'; x: number; y: number; dbId: string; category: ObjectCategory; objectName: string }
+  | { kind: 'DB'; x: number; y: number; dbId: string }
+  | { kind: 'FOLDER'; x: number; y: number; folderId: string }
+  | { kind: 'ROOT'; x: number; y: number };
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -114,6 +149,7 @@ function renderHighlightedName(name: string, query: string): React.ReactNode {
 
 export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
   databases,
+  folders,
   activeDbId,
   onSelectDb,
   onToggleConnect,
@@ -125,17 +161,27 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
   onRegisterDb,
   onEditDb,
   onDeleteDb,
+  onCreateFolder,
+  onRenameFolder,
+  onChangeFolderColor,
+  onDeleteFolder,
+  onMoveDbToFolder,
 }) => {
   const [filter, setFilter] = useState('');
   const [showSystemTables, setShowSystemTables] = useState(false);
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
-  const [contextMenu, setContextMenu] = useState<{
-    x: number;
-    y: number;
-    dbId: string;
-    category: ObjectCategory;
-    objectName: string;
-  } | null>(null);
+  const [contextMenu, setContextMenu] = useState<ExplorerContextMenu | null>(null);
+
+  // Inline folder create / rename state (Electron does not support window.prompt)
+  const [creatingFolderParent, setCreatingFolderParent] = useState<string | null | false>(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
+  const [renameFolderDraft, setRenameFolderDraft] = useState('');
+
+  // Drag-and-drop state for moving databases into folders or root
+  const [draggedDbId, setDraggedDbId] = useState<string | null>(null);
+  const [dropTargetFolderId, setDropTargetFolderId] = useState<string | '__ROOT__' | null>(null);
+
   const sidebarRef = useRef<HTMLElement | null>(null);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
@@ -214,6 +260,15 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
       onNotify?.(`Não foi possível copiar ${label.toLowerCase()}.`);
     }
   };
+
+  const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>(() => {
+    const initial: Record<string, boolean> = {};
+    folders.forEach((f) => {
+      initial[f.id] = true;
+    });
+    return initial;
+  });
+
   const [expandedDbs, setExpandedDbs] = useState<Record<string, boolean>>(() => {
     const initial: Record<string, boolean> = {
       'db-prod': true,
@@ -224,6 +279,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
     });
     return initial;
   });
+
   const [expandedNodes, setExpandedNodes] = useState<Record<string, boolean>>({
     'db-prod:TABLE': true,
     'db-prod:VIEW': true,
@@ -233,7 +289,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
     'db-prod:DOMAIN': false,
   });
 
-  // Auto-expand databases when they transition to connected
+  // Auto-expand databases (and their parent folders) when they transition to connected
   useEffect(() => {
     const prevConnected = prevConnectedIdsRef.current;
     const newlyConnected = databases.filter((db) => db.connected && !prevConnected.has(db.id));
@@ -246,8 +302,30 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
         });
         return next;
       });
+      const folderMap = new Map(folders.map((f) => [f.id, f]));
+      const foldersToOpen: string[] = [];
+      newlyConnected.forEach((db) => {
+        let cur = db.folderId;
+        while (cur) {
+          foldersToOpen.push(cur);
+          cur = folderMap.get(cur)?.parentId;
+        }
+      });
+      if (foldersToOpen.length > 0) {
+        setExpandedFolders((prev) => {
+          const next = { ...prev };
+          foldersToOpen.forEach((fid) => {
+            next[fid] = true;
+          });
+          return next;
+        });
+      }
     }
-  }, [databases]);
+  }, [databases, folders]);
+
+  const toggleFolder = (folderId: string) => {
+    setExpandedFolders((prev) => ({ ...prev, [folderId]: !(prev[folderId] ?? true) }));
+  };
 
   const toggleDb = (dbId: string) => {
     setExpandedDbs((prev) => ({ ...prev, [dbId]: !prev[dbId] }));
@@ -258,11 +336,44 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
     setExpandedNodes((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
+  const startCreatingFolder = (parentId: string | null) => {
+    setRenamingFolderId(null);
+    setNewFolderName('');
+    setCreatingFolderParent(parentId);
+    if (parentId) {
+      setExpandedFolders((prev) => ({ ...prev, [parentId]: true }));
+    }
+  };
+
+  const commitCreateFolder = () => {
+    const trimmed = newFolderName.trim();
+    if (trimmed && creatingFolderParent !== false) {
+      onCreateFolder(trimmed, creatingFolderParent || undefined, 'amber');
+    }
+    setCreatingFolderParent(false);
+    setNewFolderName('');
+  };
+
+  const startRenamingFolder = (folder: DatabaseFolder) => {
+    setCreatingFolderParent(false);
+    setRenamingFolderId(folder.id);
+    setRenameFolderDraft(folder.name);
+  };
+
+  const commitRenameFolder = () => {
+    if (renamingFolderId && renameFolderDraft.trim()) {
+      onRenameFolder(renamingFolderId, renameFolderDraft.trim());
+    }
+    setRenamingFolderId(null);
+    setRenameFolderDraft('');
+  };
+
   const normFilter = filter.trim().toLowerCase();
 
   const dbEntries = useMemo(() => {
     const matches = (name: string) => !normFilter || name.toLowerCase().includes(normFilter);
-    return databases.map((db) => {
+    const sortedDbs = sortByObjectName(databases, (db) => db.alias);
+    return sortedDbs.map((db) => {
       const rawCategories: {
         key: ObjectCategory;
         label: string;
@@ -369,9 +480,69 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
       });
 
       const totalMatches = categories.reduce((sum, cat) => sum + cat.filteredItems.length, 0);
-      return { db, categories, totalMatches };
+      const aliasMatches = Boolean(normFilter) && db.alias.toLowerCase().includes(normFilter);
+      return { db, categories, totalMatches, aliasMatches };
     });
   }, [databases, showSystemTables, normFilter]);
+
+  const validFolderIds = useMemo(() => new Set(folders.map((f) => f.id)), [folders]);
+
+  const sortedFolders = useMemo(
+    () => [...folders].sort((a, b) => compareObjectNames(a.name, b.name)),
+    [folders]
+  );
+
+  const folderTreeStats = useMemo(() => {
+    const dbCountByFolder = new Map<string, number>();
+    const hasMatchByFolder = new Map<string, boolean>();
+    const childrenByParent = new Map<string, DatabaseFolder[]>();
+
+    for (const f of sortedFolders) {
+      const pKey = f.parentId && validFolderIds.has(f.parentId) ? f.parentId : '__ROOT__';
+      const arr = childrenByParent.get(pKey) || [];
+      arr.push(f);
+      childrenByParent.set(pKey, arr);
+    }
+
+    const dbsByFolder = new Map<string, typeof dbEntries>();
+    for (const entry of dbEntries) {
+      const fKey = entry.db.folderId && validFolderIds.has(entry.db.folderId) ? entry.db.folderId : '__ROOT__';
+      const arr = dbsByFolder.get(fKey) || [];
+      arr.push(entry);
+      dbsByFolder.set(fKey, arr);
+    }
+
+    const computeStats = (folderId: string): { count: number; hasMatch: boolean } => {
+      if (dbCountByFolder.has(folderId)) {
+        return {
+          count: dbCountByFolder.get(folderId) || 0,
+          hasMatch: hasMatchByFolder.get(folderId) || false,
+        };
+      }
+      const folder = sortedFolders.find((f) => f.id === folderId);
+      const directDbs = dbsByFolder.get(folderId) || [];
+      const childFolders = childrenByParent.get(folderId) || [];
+
+      let count = directDbs.length;
+      let hasMatch = Boolean(normFilter && folder?.name.toLowerCase().includes(normFilter));
+      for (const d of directDbs) {
+        if (d.aliasMatches || (d.db.connected && d.totalMatches > 0)) {
+          hasMatch = true;
+        }
+      }
+      for (const cf of childFolders) {
+        const sub = computeStats(cf.id);
+        count += sub.count;
+        if (sub.hasMatch) hasMatch = true;
+      }
+      dbCountByFolder.set(folderId, count);
+      hasMatchByFolder.set(folderId, hasMatch);
+      return { count, hasMatch };
+    };
+
+    sortedFolders.forEach((f) => computeStats(f.id));
+    return { childrenByParent, dbsByFolder, dbCountByFolder, hasMatchByFolder };
+  }, [sortedFolders, validFolderIds, dbEntries, normFilter]);
 
   const flatMatches = useMemo(() => {
     if (!normFilter) return [] as { key: string; dbId: string; category: ObjectCategory; name: string }[];
@@ -459,21 +630,18 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
       const isInsideSidebar =
         target instanceof Node && Boolean(sidebarRef.current?.contains(target));
 
-      // Escape clears active sidebar filter when focused inside sidebar or body
       if (e.key === 'Escape' && filter && (isInsideSidebar || target === document.body)) {
         e.preventDefault();
         setFilter('');
         return;
       }
 
-      // Backspace while focused inside sidebar tree trims filter and focuses search box
       if (e.key === 'Backspace' && filter && isInsideSidebar && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         startTypeAheadWithValue(filter.slice(0, -1));
         return;
       }
 
-      // Printable character triggers instant search in Database Explorer without clicking the top input
       if (
         e.key.length === 1 &&
         e.key !== ' ' &&
@@ -519,6 +687,434 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
     }
   };
 
+  const openPositionedMenu = (
+    e: React.MouseEvent,
+    menuW: number,
+    menuH: number,
+    build: (x: number, y: number) => ExplorerContextMenu
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+    setContextMenu(build(x, y));
+  };
+
+  const renderInlineFolderCreateRow = (parentId: string | null) => {
+    if (creatingFolderParent !== parentId) return null;
+    return (
+      <div className="flex items-center gap-1 px-1.5 py-1 rounded bg-white dark:bg-slate-950 border border-blue-500/80 shadow-xs">
+        <FolderPlus className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+        <input
+          autoFocus
+          type="text"
+          value={newFolderName}
+          onChange={(e) => setNewFolderName(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              commitCreateFolder();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              setCreatingFolderParent(false);
+              setNewFolderName('');
+            }
+          }}
+          placeholder={parentId ? 'Nome da subpasta...' : 'Nome da pasta...'}
+          aria-label="Nome da nova pasta de bancos"
+          className="flex-1 min-w-0 text-xs bg-transparent text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
+        />
+        <button
+          type="button"
+          onClick={commitCreateFolder}
+          title="Criar pasta (Enter)"
+          aria-label="Confirmar criação da pasta"
+          className="p-0.5 rounded text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60"
+        >
+          <Check className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setCreatingFolderParent(false);
+            setNewFolderName('');
+          }}
+          title="Cancelar (Esc)"
+          aria-label="Cancelar criação da pasta"
+          className="p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    );
+  };
+
+  const renderDatabaseEntry = (entry: (typeof dbEntries)[number]) => {
+    const { db, categories, totalMatches, aliasMatches } = entry;
+    if (normFilter && !aliasMatches && !(db.connected && totalMatches > 0)) {
+      return null;
+    }
+    const isActive = db.id === activeDbId;
+    const isOpen =
+      (Boolean(normFilter) && db.connected && totalMatches > 0) ||
+      (expandedDbs[db.id] ?? false);
+
+    return (
+      <div key={db.id} className="space-y-0.5">
+        {/* Database Node (draggable into folders) */}
+        <div
+          draggable
+          onDragStart={(e) => {
+            e.dataTransfer.setData('text/x-ibforge-db', db.id);
+            e.dataTransfer.effectAllowed = 'move';
+            setDraggedDbId(db.id);
+          }}
+          onDragEnd={() => {
+            setDraggedDbId(null);
+            setDropTargetFolderId(null);
+          }}
+          onContextMenu={(e) =>
+            openPositionedMenu(e, 236, 260, (x, y) => ({ kind: 'DB', x, y, dbId: db.id }))
+          }
+          title={`${db.alias} — Ambiente: ${db.environment || 'DESENVOLVIMENTO'} (${db.fbClientPath || 'fbclient.dll padrão'}) · Arraste para mover para uma pasta`}
+          className={`group flex items-center justify-between px-1.5 py-1.5 rounded text-xs transition-colors border-l-2 ${
+            draggedDbId === db.id ? 'opacity-50' : ''
+          } ${
+            db.environment === 'PRODUCAO'
+              ? 'border-l-red-600 dark:border-l-red-500'
+              : db.environment === 'HOMOLOGACAO'
+                ? 'border-l-amber-500 dark:border-l-amber-400'
+                : 'border-l-blue-600 dark:border-l-blue-400'
+          } ${
+            isActive
+              ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-900 dark:text-blue-200 font-semibold'
+              : 'text-slate-800 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800/60 font-medium'
+          }`}
+        >
+          <button
+            type="button"
+            onClick={() => toggleDb(db.id)}
+            className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
+          >
+            {isOpen ? (
+              <ChevronDown className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+            )}
+            <Database
+              className={`w-3.5 h-3.5 shrink-0 ${
+                db.connected
+                  ? 'text-blue-700 dark:text-blue-400'
+                  : 'text-slate-400'
+              }`}
+            />
+            <span className="truncate font-mono text-[12px]">
+              {renderHighlightedName(db.alias, normFilter)}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onEditDb(db.id)}
+            aria-label={`Editar conexão ${db.alias}`}
+            title="Editar conexão"
+            className="p-1 rounded text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-200/70 dark:hover:bg-slate-700"
+          >
+            <Pencil className="w-3 h-3" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onDeleteDb(db.id)}
+            aria-label={`Remover conexão ${db.alias}`}
+            title="Remover conexão (não apaga o arquivo)"
+            className="p-1 rounded text-slate-400 hover:text-red-700 dark:hover:text-red-400 hover:bg-slate-200/70 dark:hover:bg-slate-700"
+          >
+            <Trash2 className="w-3 h-3" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onToggleConnect(db.id)}
+            aria-label={db.connected ? `Desconectar ${db.alias}` : `Conectar ${db.alias}`}
+            title={db.connected ? 'Desconectar' : 'Conectar'}
+            className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700"
+          >
+            {db.connected ? (
+              <Plug className="w-3 h-3 text-emerald-700 dark:text-emerald-400" />
+            ) : (
+              <Unplug className="w-3 h-3" />
+            )}
+          </button>
+        </div>
+
+        {/* Object Categories */}
+        {isOpen && db.connected && (
+          <div className="pl-3 space-y-0.5">
+            {categories.map((cat) => {
+              const filteredItems = cat.filteredItems;
+              const nodeKey = `${db.id}:${cat.key}`;
+              const nodeOpen = normFilter ? filteredItems.length > 0 : expandedNodes[nodeKey] ?? false;
+
+              return (
+                <div key={cat.key}>
+                  <div className="group flex items-center justify-between px-1.5 py-1 rounded text-xs text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/60">
+                    <button
+                      type="button"
+                      onClick={() => toggleNode(nodeKey)}
+                      className="flex items-center gap-1.5 flex-1 min-w-0 text-left"
+                    >
+                      {nodeOpen ? (
+                        <ChevronDown className="w-3 h-3 shrink-0 text-slate-400" />
+                      ) : (
+                        <ChevronRight className="w-3 h-3 shrink-0 text-slate-400" />
+                      )}
+                      <span aria-hidden="true">{cat.icon}</span>
+                      <span className="truncate font-medium">{cat.label}</span>
+                      <span className="text-[11px] font-mono text-slate-400 ml-1">
+                        ({filteredItems.length})
+                      </span>
+                    </button>
+                    {cat.creatable && (
+                      <button
+                        type="button"
+                        aria-label={`Novo ${cat.label} em ${db.alias}`}
+                        title={`Novo ${cat.label}`}
+                        onClick={() => onCreateObject(db.id, cat.key)}
+                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded text-slate-500 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-200 dark:hover:bg-slate-700 transition-opacity"
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+
+                  {nodeOpen && (
+                    <div className="pl-5 py-0.5 space-y-0.5">
+                      {filteredItems.length === 0 ? (
+                        <div className="px-2 py-1 text-[11px] text-slate-400 italic">
+                          Nenhum item
+                        </div>
+                      ) : (
+                        filteredItems.map((it) => {
+                          const itemKey = `${db.id}:${cat.key}:${it.name}`;
+                          const isKeyboardSelected = activeMatchKey === itemKey;
+                          return (
+                            <button
+                              key={it.name}
+                              ref={(el) => {
+                                if (el) itemRefs.current.set(itemKey, el);
+                                else itemRefs.current.delete(itemKey);
+                              }}
+                              type="button"
+                              onClick={() => openMatchItem(db.id, cat.key, it.name)}
+                              onContextMenu={(e) =>
+                                openPositionedMenu(e, 228, 220, (x, y) => ({
+                                  kind: 'OBJECT',
+                                  x,
+                                  y,
+                                  dbId: db.id,
+                                  category: cat.key,
+                                  objectName: it.name,
+                                }))
+                              }
+                              className={`w-full px-2 py-1 rounded text-left text-[12px] font-mono flex items-center justify-between gap-2 transition-colors ${
+                                isKeyboardSelected
+                                  ? 'bg-blue-100 dark:bg-blue-900/70 text-blue-900 dark:text-blue-100 ring-1 ring-blue-500/60'
+                                  : 'text-slate-700 dark:text-slate-300 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-800 dark:hover:text-blue-200'
+                              }`}
+                            >
+                              <span className="truncate">
+                                {renderHighlightedName(it.name, normFilter)}
+                              </span>
+                              {it.sub && (
+                                <span className="text-[10px] text-slate-400 dark:text-slate-500 shrink-0">
+                                  {it.sub}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {isOpen && !db.connected && (
+          <div className="pl-6 py-1.5 text-[11px] text-slate-400">
+            Desconectado.{' '}
+            <button
+              type="button"
+              onClick={() => onToggleConnect(db.id)}
+              className="text-blue-700 dark:text-blue-400 underline"
+            >
+              Conectar agora
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderFolderNode = (folder: DatabaseFolder, depth = 0): React.ReactNode => {
+    const childFolders = folderTreeStats.childrenByParent.get(folder.id) || [];
+    const directDbs = folderTreeStats.dbsByFolder.get(folder.id) || [];
+    const dbCount = folderTreeStats.dbCountByFolder.get(folder.id) || 0;
+    const hasMatch = folderTreeStats.hasMatchByFolder.get(folder.id) || false;
+
+    if (normFilter && !hasMatch) return null;
+
+    const isOpen = normFilter
+      ? hasMatch
+      : (expandedFolders[folder.id] ?? true);
+    const isDropTarget = dropTargetFolderId === folder.id;
+    const isRenaming = renamingFolderId === folder.id;
+    const folderColorCls = getFolderIconColor(folder.color);
+
+    return (
+      <div key={folder.id} className="space-y-0.5">
+        <div
+          onDragOver={(e) => {
+            if (!draggedDbId) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'move';
+            if (dropTargetFolderId !== folder.id) setDropTargetFolderId(folder.id);
+          }}
+          onDragLeave={(e) => {
+            e.stopPropagation();
+            if (dropTargetFolderId === folder.id) setDropTargetFolderId(null);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const droppedId = e.dataTransfer.getData('text/x-ibforge-db') || draggedDbId;
+            if (droppedId) {
+              onMoveDbToFolder(droppedId, folder.id);
+              setExpandedFolders((prev) => ({ ...prev, [folder.id]: true }));
+            }
+            setDraggedDbId(null);
+            setDropTargetFolderId(null);
+          }}
+          onContextMenu={(e) =>
+            openPositionedMenu(e, 224, 240, (x, y) => ({ kind: 'FOLDER', x, y, folderId: folder.id }))
+          }
+          className={`group flex items-center justify-between px-1.5 py-1 rounded text-xs transition-colors ${
+            isDropTarget
+              ? 'bg-blue-100/90 dark:bg-blue-900/60 ring-1 ring-blue-500 text-blue-900 dark:text-blue-100'
+              : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800/60'
+          }`}
+        >
+          {isRenaming ? (
+            <div className="flex items-center gap-1 flex-1 min-w-0">
+              <FolderOpen className={`w-3.5 h-3.5 shrink-0 ${folderColorCls}`} />
+              <input
+                autoFocus
+                type="text"
+                value={renameFolderDraft}
+                onChange={(e) => setRenameFolderDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitRenameFolder();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setRenamingFolderId(null);
+                  }
+                }}
+                onBlur={commitRenameFolder}
+                aria-label="Renomear pasta"
+                className="flex-1 min-w-0 px-1 py-0.5 text-xs bg-white dark:bg-slate-950 border border-blue-500 rounded text-slate-900 dark:text-slate-100 focus:outline-none"
+              />
+            </div>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => toggleFolder(folder.id)}
+                className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
+              >
+                {isOpen ? (
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+                )}
+                {isOpen ? (
+                  <FolderOpen className={`w-3.5 h-3.5 shrink-0 ${folderColorCls}`} />
+                ) : (
+                  <Folder className={`w-3.5 h-3.5 shrink-0 ${folderColorCls}`} />
+                )}
+                <span className="truncate font-semibold text-[12px]">
+                  {renderHighlightedName(folder.name, normFilter)}
+                </span>
+                <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                  ({dbCount})
+                </span>
+              </button>
+              <div className="flex items-center opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onRegisterDb(folder.id)}
+                  title={`Registrar banco em "${folder.name}"`}
+                  aria-label={`Registrar banco na pasta ${folder.name}`}
+                  className="p-0.5 rounded text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-200 dark:hover:bg-slate-700"
+                >
+                  <Plus className="w-3 h-3" />
+                </button>
+                {depth < 3 && (
+                  <button
+                    type="button"
+                    onClick={() => startCreatingFolder(folder.id)}
+                    title={`Criar subpasta em "${folder.name}"`}
+                    aria-label={`Criar subpasta em ${folder.name}`}
+                    className="p-0.5 rounded text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-slate-200 dark:hover:bg-slate-700"
+                  >
+                    <FolderPlus className="w-3 h-3" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => startRenamingFolder(folder)}
+                  title="Renomear pasta"
+                  aria-label={`Renomear pasta ${folder.name}`}
+                  className="p-0.5 rounded text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-200 dark:hover:bg-slate-700"
+                >
+                  <Pencil className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDeleteFolder(folder.id)}
+                  title="Excluir pasta (os bancos são movidos para fora sem apagar)"
+                  aria-label={`Excluir pasta ${folder.name}`}
+                  className="p-0.5 rounded text-slate-400 hover:text-red-700 dark:hover:text-red-400 hover:bg-slate-200 dark:hover:bg-slate-700"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+
+        {isOpen && (
+          <div className="pl-3 ml-2 border-l border-slate-200/80 dark:border-slate-800 space-y-0.5">
+            {renderInlineFolderCreateRow(folder.id)}
+            {childFolders.map((cf) => renderFolderNode(cf, depth + 1))}
+            {directDbs.map((entry) => renderDatabaseEntry(entry))}
+            {childFolders.length === 0 && directDbs.length === 0 && creatingFolderParent !== folder.id && (
+              <div className="px-2 py-1 text-[11px] text-slate-400 italic">
+                Pasta vazia — arraste um banco ou clique em +
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const rootFolders = folderTreeStats.childrenByParent.get('__ROOT__') || [];
+  const rootDbs = folderTreeStats.dbsByFolder.get('__ROOT__') || [];
+  const draggedDb = draggedDbId ? databases.find((d) => d.id === draggedDbId) : null;
+
   return (
     <aside
       ref={sidebarRef}
@@ -527,20 +1123,31 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
       className="w-64 lg:w-72 shrink-0 h-full flex flex-col bg-slate-50 dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 select-none focus:outline-none"
     >
       {/* Explorer Header */}
-      <div className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-        <span className="font-display text-xs font-semibold text-slate-800 dark:text-slate-200 tracking-tight">
+      <div className="px-2.5 py-2 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-1">
+        <span className="font-display text-xs font-semibold text-slate-800 dark:text-slate-200 tracking-tight truncate">
           Database Explorer
         </span>
-        <button
-          type="button"
-          onClick={onRegisterDb}
-          aria-label="Registrar novo banco de dados"
-          title="Registrar / Criar Banco (.FDB)"
-          className="px-2 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/60 rounded flex items-center gap-1 transition-colors whitespace-nowrap"
-        >
-          <Plus className="w-3 h-3" aria-hidden="true" />
-          Novo Banco
-        </button>
+        <div className="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => startCreatingFolder(null)}
+            aria-label="Criar nova pasta de bancos"
+            title="Nova Pasta de Bancos (Database Folder)"
+            className="p-1 text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/50 rounded transition-colors"
+          >
+            <FolderPlus className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onRegisterDb(undefined)}
+            aria-label="Registrar novo banco de dados"
+            title="Registrar / Criar Banco (.FDB)"
+            className="px-1.5 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/60 rounded flex items-center gap-1 transition-colors whitespace-nowrap"
+          >
+            <Plus className="w-3 h-3" aria-hidden="true" />
+            Novo Banco
+          </button>
+        </div>
       </div>
 
       {/* Filter & System Tables Toggle */}
@@ -607,197 +1214,278 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
       {/* Tree Content */}
       <div
         tabIndex={0}
+        onContextMenu={(e) => {
+          if (e.target === e.currentTarget) {
+            openPositionedMenu(e, 200, 100, (x, y) => ({ kind: 'ROOT', x, y }));
+          }
+        }}
         className="flex-1 overflow-y-auto px-1.5 py-2 space-y-1 focus:outline-none"
       >
-        {dbEntries.map(({ db, categories, totalMatches }) => {
-          const isActive = db.id === activeDbId;
-          const isOpen =
-            (Boolean(normFilter) && db.connected && totalMatches > 0) ||
-            (expandedDbs[db.id] ?? false);
+        {/* Root drop-zone banner when dragging a DB currently inside a folder */}
+        {draggedDb && draggedDb.folderId && (
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'move';
+              if (dropTargetFolderId !== '__ROOT__') setDropTargetFolderId('__ROOT__');
+            }}
+            onDragLeave={() => {
+              if (dropTargetFolderId === '__ROOT__') setDropTargetFolderId(null);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              const droppedId = e.dataTransfer.getData('text/x-ibforge-db') || draggedDbId;
+              if (droppedId) onMoveDbToFolder(droppedId, undefined);
+              setDraggedDbId(null);
+              setDropTargetFolderId(null);
+            }}
+            className={`px-2 py-1.5 rounded border border-dashed text-[11px] text-center transition-colors ${
+              dropTargetFolderId === '__ROOT__'
+                ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-medium'
+                : 'border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            Soltar aqui para mover para a raiz (sem pasta)
+          </div>
+        )}
 
-          return (
-            <div key={db.id} className="space-y-0.5">
-              {/* Database Node */}
-              <div
-                title={`${db.alias} — Ambiente: ${db.environment || 'DESENVOLVIMENTO'} (${db.fbClientPath || 'fbclient.dll padrão'})`}
-                className={`group flex items-center justify-between px-1.5 py-1.5 rounded text-xs transition-colors border-l-2 ${
-                  db.environment === 'PRODUCAO'
-                    ? 'border-l-red-600 dark:border-l-red-500'
-                    : db.environment === 'HOMOLOGACAO'
-                    ? 'border-l-amber-500 dark:border-l-amber-400'
-                    : 'border-l-blue-600 dark:border-l-blue-400'
-                } ${
-                  isActive
-                    ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-900 dark:text-blue-200 font-semibold'
-                    : 'text-slate-800 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800/60 font-medium'
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => toggleDb(db.id)}
-                  className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
-                >
-                  {isOpen ? (
-                    <ChevronDown className="w-3.5 h-3.5 shrink-0 text-slate-400" />
-                  ) : (
-                    <ChevronRight className="w-3.5 h-3.5 shrink-0 text-slate-400" />
-                  )}
-                  <Database
-                    className={`w-3.5 h-3.5 shrink-0 ${
-                      db.connected
-                        ? 'text-blue-700 dark:text-blue-400'
-                        : 'text-slate-400'
-                    }`}
-                  />
-                  <span className="truncate font-mono text-[12px]">{db.alias}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onEditDb(db.id)}
-                  aria-label={`Editar conexão ${db.alias}`}
-                  title="Editar conexão"
-                  className="p-1 rounded text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-200/70 dark:hover:bg-slate-700"
-                >
-                  <Pencil className="w-3 h-3" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onDeleteDb(db.id)}
-                  aria-label={`Remover conexão ${db.alias}`}
-                  title="Remover conexão (não apaga o arquivo)"
-                  className="p-1 rounded text-slate-400 hover:text-red-700 dark:hover:text-red-400 hover:bg-slate-200/70 dark:hover:bg-slate-700"
-                >
-                  <Trash2 className="w-3 h-3" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onToggleConnect(db.id)}
-                  aria-label={db.connected ? `Desconectar ${db.alias}` : `Conectar ${db.alias}`}
-                  title={db.connected ? 'Desconectar' : 'Conectar'}
-                  className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700"
-                >
-                  {db.connected ? <Plug className="w-3 h-3 text-emerald-700 dark:text-emerald-400" /> : <Unplug className="w-3 h-3" />}
-                </button>
-              </div>
+        {/* Inline new root folder input */}
+        {renderInlineFolderCreateRow(null)}
 
-              {/* Object Categories */}
-              {isOpen && db.connected && (
-                <div className="pl-3 space-y-0.5">
-                  {categories.map((cat) => {
-                    const filteredItems = cat.filteredItems;
-                    const nodeKey = `${db.id}:${cat.key}`;
-                    const nodeOpen = normFilter ? filteredItems.length > 0 : expandedNodes[nodeKey] ?? false;
+        {/* Database Folders (IBExpert style) */}
+        {rootFolders.map((folder) => renderFolderNode(folder, 0))}
 
-                    return (
-                      <div key={cat.key}>
-                        <div className="group flex items-center justify-between px-1.5 py-1 rounded text-xs text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/60">
-                          <button
-                            type="button"
-                            onClick={() => toggleNode(nodeKey)}
-                            className="flex items-center gap-1.5 flex-1 min-w-0 text-left"
-                          >
-                            {nodeOpen ? (
-                              <ChevronDown className="w-3 h-3 shrink-0 text-slate-400" />
-                            ) : (
-                              <ChevronRight className="w-3 h-3 shrink-0 text-slate-400" />
-                            )}
-                            <span aria-hidden="true">{cat.icon}</span>
-                            <span className="truncate font-medium">{cat.label}</span>
-                            <span className="text-[11px] font-mono text-slate-400 ml-1">
-                              ({filteredItems.length})
-                            </span>
-                          </button>
-                          {cat.creatable && (
-                            <button
-                              type="button"
-                              aria-label={`Novo ${cat.label} em ${db.alias}`}
-                              title={`Novo ${cat.label}`}
-                              onClick={() => onCreateObject(db.id, cat.key)}
-                              className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded text-slate-500 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-200 dark:hover:bg-slate-700 transition-opacity"
-                            >
-                              <Plus className="w-3 h-3" />
-                            </button>
-                          )}
-                        </div>
-
-                        {nodeOpen && (
-                          <div className="pl-5 py-0.5 space-y-0.5">
-                            {filteredItems.length === 0 ? (
-                              <div className="px-2 py-1 text-[11px] text-slate-400 italic">
-                                Nenhum item
-                              </div>
-                            ) : (
-                              filteredItems.map((it) => {
-                                const itemKey = `${db.id}:${cat.key}:${it.name}`;
-                                const isKeyboardSelected = activeMatchKey === itemKey;
-                                return (
-                                  <button
-                                    key={it.name}
-                                    ref={(el) => {
-                                      if (el) itemRefs.current.set(itemKey, el);
-                                      else itemRefs.current.delete(itemKey);
-                                    }}
-                                    type="button"
-                                    onClick={() => openMatchItem(db.id, cat.key, it.name)}
-                                    onContextMenu={(e) => {
-                                      e.preventDefault();
-                                      const menuW = 228;
-                                      const menuH = 220;
-                                      const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
-                                      const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
-                                      setContextMenu({
-                                        x: Math.max(8, x),
-                                        y: Math.max(8, y),
-                                        dbId: db.id,
-                                        category: cat.key,
-                                        objectName: it.name,
-                                      });
-                                    }}
-                                    className={`w-full px-2 py-1 rounded text-left text-[12px] font-mono flex items-center justify-between gap-2 transition-colors ${
-                                      isKeyboardSelected
-                                        ? 'bg-blue-100 dark:bg-blue-900/70 text-blue-900 dark:text-blue-100 ring-1 ring-blue-500/60'
-                                        : 'text-slate-700 dark:text-slate-300 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-800 dark:hover:text-blue-200'
-                                    }`}
-                                  >
-                                    <span className="truncate">
-                                      {renderHighlightedName(it.name, normFilter)}
-                                    </span>
-                                    {it.sub && (
-                                      <span className="text-[10px] text-slate-400 dark:text-slate-500 shrink-0">
-                                        {it.sub}
-                                      </span>
-                                    )}
-                                  </button>
-                                );
-                              })
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {isOpen && !db.connected && (
-                <div className="pl-6 py-1.5 text-[11px] text-slate-400">
-                  Desconectado.{' '}
-                  <button
-                    type="button"
-                    onClick={() => onToggleConnect(db.id)}
-                    className="text-blue-700 dark:text-blue-400 underline"
-                  >
-                    Conectar agora
-                  </button>
-                </div>
-              )}
-            </div>
-          );
-        })}
+        {/* Root-level databases (not assigned to any folder) */}
+        {rootDbs.map((entry) => renderDatabaseEntry(entry))}
       </div>
 
-      {/* Right-click Context Menu for Explorer Objects */}
-      {contextMenu && (() => {
+      {/* Right-click Context Menus */}
+      {contextMenu?.kind === 'ROOT' && (
+        <div
+          role="menu"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-50 w-52 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md shadow-xl text-xs"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              startCreatingFolder(null);
+              setContextMenu(null);
+            }}
+            className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+          >
+            <FolderPlus className="w-3.5 h-3.5 text-amber-500" />
+            Nova Pasta de Bancos
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onRegisterDb(undefined);
+              setContextMenu(null);
+            }}
+            className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+          >
+            <Plus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+            Registrar Novo Banco
+          </button>
+        </div>
+      )}
+
+      {contextMenu?.kind === 'FOLDER' && (() => {
+        const folder = folders.find((f) => f.id === contextMenu.folderId);
+        if (!folder) return null;
+        return (
+          <div
+            role="menu"
+            style={{ left: contextMenu.x, top: contextMenu.y }}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-50 w-56 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md shadow-xl text-xs"
+          >
+            <div className="px-3 py-1.5 border-b border-slate-100 dark:border-slate-800 text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate flex items-center gap-1.5">
+              <Folder className={`w-3.5 h-3.5 shrink-0 ${getFolderIconColor(folder.color)}`} />
+              <span className="truncate">{folder.name}</span>
+            </div>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onRegisterDb(folder.id);
+                setContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+            >
+              <Plus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+              Novo Banco nesta pasta
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                startCreatingFolder(folder.id);
+                setContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+            >
+              <FolderPlus className="w-3.5 h-3.5 text-amber-500" />
+              Nova Subpasta
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                startRenamingFolder(folder);
+                setContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+            >
+              <Pencil className="w-3.5 h-3.5 text-slate-400" />
+              Renomear pasta
+            </button>
+            <div className="px-3 py-1.5 border-y border-slate-100 dark:border-slate-800 my-1">
+              <div className="text-[10px] text-slate-400 mb-1.5">Cor da pasta</div>
+              <div className="flex items-center gap-2">
+                {FOLDER_COLOR_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    title={opt.label}
+                    aria-label={`Cor ${opt.label}`}
+                    onClick={() => {
+                      onChangeFolderColor(folder.id, opt.id);
+                      setContextMenu(null);
+                    }}
+                    className={`w-4 h-4 rounded-full ${opt.dotCls} transition-transform hover:scale-110 ${
+                      (folder.color || 'amber') === opt.id
+                        ? 'ring-2 ring-offset-2 ring-blue-600 dark:ring-offset-slate-900'
+                        : ''
+                    }`}
+                  />
+                ))}
+              </div>
+            </div>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onDeleteFolder(folder.id);
+                setContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 text-left text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center gap-2"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Excluir pasta (manter bancos)
+            </button>
+          </div>
+        );
+      })()}
+
+      {contextMenu?.kind === 'DB' && (() => {
+        const db = databases.find((d) => d.id === contextMenu.dbId);
+        if (!db) return null;
+        return (
+          <div
+            role="menu"
+            style={{ left: contextMenu.x, top: contextMenu.y }}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-50 w-60 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md shadow-xl text-xs"
+          >
+            <div className="px-3 py-1.5 border-b border-slate-100 dark:border-slate-800 font-mono text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate">
+              {db.alias}
+            </div>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onToggleConnect(db.id);
+                setContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+            >
+              {db.connected ? (
+                <Unplug className="w-3.5 h-3.5 text-slate-400" />
+              ) : (
+                <Plug className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+              )}
+              {db.connected ? 'Desconectar' : 'Conectar'}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onEditDb(db.id);
+                setContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+            >
+              <Pencil className="w-3.5 h-3.5 text-slate-400" />
+              Editar conexão
+            </button>
+
+            <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+            <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400 flex items-center gap-1.5">
+              <FolderInput className="w-3 h-3" />
+              Mover para pasta
+            </div>
+            <div className="max-h-36 overflow-y-auto">
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onMoveDbToFolder(db.id, undefined);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1 text-left text-slate-700 dark:text-slate-300 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center justify-between gap-2"
+              >
+                <span className="truncate italic">Raiz (sem pasta)</span>
+                {!db.folderId && <Check className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0" />}
+              </button>
+              {sortedFolders.map((f) => {
+                const crumb = formatFolderBreadcrumb(f.id, folders) || f.name;
+                return (
+                  <button
+                    key={f.id}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onMoveDbToFolder(db.id, f.id);
+                      setExpandedFolders((prev) => ({ ...prev, [f.id]: true }));
+                      setContextMenu(null);
+                    }}
+                    className="w-full px-3 py-1 text-left text-slate-700 dark:text-slate-300 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center justify-between gap-2"
+                  >
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <Folder className={`w-3 h-3 shrink-0 ${getFolderIconColor(f.color)}`} />
+                      <span className="truncate">{crumb}</span>
+                    </span>
+                    {db.folderId === f.id && (
+                      <Check className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onDeleteDb(db.id);
+                setContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 text-left text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center gap-2"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Remover conexão
+            </button>
+          </div>
+        );
+      })()}
+
+      {contextMenu?.kind === 'OBJECT' && (() => {
         const ctxDb = databases.find((d) => d.id === contextMenu.dbId);
         const quoted = quoteSqlIdentifier(contextMenu.objectName);
         const isTabular =

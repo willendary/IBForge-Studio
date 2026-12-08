@@ -7,6 +7,7 @@ import { compareDatabases, compareTableData, buildSyncScript } from './comparer'
 import { IBEBLOCK_TEMPLATES, runIbeBlock } from './ibeblock';
 import { createPsqlDebugSession, createPsqlDebugSessionAsync } from './psqlDebugger';
 import { tokenizeSqlByLine } from './sqlHighlighter';
+import { formatFolderBreadcrumb, normalizeStoredFolders } from './databaseProfile';
 
 test('SELECT with LEFT JOIN, GROUP BY, aggregates, and ORDER BY works accurately', () => {
   const [prod] = createInitialDatabases();
@@ -384,4 +385,20 @@ test('PSQL Debugger handles CASE..END inside SELECT INTO, typed NULLs, unaliased
   assert.equal(lastStep.outputRows[0].O_A, 111.5);
   assert.equal(lastStep.outputRows[0].O_B, 222.75);
   assert.equal(lastStep.outputRows[0].O_FLAG, 'T');
+});
+
+test('Database folders normalize cycles/orphans and build hierarchical breadcrumbs', () => {
+  const normalized = normalizeStoredFolders([
+    { id: 'f1', name: 'Clientes', color: 'amber' },
+    { id: 'f2', name: 'Sul', parentId: 'f1', color: 'blue' },
+    { id: 'f3', name: 'Porto Alegre', parentId: 'f2' },
+    { id: 'f-orphan', name: 'Orfã', parentId: 'inexistente' },
+    { id: 'f-cyc-a', name: 'Ciclo A', parentId: 'f-cyc-b' },
+    { id: 'f-cyc-b', name: 'Ciclo B', parentId: 'f-cyc-a' },
+  ]);
+
+  assert.equal(normalized.length, 6);
+  assert.equal(formatFolderBreadcrumb('f3', normalized), 'Clientes / Sul / Porto Alegre');
+  assert.equal(normalized.find((f) => f.id === 'f-orphan')?.parentId, undefined);
+  assert.equal(normalized.find((f) => f.id === 'f-cyc-a')?.parentId, undefined);
 });

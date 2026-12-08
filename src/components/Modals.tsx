@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { X, Save, Laptop, Terminal, FolderOpen } from 'lucide-react';
-import { FirebirdDatabase } from '../engine/types';
+import { X, Save, Laptop, Terminal, FolderOpen, FolderPlus } from 'lucide-react';
+import { DatabaseFolder, DbEnvironment, FirebirdDatabase } from '../engine/types';
+import { formatFolderBreadcrumb } from '../engine/databaseProfile';
 import { pickDatabaseFile } from '../engine/desktopFirebird';
 import { ObjectCategory } from './DatabaseExplorer';
 import { toHexDump } from '../utils/exportUtils';
@@ -18,10 +19,24 @@ interface RegisterDbModalProps {
   onClose: () => void;
   onCreate: (db: FirebirdDatabase, credentials: FirebirdCredentialsInput) => void;
   initialDb?: FirebirdDatabase;
+  folders?: DatabaseFolder[];
+  defaultFolderId?: string;
+  onCreateFolder?: (name: string) => DatabaseFolder;
 }
 
-export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({ onClose, onCreate, initialDb }) => {
+export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({
+  onClose,
+  onCreate,
+  initialDb,
+  folders = [],
+  defaultFolderId,
+  onCreateFolder,
+}) => {
   const [alias, setAlias] = useState(initialDb?.alias || 'NOVO_SISTEMA.FDB');
+  const [folderId, setFolderId] = useState<string>(initialDb?.folderId ?? defaultFolderId ?? '');
+  const [addingFolder, setAddingFolder] = useState(false);
+  const [newFolderDraft, setNewFolderDraft] = useState('');
+  const [environment, setEnvironment] = useState<DbEnvironment>(initialDb?.environment || 'DESENVOLVIMENTO');
   const [server, setServer] = useState(initialDb?.server || 'localhost');
   const [port, setPort] = useState(initialDb?.port || 3050);
   const [filePath, setFilePath] = useState(initialDb?.filePath || 'C:\\Firebird\\Dados\\NOVO_SISTEMA.FDB');
@@ -42,6 +57,8 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({ onClose, onCre
       ...(initialDb || {} as FirebirdDatabase),
       id: initialDb?.id || `db-${Date.now()}`,
       alias: cleanAlias,
+      folderId: folderId || undefined,
+      environment,
       server: server.trim() || 'localhost',
       port,
       filePath: filePath.trim() || `C:\\Firebird\\Dados\\${cleanAlias}`,
@@ -96,6 +113,87 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({ onClose, onCre
           <div className="col-span-2">
             <label className="block text-slate-600 dark:text-slate-400 mb-1">Alias do Banco</label>
             <input required value={alias} onChange={(e) => setAlias(e.target.value)} className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950" />
+          </div>
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label className="text-slate-600 dark:text-slate-400">Pasta (Database Folder)</label>
+              {onCreateFolder && !addingFolder && (
+                <button
+                  type="button"
+                  onClick={() => setAddingFolder(true)}
+                  className="text-[11px] text-amber-600 dark:text-amber-400 hover:underline flex items-center gap-0.5"
+                >
+                  <FolderPlus className="w-3 h-3" />
+                  Nova pasta
+                </button>
+              )}
+            </div>
+            {addingFolder && onCreateFolder ? (
+              <div className="flex items-center gap-1">
+                <input
+                  autoFocus
+                  value={newFolderDraft}
+                  onChange={(e) => setNewFolderDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      const trimmed = newFolderDraft.trim();
+                      if (trimmed) {
+                        const created = onCreateFolder(trimmed);
+                        setFolderId(created.id);
+                      }
+                      setNewFolderDraft('');
+                      setAddingFolder(false);
+                    } else if (e.key === 'Escape') {
+                      setAddingFolder(false);
+                      setNewFolderDraft('');
+                    }
+                  }}
+                  placeholder="Ex.: Clientes"
+                  className="flex-1 min-w-0 px-2 py-1.5 border border-blue-500 rounded bg-white dark:bg-slate-950"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const trimmed = newFolderDraft.trim();
+                    if (trimmed) {
+                      const created = onCreateFolder(trimmed);
+                      setFolderId(created.id);
+                    }
+                    setNewFolderDraft('');
+                    setAddingFolder(false);
+                  }}
+                  className="px-2 py-1.5 rounded bg-blue-700 text-white font-semibold"
+                >
+                  OK
+                </button>
+              </div>
+            ) : (
+              <select
+                value={folderId}
+                onChange={(e) => setFolderId(e.target.value)}
+                className="w-full px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
+              >
+                <option value="">Raiz (sem pasta)</option>
+                {folders.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {formatFolderBreadcrumb(f.id, folders) || f.name}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+          <div>
+            <label className="block text-slate-600 dark:text-slate-400 mb-1">Ambiente</label>
+            <select
+              value={environment}
+              onChange={(e) => setEnvironment(e.target.value as DbEnvironment)}
+              className="w-full px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
+            >
+              <option value="DESENVOLVIMENTO">Desenvolvimento</option>
+              <option value="HOMOLOGACAO">Homologação</option>
+              <option value="PRODUCAO">Produção</option>
+            </select>
           </div>
           <div>
             <label className="block text-slate-600 dark:text-slate-400 mb-1">Servidor</label>

@@ -1297,7 +1297,16 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
 
   return (
     <div className="p-6 text-xs text-slate-500">
-      Objeto <span className="font-mono">{objectName}</span> não encontrado em {db.alias}.
+      {!db.connected ? (
+        <>
+          Banco <span className="font-mono font-semibold">{db.alias}</span> está desconectado. Conecte o banco no Database Explorer para carregar{' '}
+          <span className="font-mono">{objectName}</span>.
+        </>
+      ) : (
+        <>
+          Objeto <span className="font-mono">{objectName}</span> não encontrado em {db.alias}.
+        </>
+      )}
     </div>
   );
 };

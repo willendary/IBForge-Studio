@@ -17,6 +17,8 @@ import {
   RotateCw,
 } from 'lucide-react';
 import {
+  DatabaseFolder,
+  DatabaseFolderColor,
   FirebirdDatabase,
   IsolationLevel,
   MetadataVersionEntry,
@@ -47,6 +49,7 @@ import {
   isPlaceholderDatabase,
   mergeMetadataIntoDatabase,
   normalizeStoredDatabases,
+  normalizeStoredFolders,
   quoteSqlIdentifier,
 } from './engine/databaseProfile';
 import {
@@ -189,6 +192,19 @@ export default function App() {
     return [createEmptyDatabaseProfile()];
   });
 
+  const [databaseFolders, setDatabaseFolders] = useState<DatabaseFolder[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return normalizeStoredFolders(parsed.databaseFolders);
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+
   const [activeDbId, setActiveDbId] = useState<string>(() => databases[0]?.id || '');
 
   const [initialTabBundle] = useState(() =>
@@ -216,6 +232,7 @@ export default function App() {
 
   // Modals & Auto-Updater state
   const [showRegisterDb, setShowRegisterDb] = useState(false);
+  const [registerDbFolderId, setRegisterDbFolderId] = useState<string | undefined>(undefined);
   const [editingDb, setEditingDb] = useState<FirebirdDatabase | null>(null);
   const [connectTarget, setConnectTarget] = useState<FirebirdDatabase | null>(null);
   const [connectError, setConnectError] = useState<string | null>(null);
@@ -358,6 +375,9 @@ export default function App() {
           setActiveDbId((current) =>
             normalized.some((db) => db.id === current) ? current : normalized[0]?.id || ''
           );
+          if (Array.isArray(data.databaseFolders)) {
+            setDatabaseFolders(normalizeStoredFolders(data.databaseFolders));
+          }
           if (Array.isArray(data.sqlHistory)) setSqlHistory(data.sqlHistory);
         }
       })
@@ -371,11 +391,13 @@ export default function App() {
 
   // Persist changes to localStorage and Express backend
   useEffect(() => {
+    const payload = {
+      databases,
+      databaseFolders,
+      sqlHistory: sqlHistory.slice(0, 60),
+    };
     try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({ databases, sqlHistory: sqlHistory.slice(0, 60) })
-      );
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // quota ignore
     }
@@ -384,13 +406,64 @@ export default function App() {
       fetch('/api/workspace', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ databases, sqlHistory: sqlHistory.slice(0, 60) }),
+        body: JSON.stringify(payload),
       }).catch(() => {
         // ignore network errors in offline mode
       });
     }, 500);
     return () => clearTimeout(timer);
-  }, [databases, sqlHistory]);
+  }, [databases, databaseFolders, sqlHistory]);
+
+  const handleCreateFolder = useCallback(
+    (name: string, parentId?: string, color: DatabaseFolderColor = 'amber'): DatabaseFolder => {
+      const created: DatabaseFolder = {
+        id: `folder-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: name.trim(),
+        parentId: parentId || undefined,
+        color,
+      };
+      setDatabaseFolders((prev) => [...prev, created]);
+      return created;
+    },
+    []
+  );
+
+  const handleRenameFolder = useCallback((folderId: string, name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    setDatabaseFolders((prev) =>
+      prev.map((f) => (f.id === folderId ? { ...f, name: trimmed } : f))
+    );
+  }, []);
+
+  const handleChangeFolderColor = useCallback((folderId: string, color: DatabaseFolderColor) => {
+    setDatabaseFolders((prev) =>
+      prev.map((f) => (f.id === folderId ? { ...f, color } : f))
+    );
+  }, []);
+
+  const handleDeleteFolder = useCallback(
+    (folderId: string) => {
+      const target = databaseFolders.find((f) => f.id === folderId);
+      if (!target) return;
+      const fallbackParent = target.parentId;
+      setDatabaseFolders((prev) =>
+        prev
+          .filter((f) => f.id !== folderId)
+          .map((f) => (f.parentId === folderId ? { ...f, parentId: fallbackParent } : f))
+      );
+      setDatabases((prev) =>
+        prev.map((db) => (db.folderId === folderId ? { ...db, folderId: fallbackParent } : db))
+      );
+    },
+    [databaseFolders]
+  );
+
+  const handleMoveDbToFolder = useCallback((dbId: string, folderId?: string) => {
+    setDatabases((prev) =>
+      prev.map((db) => (db.id === dbId ? { ...db, folderId: folderId || undefined } : db))
+    );
+  }, []);
 
   // Keep the workspace renderable after the user removes the last saved connection.
   const activeDb = databases.find((d) => d.id === activeDbId) || databases[0] || createEmptyDatabaseProfile();
@@ -1250,6 +1323,7 @@ export default function App() {
         {/* Left Sidebar: Database Explorer */}
         <DatabaseExplorer
           databases={databases}
+          folders={databaseFolders}
           activeDbId={activeDb.id}
           onSelectDb={setActiveDbId}
           onToggleConnect={(dbId) => {
@@ -1262,8 +1336,19 @@ export default function App() {
           onRunQuickSql={(dbId, sql, autoRun) => openNewSqlTab(dbId, sql, Boolean(autoRun))}
           onNotify={(msg) => setUpdateBannerMsg(msg)}
           onCreateObject={(dbId, category) => setCreateObjModal({ dbId, category })}
-          onRegisterDb={() => { setEditingDb(null); setShowRegisterDb(true); }}
-          onEditDb={(dbId) => { const db = databases.find((item) => item.id === dbId); if (db) { setEditingDb(db); setShowRegisterDb(true); } }}
+          onRegisterDb={(folderId) => {
+            setEditingDb(null);
+            setRegisterDbFolderId(folderId);
+            setShowRegisterDb(true);
+          }}
+          onEditDb={(dbId) => {
+            const db = databases.find((item) => item.id === dbId);
+            if (db) {
+              setEditingDb(db);
+              setRegisterDbFolderId(db.folderId);
+              setShowRegisterDb(true);
+            }
+          }}
           onDeleteDb={(dbId) => {
             const target = databases.find((item) => item.id === dbId);
             if (!target || !window.confirm(`Remover a conexão "${target.alias}" do IBForge? O arquivo do banco não será apagado.`)) return;
@@ -1287,6 +1372,13 @@ export default function App() {
             setTxMap((prev) => { const next = { ...prev }; delete next[dbId]; return next; });
             if (activeDbId === dbId) setActiveDbId(remaining[0]?.id || '');
           }}
+          onCreateFolder={(name, parentId, color) => {
+            handleCreateFolder(name, parentId, color);
+          }}
+          onRenameFolder={handleRenameFolder}
+          onChangeFolderColor={handleChangeFolderColor}
+          onDeleteFolder={handleDeleteFolder}
+          onMoveDbToFolder={handleMoveDbToFolder}
         />
 
         {/* Center MDI Tabbed Workspace */}
@@ -1619,18 +1711,52 @@ export default function App() {
       {showRegisterDb && (
         <RegisterDbModal
           initialDb={editingDb || undefined}
-          onClose={() => { setShowRegisterDb(false); setEditingDb(null); }}
+          folders={databaseFolders}
+          defaultFolderId={registerDbFolderId}
+          onCreateFolder={(name) => handleCreateFolder(name)}
+          onClose={() => {
+            setShowRegisterDb(false);
+            setEditingDb(null);
+            setRegisterDbFolderId(undefined);
+          }}
           onCreate={(savedDb, credentials) => {
             const wasEditing = editingDb;
             if (wasEditing) {
-              void desktopDisconnect(wasEditing.id);
-              const cleared = clearDatabaseMetadata(savedDb);
-              setDatabases((prev) =>
-                prev.map((db) => (db.id === wasEditing.id ? cleared : db))
-              );
-              setShowRegisterDb(false);
-              setEditingDb(null);
-              if (credentials.password) void connectProfile(cleared, credentials);
+              const connectionChanged =
+                wasEditing.server !== savedDb.server ||
+                wasEditing.port !== savedDb.port ||
+                wasEditing.filePath !== savedDb.filePath ||
+                wasEditing.charset !== savedDb.charset ||
+                wasEditing.username !== savedDb.username ||
+                wasEditing.role !== savedDb.role ||
+                Boolean(credentials.password);
+              if (connectionChanged) {
+                void desktopDisconnect(wasEditing.id);
+                const cleared = clearDatabaseMetadata(savedDb);
+                setDatabases((prev) =>
+                  prev.map((db) => (db.id === wasEditing.id ? cleared : db))
+                );
+                setShowRegisterDb(false);
+                setEditingDb(null);
+                setRegisterDbFolderId(undefined);
+                if (credentials.password) void connectProfile(cleared, credentials);
+              } else {
+                setDatabases((prev) =>
+                  prev.map((db) =>
+                    db.id === wasEditing.id
+                      ? {
+                          ...db,
+                          alias: savedDb.alias,
+                          folderId: savedDb.folderId,
+                          environment: savedDb.environment,
+                        }
+                      : db
+                  )
+                );
+                setShowRegisterDb(false);
+                setEditingDb(null);
+                setRegisterDbFolderId(undefined);
+              }
               return;
             }
             setDatabases((prev) => [
@@ -1640,6 +1766,7 @@ export default function App() {
             setActiveDbId(savedDb.id);
             setShowRegisterDb(false);
             setEditingDb(null);
+            setRegisterDbFolderId(undefined);
             if (credentials.password) {
               void connectProfile(savedDb, credentials);
             } else {

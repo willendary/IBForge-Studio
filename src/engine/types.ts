@@ -151,6 +151,15 @@ export interface DiagramPosition {
 
 export type DbEnvironment = 'PRODUCAO' | 'HOMOLOGACAO' | 'DESENVOLVIMENTO';
 
+export type DatabaseFolderColor = 'amber' | 'blue' | 'emerald' | 'red' | 'violet' | 'slate';
+
+export interface DatabaseFolder {
+  id: string;
+  name: string;
+  parentId?: string;
+  color?: DatabaseFolderColor;
+}
+
 export interface SshTunnelConfig {
   enabled: boolean;
   host: string;
@@ -186,6 +195,7 @@ export interface ScheduledTask {
 export interface FirebirdDatabase {
   id: string;
   alias: string;
+  folderId?: string;
   environment?: DbEnvironment;
   server: string;
   port: number;

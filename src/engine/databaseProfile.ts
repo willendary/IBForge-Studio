@@ -2,7 +2,7 @@ import {
   DesktopMetadataSnapshot,
   FirebirdConnectionInfo,
 } from './desktopFirebird';
-import { FirebirdDatabase } from './types';
+import { DatabaseFolder, DatabaseFolderColor, FirebirdDatabase } from './types';
 
 export const EMPTY_DB_ID = 'db-empty';
 
@@ -52,6 +52,66 @@ export function createEmptyDatabaseProfile(): FirebirdDatabase {
 
 export function isPlaceholderDatabase(db: FirebirdDatabase): boolean {
   return db.id === EMPTY_DB_ID;
+}
+
+export function normalizeStoredFolders(input: unknown): DatabaseFolder[] {
+  if (!Array.isArray(input)) return [];
+  const validColors = new Set<DatabaseFolderColor>(['amber', 'blue', 'emerald', 'red', 'violet', 'slate']);
+  const seen = new Set<string>();
+  const cleaned: DatabaseFolder[] = [];
+  for (const item of input) {
+    if (!item || typeof item !== 'object') continue;
+    const raw = item as Partial<DatabaseFolder>;
+    if (typeof raw.id !== 'string' || !raw.id.trim()) continue;
+    if (typeof raw.name !== 'string' || !raw.name.trim()) continue;
+    if (seen.has(raw.id)) continue;
+    seen.add(raw.id);
+    cleaned.push({
+      id: raw.id.trim(),
+      name: raw.name.trim(),
+      parentId:
+        typeof raw.parentId === 'string' && raw.parentId.trim() && raw.parentId !== raw.id
+          ? raw.parentId.trim()
+          : undefined,
+      color: raw.color && validColors.has(raw.color) ? raw.color : 'amber',
+    });
+  }
+  const byId = new Map(cleaned.map((f) => [f.id, f]));
+  // Break any dangling parentIds or cycles safely
+  return cleaned.map((folder) => {
+    let parentId = folder.parentId;
+    if (parentId && !byId.has(parentId)) {
+      parentId = undefined;
+    } else if (parentId) {
+      const visited = new Set<string>([folder.id]);
+      let cur: string | undefined = parentId;
+      while (cur) {
+        if (visited.has(cur)) {
+          parentId = undefined;
+          break;
+        }
+        visited.add(cur);
+        cur = byId.get(cur)?.parentId;
+      }
+    }
+    return { ...folder, parentId };
+  });
+}
+
+export function formatFolderBreadcrumb(folderId: string | undefined, folders: DatabaseFolder[]): string {
+  if (!folderId) return '';
+  const byId = new Map(folders.map((f) => [f.id, f]));
+  const parts: string[] = [];
+  const visited = new Set<string>();
+  let cur: string | undefined = folderId;
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    const f = byId.get(cur);
+    if (!f) break;
+    parts.unshift(f.name);
+    cur = f.parentId;
+  }
+  return parts.join(' / ');
 }
 
 export function normalizeStoredDatabases(input: unknown): FirebirdDatabase[] {

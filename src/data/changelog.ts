@@ -17,6 +17,31 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.6.0',
+    date: '2026-12-08',
+    headline: 'Database Folders (Pastas de Bancos estilo IBExpert) com subpastas, cores e arrastar e soltar',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Pastas de Bancos (Database Folders) com suporte a subpastas no Database Explorer',
+        description:
+          'Organize suas conexões Firebird por cliente, projeto ou ambiente usando pastas e subpastas hierárquicas, com botão dedicado no topo do Explorer, cores personalizáveis e persistência automática.',
+      },
+      {
+        kind: 'feature',
+        title: 'Arrastar e soltar (Drag & Drop) e menu de contexto para mover bancos entre pastas',
+        description:
+          'Arraste qualquer banco diretamente para uma pasta (ou de volta para a raiz), ou clique com o botão direito para mover, renomear, criar subpastas e registrar bancos já dentro da pasta desejada.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Seleção de Pasta e Ambiente no cadastro/edição de conexões sem perder a conexão ativa',
+        description:
+          'O modal de registro/edição agora permite escolher ou criar uma pasta e definir o ambiente (Desenvolvimento, Homologação, Produção); alterar apenas alias, pasta ou ambiente preserva a conexão aberta.',
+      },
+    ],
+  },
+  {
     version: '1.5.1',
     date: '2026-12-08',
     headline: 'Correção crítica no Depurador PSQL para SELECT com CASE...END, IN AUTONOMOUS TRANSACTION e WHEN ANY DO',
