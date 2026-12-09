@@ -1,6 +1,6 @@
 import type { DesktopFirebirdBridge } from './desktopFirebird';
 
-export const APP_VERSION = '1.8.2';
+export const APP_VERSION = '1.9.0';
 export const DEFAULT_GITHUB_REPO = 'willendary/IBForge-Studio';
 export const UPDATER_CONFIG_KEY = 'ibforge_updater_config_v1';
 
@@ -95,6 +95,10 @@ export interface DesktopDialogBridge {
     ok: boolean;
     canceled?: boolean;
     filePath?: string;
+    error?: string;
+  }>;
+  revealInExplorer?: (targetPath: string) => Promise<{
+    ok: boolean;
     error?: string;
   }>;
 }

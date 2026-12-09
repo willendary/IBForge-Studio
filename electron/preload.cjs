@@ -9,6 +9,8 @@ contextBridge.exposeInMainWorld('ibforgeDesktop', {
   firebird: {
     connect: (dbId, profile, credentials) =>
       ipcRenderer.invoke('ibforge:db-connect', { id: dbId, profile, credentials }),
+    testConnection: (profile, credentials) =>
+      ipcRenderer.invoke('ibforge:db-test', { profile, credentials }),
     disconnect: (dbId) => ipcRenderer.invoke('ibforge:db-disconnect', dbId),
     query: (dbId, sql, autoCommit) =>
       ipcRenderer.invoke('ibforge:db-query', { id: dbId, sql, autoCommit }),
@@ -21,6 +23,7 @@ contextBridge.exposeInMainWorld('ibforgeDesktop', {
   },
   dialog: {
     pickDatabaseFile: (defaultPath) => ipcRenderer.invoke('ibforge:pick-db-file', defaultPath),
+    revealInExplorer: (targetPath) => ipcRenderer.invoke('ibforge:reveal-in-explorer', targetPath),
   },
   credentials: {
     save: (dbId, username, password, role) =>

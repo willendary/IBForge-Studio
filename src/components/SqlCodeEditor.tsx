@@ -1,6 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Copy } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  KeyRound,
+  Replace,
+  Search,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { getSqlTokenClass, SqlToken, tokenizeSqlByLine } from '../engine/sqlHighlighter';
+import {
+  CompletionKind,
+  getSqlCompletions,
+  SqlCompletionItem,
+  SqlCompletionResult,
+} from '../engine/sqlAutocomplete';
+import { FirebirdDatabase } from '../engine/types';
 
 export interface DebugVariableMeta {
   value: unknown;
@@ -24,6 +41,80 @@ interface SqlCodeEditorProps {
   onToggleBreakpoint?: (lineNumber: number) => void;
   suggestions?: string[];
   debugVariables?: Record<string, DebugVariableMeta>;
+  database?: FirebirdDatabase | null;
+  autocompleteVariables?: { name: string; dataType?: string; kind?: string }[];
+  triggerTableName?: string;
+}
+
+interface AutocompletePopupState {
+  result: SqlCompletionResult;
+  x: number;
+  y: number;
+  above: boolean;
+  selectedIndex: number;
+}
+
+const COMPLETION_KIND_BADGE: Record<CompletionKind, { tag: string; cls: string }> = {
+  COLUMN: {
+    tag: 'COL',
+    cls: 'bg-sky-100 text-sky-800 dark:bg-sky-900/60 dark:text-sky-300',
+  },
+  TABLE: {
+    tag: 'TAB',
+    cls: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-300',
+  },
+  VIEW: {
+    tag: 'VIEW',
+    cls: 'bg-teal-100 text-teal-800 dark:bg-teal-900/60 dark:text-teal-300',
+  },
+  PROCEDURE: {
+    tag: 'PROC',
+    cls: 'bg-violet-100 text-violet-800 dark:bg-violet-900/60 dark:text-violet-300',
+  },
+  FUNCTION: {
+    tag: 'FN',
+    cls: 'bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-300',
+  },
+  GENERATOR: {
+    tag: 'GEN',
+    cls: 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900/60 dark:text-indigo-300',
+  },
+  DOMAIN: {
+    tag: 'DOM',
+    cls: 'bg-cyan-100 text-cyan-800 dark:bg-cyan-900/60 dark:text-cyan-300',
+  },
+  EXCEPTION: {
+    tag: 'EXC',
+    cls: 'bg-red-100 text-red-800 dark:bg-red-900/60 dark:text-red-300',
+  },
+  VARIABLE: {
+    tag: 'VAR',
+    cls: 'bg-rose-100 text-rose-800 dark:bg-rose-900/60 dark:text-rose-300',
+  },
+  KEYWORD: {
+    tag: 'SQL',
+    cls: 'bg-slate-200/80 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
+  },
+};
+
+function findAllMatches(
+  text: string,
+  query: string,
+  caseSensitive: boolean
+): { start: number; end: number }[] {
+  if (!query) return [];
+  const haystack = caseSensitive ? text : text.toLowerCase();
+  const needle = caseSensitive ? query : query.toLowerCase();
+  const matches: { start: number; end: number }[] = [];
+  let pos = 0;
+  while (pos <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx === -1) break;
+    matches.push({ start: idx, end: idx + needle.length });
+    pos = idx + Math.max(1, needle.length);
+    if (matches.length >= 2000) break;
+  }
+  return matches;
 }
 
 interface HoverTipState {
@@ -119,14 +210,196 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
   onToggleBreakpoint,
   suggestions,
   debugVariables,
+  database,
+  autocompleteVariables,
+  triggerTableName,
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const preRef = useRef<HTMLPreElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
   const activeLineRef = useRef<HTMLDivElement>(null);
+  const charMeasureRef = useRef<HTMLSpanElement>(null);
+  const acItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const findInputRef = useRef<HTMLInputElement>(null);
   const closeTipTimerRef = useRef<number | null>(null);
   const [hoverTip, setHoverTip] = useState<HoverTipState | null>(null);
   const [copiedTip, setCopiedTip] = useState(false);
+
+  // Floating IntelliSense autocomplete state
+  const [acPopup, setAcPopup] = useState<AutocompletePopupState | null>(null);
+
+  // Built-in Find & Replace (Ctrl+F / Ctrl+H)
+  const [findOpen, setFindOpen] = useState(false);
+  const [replaceOpen, setReplaceOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [replaceQuery, setReplaceQuery] = useState('');
+  const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  const [activeFindIdx, setActiveFindIdx] = useState(0);
+
+  const findMatches = useMemo(
+    () => (findOpen && findQuery ? findAllMatches(value, findQuery, findCaseSensitive) : []),
+    [findOpen, findQuery, value, findCaseSensitive]
+  );
+
+  useEffect(() => {
+    if (activeFindIdx >= findMatches.length && findMatches.length > 0) {
+      setActiveFindIdx(0);
+    }
+  }, [activeFindIdx, findMatches.length]);
+
+  useEffect(() => {
+    if (!acPopup) return;
+    const itemEl = acItemRefs.current[acPopup.selectedIndex];
+    itemEl?.scrollIntoView({ block: 'nearest' });
+  }, [acPopup]);
+
+  const computeCaretPopupPosition = useCallback((text: string, pos: number) => {
+    const ta = textareaRef.current;
+    if (!ta) return { x: 80, y: 120, above: false };
+    const taRect = ta.getBoundingClientRect();
+    const before = text.slice(0, pos);
+    const lines = before.split('\n');
+    const lineIdx = lines.length - 1;
+    const colExpanded = lines[lineIdx].replace(/\t/g, '  ').length;
+    const measuredTen = charMeasureRef.current?.getBoundingClientRect().width;
+    const charW = measuredTen && measuredTen > 20 ? measuredTen / 10 : 7.82;
+    const lineH = 24;
+    const padLeft = 14;
+    const padTop = 10;
+    const popupW = 352;
+    const popupMaxH = 256;
+
+    const rawX = taRect.left + padLeft + colExpanded * charW - ta.scrollLeft;
+    const clampedX = Math.max(12, Math.min(rawX, window.innerWidth - popupW - 12));
+    const belowY = taRect.top + padTop + (lineIdx + 1) * lineH - ta.scrollTop + 2;
+    const fitsBelow = belowY + popupMaxH <= window.innerHeight - 10;
+    const above = !fitsBelow && belowY - lineH > 220;
+    const y = above ? Math.max(12, belowY - lineH - 4) : Math.min(belowY, window.innerHeight - 60);
+    return { x: clampedX, y, above };
+  }, []);
+
+  const triggerAutocomplete = useCallback(
+    (text: string, caretPos: number, manual: boolean) => {
+      if (readOnly || !onChange) {
+        setAcPopup(null);
+        return;
+      }
+      const res = getSqlCompletions(text, caretPos, database, {
+        manual,
+        extraVariables: autocompleteVariables,
+        triggerTableName,
+      });
+      if (!res || res.items.length === 0) {
+        setAcPopup(null);
+        return;
+      }
+      const coords = computeCaretPopupPosition(text, caretPos);
+      setAcPopup({
+        result: res,
+        x: coords.x,
+        y: coords.y,
+        above: coords.above,
+        selectedIndex: 0,
+      });
+    },
+    [readOnly, onChange, database, autocompleteVariables, triggerTableName, computeCaretPopupPosition]
+  );
+
+  const acceptCompletion = useCallback(
+    (item: SqlCompletionItem) => {
+      if (!acPopup || !onChange || readOnly) return;
+      const { replaceStart, replaceEnd } = acPopup.result;
+      const next = value.slice(0, replaceStart) + item.insertText + value.slice(replaceEnd);
+      const nextCaret = replaceStart + item.insertText.length;
+      onChange(next);
+      setAcPopup(null);
+      requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (!ta) return;
+        ta.focus();
+        ta.selectionStart = ta.selectionEnd = nextCaret;
+        onSelectionChange?.({ start: nextCaret, end: nextCaret });
+      });
+    },
+    [acPopup, onChange, readOnly, value, onSelectionChange]
+  );
+
+  const focusFindMatch = useCallback(
+    (matchIndex: number, list = findMatches) => {
+      const ta = textareaRef.current;
+      if (!ta || list.length === 0) return;
+      const wrapped = ((matchIndex % list.length) + list.length) % list.length;
+      const target = list[wrapped];
+      setActiveFindIdx(wrapped);
+      const lineIdx = value.slice(0, target.start).split('\n').length - 1;
+      const desiredScroll = Math.max(0, lineIdx * 24 - ta.clientHeight / 2 + 24);
+      ta.scrollTop = desiredScroll;
+      syncScrollPositions();
+      ta.setSelectionRange(target.start, target.end);
+      onSelectionChange?.({ start: target.start, end: target.end });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [findMatches, value, onSelectionChange]
+  );
+
+  const openFindBar = useCallback(
+    (withReplace: boolean) => {
+      setAcPopup(null);
+      const ta = textareaRef.current;
+      if (ta) {
+        const s = ta.selectionStart ?? 0;
+        const e = ta.selectionEnd ?? 0;
+        if (e > s) {
+          const selected = value.slice(s, e);
+          if (!selected.includes('\n') && selected.length <= 120) {
+            setFindQuery(selected);
+            setActiveFindIdx(0);
+          }
+        }
+      }
+      setFindOpen(true);
+      setReplaceOpen(withReplace && !readOnly);
+      requestAnimationFrame(() => {
+        findInputRef.current?.focus();
+        findInputRef.current?.select();
+      });
+    },
+    [value, readOnly]
+  );
+
+  const handleReplaceCurrent = useCallback(() => {
+    if (readOnly || !onChange || findMatches.length === 0) return;
+    const target = findMatches[Math.min(activeFindIdx, findMatches.length - 1)];
+    if (!target) return;
+    const next = value.slice(0, target.start) + replaceQuery + value.slice(target.end);
+    onChange(next);
+    const nextMatches = findAllMatches(next, findQuery, findCaseSensitive);
+    if (nextMatches.length > 0) {
+      const nextIdx = nextMatches.findIndex((m) => m.start >= target.start + replaceQuery.length);
+      const chosen = nextIdx >= 0 ? nextIdx : 0;
+      setActiveFindIdx(chosen);
+      requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        const m = nextMatches[chosen];
+        if (ta && m) {
+          ta.setSelectionRange(m.start, m.end);
+        }
+      });
+    }
+  }, [readOnly, onChange, findMatches, activeFindIdx, value, replaceQuery, findQuery, findCaseSensitive]);
+
+  const handleReplaceAll = useCallback(() => {
+    if (readOnly || !onChange || findMatches.length === 0) return;
+    let out = '';
+    let last = 0;
+    for (const m of findMatches) {
+      out += value.slice(last, m.start) + replaceQuery;
+      last = m.end;
+    }
+    out += value.slice(last);
+    onChange(out);
+    setActiveFindIdx(0);
+  }, [readOnly, onChange, findMatches, value, replaceQuery]);
 
   const tokenizedLines = useMemo(() => tokenizeSqlByLine(value), [value]);
   const isDebugView = Boolean(readOnly && (onToggleBreakpoint || activeLine !== undefined));
@@ -215,9 +488,90 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
   );
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // Ctrl+F / Ctrl+H: Built-in Find & Replace
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      e.stopPropagation();
+      openFindBar(false);
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'h' && !readOnly) {
+      e.preventDefault();
+      e.stopPropagation();
+      openFindBar(true);
+      return;
+    }
+
+    // Ctrl+Space: Manual IntelliSense Autocomplete trigger
+    if ((e.ctrlKey || e.metaKey) && (e.code === 'Space' || e.key === ' ') && !readOnly) {
+      e.preventDefault();
+      e.stopPropagation();
+      const el = e.currentTarget;
+      triggerAutocomplete(value, el.selectionStart ?? value.length, true);
+      return;
+    }
+
+    // Keyboard navigation while Autocomplete popup is open
+    if (acPopup && acPopup.result.items.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setAcPopup((prev) =>
+          prev
+            ? {
+                ...prev,
+                selectedIndex: (prev.selectedIndex + 1) % prev.result.items.length,
+              }
+            : null
+        );
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setAcPopup((prev) =>
+          prev
+            ? {
+                ...prev,
+                selectedIndex:
+                  (prev.selectedIndex - 1 + prev.result.items.length) % prev.result.items.length,
+              }
+            : null
+        );
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        const chosen = acPopup.result.items[acPopup.selectedIndex] || acPopup.result.items[0];
+        if (chosen) acceptCompletion(chosen);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setAcPopup(null);
+        return;
+      }
+      if (
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight' ||
+        e.key === 'Home' ||
+        e.key === 'End' ||
+        e.key === 'PageUp' ||
+        e.key === 'PageDown'
+      ) {
+        setAcPopup(null);
+      }
+    }
+
+    if (e.key === 'Escape' && findOpen) {
+      e.preventDefault();
+      setFindOpen(false);
+      return;
+    }
+
     if ((e.key === 'F9' || ((e.ctrlKey || e.metaKey) && e.key === 'Enter')) && onExecuteShortcut) {
       e.preventDefault();
       e.stopPropagation();
+      setAcPopup(null);
       const el = e.currentTarget;
       const sel = { start: el.selectionStart ?? 0, end: el.selectionEnd ?? 0 };
       onSelectionChange?.(sel);
@@ -443,6 +797,139 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
 
   return (
     <div className="flex flex-col h-full min-h-0 border border-slate-200 dark:border-slate-800 rounded-md overflow-hidden bg-white dark:bg-slate-950">
+      {/* Compact Find & Replace Toolbar (Ctrl+F / Ctrl+H) */}
+      {findOpen && (
+        <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 bg-slate-100 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-xs shrink-0">
+          <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          <input
+            ref={findInputRef}
+            type="text"
+            value={findQuery}
+            onChange={(e) => {
+              const q = e.target.value;
+              setFindQuery(q);
+              const nextMatches = findAllMatches(value, q, findCaseSensitive);
+              if (nextMatches.length > 0) {
+                focusFindMatch(0, nextMatches);
+              } else {
+                setActiveFindIdx(0);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                focusFindMatch(activeFindIdx + (e.shiftKey ? -1 : 1));
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                setFindOpen(false);
+                textareaRef.current?.focus();
+              }
+            }}
+            placeholder="Localizar no SQL..."
+            className="w-44 sm:w-52 px-2 py-1 font-mono text-[11px] bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-blue-500"
+          />
+          <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 min-w-[44px] text-center">
+            {findQuery ? (findMatches.length > 0 ? `${activeFindIdx + 1}/${findMatches.length}` : '0') : '—'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setFindCaseSensitive((prev) => !prev)}
+            title="Diferenciar maiúsculas/minúsculas"
+            className={`px-1.5 py-0.5 font-mono text-[11px] rounded border ${
+              findCaseSensitive
+                ? 'bg-blue-100 dark:bg-blue-900/60 border-blue-400 text-blue-800 dark:text-blue-200 font-semibold'
+                : 'border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+            }`}
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            disabled={findMatches.length === 0}
+            onClick={() => focusFindMatch(activeFindIdx - 1)}
+            title="Ocorrência anterior (Shift+Enter)"
+            className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 disabled:opacity-40"
+          >
+            <ChevronUp className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={findMatches.length === 0}
+            onClick={() => focusFindMatch(activeFindIdx + 1)}
+            title="Próxima ocorrência (Enter)"
+            className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 disabled:opacity-40"
+          >
+            <ChevronDown className="w-3.5 h-3.5" />
+          </button>
+
+          {!readOnly && (
+            <button
+              type="button"
+              onClick={() => setReplaceOpen((prev) => !prev)}
+              title="Alternar substituir (Ctrl+H)"
+              className={`px-1.5 py-0.5 text-[11px] rounded border flex items-center gap-1 ${
+                replaceOpen
+                  ? 'bg-blue-100 dark:bg-blue-900/60 border-blue-400 text-blue-800 dark:text-blue-200'
+                  : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-slate-900'
+              }`}
+            >
+              <Replace className="w-3 h-3" />
+              Substituir
+            </button>
+          )}
+
+          {replaceOpen && !readOnly && (
+            <>
+              <input
+                type="text"
+                value={replaceQuery}
+                onChange={(e) => setReplaceQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleReplaceCurrent();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setFindOpen(false);
+                    textareaRef.current?.focus();
+                  }
+                }}
+                placeholder="Substituir por..."
+                className="w-40 px-2 py-1 font-mono text-[11px] bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+              <button
+                type="button"
+                disabled={findMatches.length === 0}
+                onClick={handleReplaceCurrent}
+                className="px-2 py-1 text-[11px] font-medium rounded bg-blue-700 hover:bg-blue-800 text-white disabled:opacity-40"
+              >
+                Trocar
+              </button>
+              <button
+                type="button"
+                disabled={findMatches.length === 0}
+                onClick={handleReplaceAll}
+                className="px-2 py-1 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-200/70 dark:hover:bg-slate-700 disabled:opacity-40"
+              >
+                Tudo ({findMatches.length})
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setFindOpen(false);
+              textareaRef.current?.focus();
+            }}
+            aria-label="Fechar busca"
+            className="ml-auto p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       <div className="relative flex flex-1 min-h-0 overflow-hidden" style={{ minHeight }}>
         {/* Line Numbers / Breakpoint Gutter */}
         <div
@@ -481,6 +968,14 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
 
         {/* Syntax Highlighted Underlay + Synchronized Transparent Textarea */}
         <div className="relative flex-1 min-w-0 h-full overflow-hidden">
+          <span
+            ref={charMeasureRef}
+            aria-hidden="true"
+            className="pointer-events-none invisible absolute top-0 left-0 font-mono text-[13px] leading-6 whitespace-pre"
+            style={{ fontVariantLigatures: 'none' }}
+          >
+            MMMMMMMMMM
+          </span>
           <pre
             ref={preRef}
             aria-hidden="true"
@@ -519,15 +1014,25 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
             ref={textareaRef}
             value={value}
             onChange={(e) => {
-              onChange?.(e.target.value);
+              const nextVal = e.target.value;
+              const nextPos = e.currentTarget.selectionStart ?? nextVal.length;
+              onChange?.(nextVal);
               reportSelection(e.currentTarget);
+              triggerAutocomplete(nextVal, nextPos, false);
             }}
-            onScroll={syncScrollPositions}
+            onScroll={() => {
+              syncScrollPositions();
+              setAcPopup(null);
+            }}
             onKeyDown={handleKeyDown}
             onSelect={(e) => reportSelection(e.currentTarget)}
             onKeyUp={(e) => reportSelection(e.currentTarget)}
             onMouseUp={(e) => reportSelection(e.currentTarget)}
-            onClick={(e) => reportSelection(e.currentTarget)}
+            onClick={(e) => {
+              reportSelection(e.currentTarget);
+              setAcPopup(null);
+            }}
+            onBlur={() => setAcPopup(null)}
             readOnly={readOnly}
             spellCheck={false}
             autoCapitalize="off"
@@ -541,20 +1046,113 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
         </div>
       </div>
 
+      {/* Floating IntelliSense Autocomplete Popup */}
+      {acPopup && acPopup.result.items.length > 0 && !readOnly && (
+        <div
+          role="listbox"
+          aria-label="Sugestões de código SQL"
+          style={{
+            position: 'fixed',
+            left: acPopup.x,
+            top: acPopup.y,
+            transform: acPopup.above ? 'translateY(-100%)' : undefined,
+            zIndex: 60,
+          }}
+          className="w-[352px] max-w-[calc(100vw-24px)] rounded-lg border border-slate-300 dark:border-slate-700 bg-white/98 dark:bg-slate-900/98 shadow-2xl backdrop-blur-xs overflow-hidden text-xs"
+        >
+          <div className="px-2.5 py-1 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-[10px]">
+            <span className="font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1 truncate">
+              <Sparkles className="w-3 h-3 text-blue-600 dark:text-sky-400 shrink-0" />
+              {acPopup.result.qualifier
+                ? `Colunas de ${acPopup.result.qualifier}`
+                : acPopup.result.context === 'TABLE'
+                  ? 'Tabelas & Views'
+                  : acPopup.result.context === 'PROCEDURE'
+                    ? 'Procedures'
+                    : 'Sugestões Firebird SQL'}
+            </span>
+            <span className="text-slate-400 font-mono shrink-0">Tab/Enter · Esc</span>
+          </div>
+          <div className="max-h-[220px] overflow-y-auto py-1">
+            {acPopup.result.items.map((item, idx) => {
+              const badge = COMPLETION_KIND_BADGE[item.kind];
+              const isSelected = idx === acPopup.selectedIndex;
+              return (
+                <button
+                  key={`${item.kind}:${item.label}:${idx}`}
+                  ref={(el) => {
+                    acItemRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  onMouseEnter={() =>
+                    setAcPopup((prev) => (prev ? { ...prev, selectedIndex: idx } : null))
+                  }
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    acceptCompletion(item);
+                  }}
+                  className={`w-full px-2.5 py-1 text-left flex items-center justify-between gap-2 transition-colors ${
+                    isSelected
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    <span
+                      className={`px-1 py-0.5 rounded font-mono text-[9px] font-bold shrink-0 ${
+                        isSelected ? 'bg-white/20 text-white' : badge.cls
+                      }`}
+                    >
+                      {badge.tag}
+                    </span>
+                    <span className="font-mono text-[12px] font-medium truncate">
+                      {item.label}
+                    </span>
+                    {item.isPrimaryKey && (
+                      <KeyRound
+                        className={`w-3 h-3 shrink-0 ${
+                          isSelected ? 'text-amber-200' : 'text-amber-500'
+                        }`}
+                      />
+                    )}
+                  </span>
+                  {item.detail && (
+                    <span
+                      className={`font-mono text-[10px] truncate max-w-[145px] shrink-0 ${
+                        isSelected ? 'text-blue-100' : 'text-slate-400 dark:text-slate-500'
+                      }`}
+                    >
+                      {item.detail}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Optional Quick Autocomplete Token Bar */}
       {suggestions && suggestions.length > 0 && !readOnly && (
-        <div className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-50 dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 overflow-x-auto text-xs">
-          <span className="text-slate-500 dark:text-slate-400 shrink-0 mr-1">Inserir:</span>
-          {suggestions.slice(0, 12).map((tok) => (
-            <button
-              key={tok}
-              type="button"
-              onClick={() => insertSuggestion(tok)}
-              className="px-2 py-0.5 rounded font-mono text-[11px] text-slate-700 dark:text-slate-300 hover:bg-slate-200/80 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
-            >
-              {tok}
-            </button>
-          ))}
+        <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-50 dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 text-xs">
+          <div className="flex items-center gap-1.5 overflow-x-auto min-w-0">
+            <span className="text-slate-500 dark:text-slate-400 shrink-0 mr-1">Inserir:</span>
+            {suggestions.slice(0, 12).map((tok) => (
+              <button
+                key={tok}
+                type="button"
+                onClick={() => insertSuggestion(tok)}
+                className="px-2 py-0.5 rounded font-mono text-[11px] text-slate-700 dark:text-slate-300 hover:bg-slate-200/80 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                {tok}
+              </button>
+            ))}
+          </div>
+          <span className="hidden lg:inline font-mono text-[10px] text-slate-400 shrink-0">
+            Ctrl+Espaço sugestões · Ctrl+F buscar
+          </span>
         </div>
       )}
     </div>

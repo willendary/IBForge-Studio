@@ -41,11 +41,15 @@ import {
   emptyQueryResult,
   getDesktopFirebird,
   getSavedDatabasePassword,
+  revealDatabaseInExplorer,
   saveDatabasePassword,
 } from './engine/desktopFirebird';
 import {
+  buildDropObjectDdl,
   clearDatabaseMetadata,
   createEmptyDatabaseProfile,
+  describeRdbDependentType,
+  getObjectCategoryLabel,
   isPlaceholderDatabase,
   mergeMetadataIntoDatabase,
   normalizeStoredDatabases,
@@ -90,9 +94,11 @@ import {
 import { WHATS_NEW_STORAGE_KEY } from './data/changelog';
 import {
   BlobViewerModal,
+  ConfirmDropObjectModal,
   ConnectDbModal,
   CreateObjectModal,
   DesktopInfoModal,
+  DropDependencyItem,
   FirebirdCredentialsInput,
   PrivacyTelemetryModal,
   RegisterDbModal,
@@ -186,7 +192,13 @@ function nowClock(): string {
 }
 
 export default function App() {
-  const [darkMode, setDarkMode] = useState(false);
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('ibforge_theme_v1') === 'dark';
+    } catch {
+      return false;
+    }
+  });
   const [databases, setDatabases] = useState<FirebirdDatabase[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
@@ -246,6 +258,17 @@ export default function App() {
   const [connectError, setConnectError] = useState<string | null>(null);
   const [connectBusy, setConnectBusy] = useState(false);
   const [connectingDbId, setConnectingDbId] = useState<string | null>(null);
+  const [refreshingDbId, setRefreshingDbId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{
+    dbId: string;
+    category: ObjectCategory;
+    objectName: string;
+    ddl: string;
+  } | null>(null);
+  const [dropDeps, setDropDeps] = useState<DropDependencyItem[]>([]);
+  const [dropLoadingDeps, setDropLoadingDeps] = useState(false);
+  const [dropBusy, setDropBusy] = useState(false);
+  const [dropError, setDropError] = useState<string | null>(null);
   const [showDesktopInfo, setShowDesktopInfo] = useState(false);
   const [showPrivacyTelemetry, setShowPrivacyTelemetry] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
@@ -323,9 +346,14 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [tabs, activeTabId]);
 
-  // Sync theme class on <html>
+  // Sync theme class on <html> and persist preference across restarts
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
+    try {
+      localStorage.setItem('ibforge_theme_v1', darkMode ? 'dark' : 'light');
+    } catch {
+      // ignore storage errors
+    }
   }, [darkMode]);
 
   useEffect(() => {
@@ -836,17 +864,177 @@ export default function App() {
   );
 
   const refreshMetadata = useCallback(
-    async (dbId: string): Promise<boolean> => {
-      const response = await desktopLoadMetadata(dbId);
-      if (response.ok && response.metadata) {
-        applyMetadataSnapshot(dbId, response.metadata);
-        return true;
+    async (dbId: string, notifyOnSuccess = false): Promise<boolean> => {
+      setRefreshingDbId(dbId);
+      try {
+        const response = await desktopLoadMetadata(dbId);
+        if (response.ok && response.metadata) {
+          applyMetadataSnapshot(dbId, response.metadata);
+          if (notifyOnSuccess) {
+            const dbAlias = databases.find((d) => d.id === dbId)?.alias || 'banco';
+            setUpdateBannerMsg(`Metadados de ${dbAlias} atualizados com sucesso.`);
+          }
+          return true;
+        }
+        if (response.error) setUpdateBannerMsg(response.error);
+        return false;
+      } finally {
+        setRefreshingDbId((cur) => (cur === dbId ? null : cur));
       }
-      if (response.error) setUpdateBannerMsg(response.error);
-      return false;
     },
-    [applyMetadataSnapshot]
+    [applyMetadataSnapshot, databases]
   );
+
+  const handleDuplicateDb = useCallback(
+    (dbId: string) => {
+      const source = databases.find((d) => d.id === dbId);
+      if (!source || isPlaceholderDatabase(source)) return;
+      const baseAlias = source.alias.replace(/\s*\(C[ÓO]PIA(?:\s+\d+)?\)$/i, '');
+      let candidate = `${baseAlias} (CÓPIA)`;
+      let n = 2;
+      while (databases.some((d) => d.alias.toUpperCase() === candidate.toUpperCase())) {
+        candidate = `${baseAlias} (CÓPIA ${n++})`;
+      }
+      const cloned: FirebirdDatabase = {
+        ...clearDatabaseMetadata(source),
+        id: `db-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        alias: candidate,
+        createdAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+      };
+      setDatabases((prev) => [...prev.filter((d) => !isPlaceholderDatabase(d)), cloned]);
+      setActiveDbId(cloned.id);
+      setUpdateBannerMsg(`Conexão duplicada como "${cloned.alias}".`);
+      trackTelemetryEvent('feature_used', { feature: 'duplicate_db' });
+    },
+    [databases]
+  );
+
+  const handleRevealDbFolder = useCallback(
+    async (dbId: string) => {
+      const target = databases.find((d) => d.id === dbId);
+      if (!target || !target.filePath) return;
+      const res = await revealDatabaseInExplorer(target.filePath);
+      if (!res.ok && res.error) {
+        setUpdateBannerMsg(res.error);
+      }
+    },
+    [databases]
+  );
+
+  const handleRequestDropObject = useCallback(
+    async (dbId: string, category: ObjectCategory, objectName: string) => {
+      const db = databases.find((d) => d.id === dbId);
+      if (!db || !db.connected) {
+        setUpdateBannerMsg('Conecte-se ao banco antes de excluir objetos.');
+        return;
+      }
+      const ddl = buildDropObjectDdl(db, category, objectName);
+      if (!ddl) return;
+      setDropTarget({ dbId, category, objectName, ddl });
+      setDropDeps([]);
+      setDropError(null);
+      setDropBusy(false);
+      setDropLoadingDeps(true);
+      try {
+        const escaped = objectName.replace(/'/g, "''").toUpperCase();
+        const depSql = `SELECT FIRST 25 DISTINCT TRIM(RDB$DEPENDENT_NAME) AS DEP_NAME, RDB$DEPENDENT_TYPE AS DEP_TYPE FROM RDB$DEPENDENCIES WHERE UPPER(TRIM(RDB$DEPENDED_ON_NAME)) = '${escaped}' AND UPPER(TRIM(RDB$DEPENDENT_NAME)) <> '${escaped}'`;
+        const res = await desktopQuery(dbId, depSql, true);
+        if (res.success && Array.isArray(res.rows)) {
+          const seen = new Set<string>();
+          const parsed: DropDependencyItem[] = [];
+          for (const row of res.rows) {
+            const name = String(row.DEP_NAME ?? row.dep_name ?? '').trim();
+            if (!name) continue;
+            const type = describeRdbDependentType(row.DEP_TYPE ?? row.dep_type);
+            const key = `${type}:${name}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            parsed.push({ name, type });
+          }
+          setDropDeps(parsed);
+        }
+      } catch {
+        // Non-blocking dependency check
+      } finally {
+        setDropLoadingDeps(false);
+      }
+    },
+    [databases]
+  );
+
+  const handleConfirmDropObject = useCallback(async () => {
+    if (!dropTarget || dropBusy) return;
+    const { dbId, category, objectName, ddl } = dropTarget;
+    const db = databases.find((d) => d.id === dbId);
+    if (!db || !db.connected) {
+      setDropError('Banco desconectado. Reconecte e tente novamente.');
+      return;
+    }
+    setDropBusy(true);
+    setDropError(null);
+    const tx = getTxState(dbId);
+    try {
+      const res = await desktopQuery(dbId, ddl, false);
+      setSqlHistory((prev) => [
+        {
+          id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          databaseAlias: db.alias,
+          sql: ddl,
+          executedAt: nowClock(),
+          durationMs: res.durationMs,
+          rowsAffected: res.rowsAffected,
+          success: res.success,
+          error: res.error,
+        },
+        ...prev.slice(0, 59),
+      ]);
+      pushTrace(
+        db.alias,
+        tx.txId,
+        res.success ? 'STATEMENT_EXECUTE' : 'ERROR',
+        ddl,
+        res.durationMs,
+        res.rowsAffected
+      );
+      if (!res.success) {
+        setDropError(res.error || 'O Firebird rejeitou o comando DROP.');
+        return;
+      }
+      await desktopCommit(dbId);
+      pushTrace(db.alias, tx.txId, 'TRANSACTION_COMMIT', `COMMIT WORK (${ddl})`);
+      // Close any open tabs referencing the dropped object and keep activeTabId valid
+      const targetUpper = objectName.toUpperCase();
+      setTabs((prev) => {
+        const remaining = prev.filter((t) => {
+          if (t.kind === 'TABLE' && t.dbId === dbId && t.tableName.toUpperCase() === targetUpper) {
+            return false;
+          }
+          if (
+            t.kind === 'OBJECT' &&
+            t.dbId === dbId &&
+            t.category === category &&
+            t.objectName.toUpperCase() === targetUpper
+          ) {
+            return false;
+          }
+          return true;
+        });
+        if (remaining.length === 0) return prev;
+        setActiveTabId((cur) => (remaining.some((t) => t.id === cur) ? cur : remaining[0].id));
+        return remaining;
+      });
+      setDropTarget(null);
+      trackTelemetryEvent('feature_used', { feature: 'drop_object' });
+      await refreshMetadata(dbId, false);
+      setUpdateBannerMsg(
+        `${getObjectCategoryLabel(category)} "${objectName}" excluído(a) com sucesso de ${db.alias}.`
+      );
+    } catch (err) {
+      setDropError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDropBusy(false);
+    }
+  }, [dropTarget, dropBusy, databases, getTxState, pushTrace, refreshMetadata]);
 
   const connectProfile = useCallback(
     async (profile: FirebirdDatabase, credentials: FirebirdCredentialsInput): Promise<boolean> => {
@@ -1707,9 +1895,20 @@ export default function App() {
           folders={databaseFolders}
           activeDbId={activeDb.id}
           connectingDbId={connectingDbId}
+          refreshingDbId={refreshingDbId}
           onSelectDb={setActiveDbId}
           onToggleConnect={(dbId) => {
             void handleToggleConnect(dbId);
+          }}
+          onRefreshMetadata={(dbId) => {
+            void refreshMetadata(dbId, true);
+          }}
+          onDuplicateDb={handleDuplicateDb}
+          onRevealDbFolder={(dbId) => {
+            void handleRevealDbFolder(dbId);
+          }}
+          onDropObject={(dbId, category, objectName) => {
+            void handleRequestDropObject(dbId, category, objectName);
           }}
           onOpenObject={handleOpenObject}
           onOpenSystemQuery={(dbId, sysTable) =>
@@ -2203,6 +2402,32 @@ export default function App() {
       {showPrivacyTelemetry && (
         <PrivacyTelemetryModal onClose={() => setShowPrivacyTelemetry(false)} />
       )}
+      {dropTarget && (() => {
+        const targetDb = databases.find((d) => d.id === dropTarget.dbId);
+        if (!targetDb) return null;
+        return (
+          <ConfirmDropObjectModal
+            db={targetDb}
+            category={dropTarget.category}
+            objectName={dropTarget.objectName}
+            ddl={dropTarget.ddl}
+            dependencies={dropDeps}
+            loadingDependencies={dropLoadingDeps}
+            busy={dropBusy}
+            error={dropError}
+            onOpenInSql={(sql) => openNewSqlTab(dropTarget.dbId, sql, false)}
+            onConfirm={() => {
+              void handleConfirmDropObject();
+            }}
+            onClose={() => {
+              if (!dropBusy) {
+                setDropTarget(null);
+                setDropError(null);
+              }
+            }}
+          />
+        );
+      })()}
 
       {showUpdateModal && (
         <UpdateModal

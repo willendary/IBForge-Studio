@@ -17,6 +17,43 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.9.0',
+    date: '2026-12-09',
+    headline: 'Autocomplete inteligente (ao digitar + Ctrl+Espaço), exclusão DROP pelo botão direito, Busca/Substituição (Ctrl+F/H) e ações rápidas no Explorer',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Autocomplete inteligente ao digitar, Ctrl+Espaço e colunas por alias (r.)',
+        description:
+          'Sugestões flutuantes em tempo real no Editor SQL, Script Executive e editores de Procedures, Triggers, Views, Functions e Packages: sugere tabelas/views após FROM/JOIN, colunas reais ao digitar <alias>. (ex.: WHERE r.) com tipo SQL e ícone de PK, NEW./OLD. em Triggers e :variáveis em PSQL — navegável por ↑/↓, Tab/Enter e Esc.',
+      },
+      {
+        kind: 'feature',
+        title: 'Excluir objetos (DROP) pelo botão direito no Database Explorer',
+        description:
+          'Clique com o botão direito em Tabelas, Views, Procedures, Triggers, Generators, Domínios, Exceptions, Funções/UDFs, Packages ou Roles para abrir a confirmação segura com pré-visualização do DDL, checagem ao vivo de dependências em RDB$DEPENDENCIES, trava extra de digitação em bancos de PRODUÇÃO e atualização automática do Explorer.',
+      },
+      {
+        kind: 'feature',
+        title: 'Localizar e Substituir no Editor SQL/PSQL (Ctrl+F e Ctrl+H)',
+        description:
+          'Barra compacta de busca e substituição dentro de qualquer editor de código com contador de ocorrências, opção Aa (diferenciar maiúsculas), navegação Enter/Shift+Enter, Trocar e Substituir Tudo.',
+      },
+      {
+        kind: 'feature',
+        title: 'Ações rápidas no Explorer (F5, Duplicar conexão, Abrir pasta no Windows e Testar conexão)',
+        description:
+          'Pressione F5 (ou clique no ícone girar do banco conectado) para recarregar os metadados sem reconectar; duplique conexões ou abra a pasta do .FDB/.GDB no Windows Explorer pelo botão direito; e teste conexões diretamente no modal de cadastro antes de salvar.',
+      },
+      {
+        kind: 'fix',
+        title: 'Preferência de Tema Claro/Escuro preservada ao reiniciar',
+        description:
+          'O tema selecionado (claro ou escuro) agora fica salvo localmente e é restaurado automaticamente a cada abertura do IBForge Studio.',
+      },
+    ],
+  },
+  {
     version: '1.8.2',
     date: '2026-12-09',
     headline: 'Novo ícone oficial do IBForge Studio com transparência total em todo o aplicativo',

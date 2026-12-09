@@ -76,6 +76,10 @@ export interface DesktopFirebirdBridge {
     profile: FirebirdDatabase,
     credentials: FirebirdCredentials
   ) => Promise<DesktopConnectResponse>;
+  testConnection?: (
+    profile: FirebirdDatabase,
+    credentials: FirebirdCredentials
+  ) => Promise<DesktopConnectResponse>;
   disconnect: (dbId: string) => Promise<{ ok: boolean; error?: string }>;
   query: (dbId: string, sql: string, autoCommit: boolean) => Promise<DesktopQueryResponse>;
   executeScript: (
@@ -266,6 +270,41 @@ export async function getSavedDatabasePassword(dbId: string): Promise<FirebirdCr
     return null;
   } catch {
     return null;
+  }
+}
+
+export async function desktopTestConnection(
+  profile: FirebirdDatabase,
+  credentials: FirebirdCredentials
+): Promise<DesktopConnectResponse> {
+  const bridge = getDesktopFirebird();
+  if (!bridge?.testConnection) {
+    return {
+      ok: false,
+      error: 'O teste real de conexão Firebird está disponível apenas no aplicativo desktop (.exe).',
+    };
+  }
+  try {
+    return await bridge.testConnection(profile, credentials);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function revealDatabaseInExplorer(
+  targetPath: string
+): Promise<{ ok: boolean; error?: string }> {
+  const dlg = typeof window !== 'undefined' ? window.ibforgeDesktop?.dialog : undefined;
+  if (!dlg?.revealInExplorer) {
+    return { ok: false, error: 'Disponível apenas no aplicativo desktop Windows.' };
+  }
+  try {
+    return await dlg.revealInExplorer(targetPath);
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
 

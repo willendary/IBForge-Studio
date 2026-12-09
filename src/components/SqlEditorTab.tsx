@@ -1064,8 +1064,9 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
           onChange={onChangeSql}
           onSelectionChange={setEditorSelection}
           onExecuteShortcut={(sel) => runActiveSql(sel)}
+          database={db}
           ariaLabel="Editor de comando SQL Firebird"
-          placeholder="Digite uma ou mais consultas SQL Firebird e pressione F9 (executa a seleção ou a instrução sob o cursor)..."
+          placeholder="Digite uma ou mais consultas SQL Firebird (Ctrl+Espaço para sugestões, F9 para executar)..."
           suggestions={suggestions}
         />
       </div>

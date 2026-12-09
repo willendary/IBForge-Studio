@@ -118,6 +118,7 @@ export const ScriptExecutiveTab: React.FC<ScriptExecutiveTabProps> = ({
           value={script}
           onChange={setScript}
           onExecuteShortcut={handleRun}
+          database={db}
           ariaLabel="Código SQL do Script Executive"
         />
       </div>

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, nativeImage, safeStorage, dialog } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, nativeImage, safeStorage, dialog, shell } = require('electron');
 const http = require('http');
 const https = require('https');
 const fs = require('fs');
@@ -635,6 +635,22 @@ function registerFirebirdIpc() {
     }
   });
 
+  ipcMain.handle('ibforge:db-test', async (_event, payload) => {
+    const testId = `__test_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    try {
+      const res = await firebirdEngine.connect({
+        ...(payload || {}),
+        id: testId,
+        credentials: { ...((payload && payload.credentials) || {}), createIfMissing: false },
+      });
+      await firebirdEngine.disconnect(testId).catch(() => {});
+      return res;
+    } catch (err) {
+      await firebirdEngine.disconnect(testId).catch(() => {});
+      return errorPayload(err);
+    }
+  });
+
   ipcMain.handle('ibforge:db-disconnect', async (_event, dbId) => {
     try {
       return await firebirdEngine.disconnect(dbId);
@@ -688,6 +704,25 @@ function registerFirebirdIpc() {
       return await firebirdEngine.cancelQuery(dbId);
     } catch (err) {
       return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:reveal-in-explorer', async (_event, targetPath) => {
+    try {
+      const raw = String(targetPath || '').trim();
+      if (!raw) return { ok: false, error: 'Caminho do banco não informado.' };
+      if (fs.existsSync(raw)) {
+        shell.showItemInFolder(raw);
+        return { ok: true };
+      }
+      const parentDir = path.dirname(raw);
+      if (parentDir && fs.existsSync(parentDir)) {
+        const errMsg = await shell.openPath(parentDir);
+        return errMsg ? { ok: false, error: errMsg } : { ok: true };
+      }
+      return { ok: false, error: `Caminho não encontrado neste computador: ${raw}` };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
 

@@ -7,7 +7,11 @@ import { compareDatabases, compareTableData, buildSyncScript } from './comparer'
 import { IBEBLOCK_TEMPLATES, runIbeBlock } from './ibeblock';
 import { createPsqlDebugSession, createPsqlDebugSessionAsync } from './psqlDebugger';
 import { tokenizeSqlByLine } from './sqlHighlighter';
-import { formatFolderBreadcrumb, normalizeStoredFolders } from './databaseProfile';
+import {
+  buildDropObjectDdl,
+  formatFolderBreadcrumb,
+  normalizeStoredFolders,
+} from './databaseProfile';
 import {
   buildAllGridDmlStatements,
   detectEditableGridTarget,
@@ -15,6 +19,7 @@ import {
   toFirebirdSqlLiteral,
 } from './gridEditEngine';
 import { resolveSqlToExecute, splitSqlStatementsWithRanges } from './sqlStatementSplitter';
+import { extractQueryAliases, getSqlCompletions, isCursorInStringOrComment } from './sqlAutocomplete';
 
 test('SELECT with LEFT JOIN, GROUP BY, aggregates, and ORDER BY works accurately', () => {
   const [prod] = createInitialDatabases();
@@ -514,4 +519,88 @@ test('SQL statement splitter resolves explicit selection, cursor statement among
   const afterSemi1 = spans[0].terminatorEnd;
   const semi1Target = resolveSqlToExecute(multiSql, afterSemi1, afterSemi1);
   assert.equal(semi1Target.statementIndex, 0);
+});
+
+test('SQL autocomplete resolves aliases (r.), auto-suggests while typing, honors Ctrl+Space, and ignores strings/comments', () => {
+  const [prod] = createInitialDatabases();
+
+  // 1. Alias resolution after dot (SELECT * FROM CLIENTES c WHERE c.)
+  const aliasSql = 'SELECT * FROM CLIENTES c LEFT JOIN PEDIDOS p ON p.CLIENTE_ID = c.ID WHERE c.';
+  const aliasRes = getSqlCompletions(aliasSql, aliasSql.length, prod);
+  assert.ok(aliasRes);
+  assert.equal(aliasRes.context, 'QUALIFIED');
+  assert.equal(aliasRes.qualifier, 'CLIENTES');
+  assert.ok(aliasRes.items.some((i) => i.label === 'ID' && i.isPrimaryKey));
+  assert.ok(aliasRes.items.some((i) => i.label === 'NOME'));
+  assert.ok(!aliasRes.items.some((i) => i.label === 'VALOR_TOTAL')); // belongs to PEDIDOS, not CLIENTES
+
+  // 2. Prefix filter after dot (p.val)
+  const prefixDotSql = 'SELECT * FROM PEDIDOS p WHERE p.val';
+  const prefixDotRes = getSqlCompletions(prefixDotSql, prefixDotSql.length, prod);
+  assert.ok(prefixDotRes);
+  assert.equal(prefixDotRes.items[0].label, 'VALOR_TOTAL');
+  assert.equal(prefixDotRes.replaceStart, prefixDotSql.length - 3);
+
+  // 3. Table context after FROM (both typing 1 char and manual Ctrl+Space with 0 chars)
+  const fromEmptySql = 'SELECT * FROM ';
+  assert.equal(getSqlCompletions(fromEmptySql, fromEmptySql.length, prod, { manual: false }), null);
+  const fromManualRes = getSqlCompletions(fromEmptySql, fromEmptySql.length, prod, { manual: true });
+  assert.ok(fromManualRes);
+  assert.equal(fromManualRes.context, 'TABLE');
+  assert.ok(fromManualRes.items.some((i) => i.label === 'CLIENTES' && i.kind === 'TABLE'));
+
+  const fromTypingSql = 'SELECT * FROM cl';
+  const fromTypingRes = getSqlCompletions(fromTypingSql, fromTypingSql.length, prod, { manual: false });
+  assert.ok(fromTypingRes);
+  assert.equal(fromTypingRes.items[0].label, 'CLIENTES');
+
+  // 4. Multiple statements isolated: alias 'r' in statement 2 resolves PEDIDOS, not CLIENTES from statement 1
+  const twoStmts = 'SELECT * FROM CLIENTES r;\nSELECT * FROM PEDIDOS r WHERE r.';
+  const stmt2Res = getSqlCompletions(twoStmts, twoStmts.length, prod);
+  assert.ok(stmt2Res);
+  assert.equal(stmt2Res.qualifier, 'PEDIDOS');
+  assert.ok(stmt2Res.items.some((i) => i.label === 'VALOR_TOTAL'));
+
+  // 5. Never triggers inside strings or comments
+  const inStr = "SELECT * FROM CLIENTES c WHERE c.NOME = 'c.";
+  assert.equal(isCursorInStringOrComment(inStr, inStr.length), true);
+  assert.equal(getSqlCompletions(inStr, inStr.length, prod, { manual: true }), null);
+
+  const inComment = 'SELECT * FROM CLIENTES c -- c.';
+  assert.equal(isCursorInStringOrComment(inComment, inComment.length), true);
+  assert.equal(getSqlCompletions(inComment, inComment.length, prod, { manual: true }), null);
+
+  // 6. PSQL variables via :prefix
+  const psqlSql = 'BEGIN\n  V_TOTAL = :v_s';
+  const psqlRes = getSqlCompletions(psqlSql, psqlSql.length, prod, {
+    extraVariables: [{ name: 'V_SUBTOTAL', dataType: 'NUMERIC(15,2)', kind: 'VAR' }],
+  });
+  assert.ok(psqlRes);
+  assert.equal(psqlRes.items[0].label, 'V_SUBTOTAL');
+  assert.equal(psqlRes.items[0].kind, 'VARIABLE');
+
+  // 7. Comma-join aliases
+  const commaMap = extractQueryAliases('SELECT * FROM CLIENTES c, PEDIDOS AS p WHERE c.ID = p.CLIENTE_ID');
+  assert.equal(commaMap.aliases.get('C'), 'CLIENTES');
+  assert.equal(commaMap.aliases.get('P'), 'PEDIDOS');
+});
+
+test('buildDropObjectDdl generates safe Firebird DROP statements for all categories and protects system tables', () => {
+  const [prod] = createInitialDatabases();
+  prod.functions.push(
+    { name: 'FN_PSQL_TEST', kind: 'PSQL', params: [], returnType: 'INTEGER' },
+    { name: 'FN_UDF_TEST', kind: 'UDF', params: [], returnType: 'INTEGER' }
+  );
+  assert.equal(buildDropObjectDdl(prod, 'TABLE', 'RECIBOS'), 'DROP TABLE "RECIBOS";');
+  assert.equal(buildDropObjectDdl(prod, 'VIEW', 'VW_ATIVOS'), 'DROP VIEW "VW_ATIVOS";');
+  assert.equal(buildDropObjectDdl(prod, 'PROCEDURE', 'OBTERTOTAISRECIBO'), 'DROP PROCEDURE "OBTERTOTAISRECIBO";');
+  assert.equal(buildDropObjectDdl(prod, 'TRIGGER', 'TRG_BI'), 'DROP TRIGGER "TRG_BI";');
+  assert.equal(buildDropObjectDdl(prod, 'GENERATOR', 'GEN_ID_1'), 'DROP GENERATOR "GEN_ID_1";');
+  assert.equal(buildDropObjectDdl(prod, 'DOMAIN', 'DM_VALOR'), 'DROP DOMAIN "DM_VALOR";');
+  assert.equal(buildDropObjectDdl(prod, 'EXCEPTION', 'EX_ERRO'), 'DROP EXCEPTION "EX_ERRO";');
+  assert.equal(buildDropObjectDdl(prod, 'FUNCTION', 'FN_PSQL_TEST'), 'DROP FUNCTION "FN_PSQL_TEST";');
+  assert.equal(buildDropObjectDdl(prod, 'FUNCTION', 'FN_UDF_TEST'), 'DROP EXTERNAL FUNCTION "FN_UDF_TEST";');
+  assert.equal(buildDropObjectDdl(prod, 'PACKAGE', 'PKG_FIN'), 'DROP PACKAGE "PKG_FIN";');
+  assert.equal(buildDropObjectDdl(prod, 'ROLE', 'RDB_LEITOR'), 'DROP ROLE "RDB_LEITOR";');
+  assert.equal(buildDropObjectDdl(prod, 'SYSTEM_TABLE', 'RDB$RELATIONS'), null);
 });

@@ -189,3 +189,103 @@ export function mergeMetadataIntoDatabase(
 export function quoteSqlIdentifier(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
+
+export type DroppableObjectCategory =
+  | 'TABLE'
+  | 'VIEW'
+  | 'PROCEDURE'
+  | 'TRIGGER'
+  | 'GENERATOR'
+  | 'DOMAIN'
+  | 'EXCEPTION'
+  | 'FUNCTION'
+  | 'PACKAGE'
+  | 'ROLE';
+
+export function getObjectCategoryLabel(category: string): string {
+  switch (category) {
+    case 'TABLE':
+      return 'Tabela';
+    case 'VIEW':
+      return 'View';
+    case 'PROCEDURE':
+      return 'Procedure';
+    case 'TRIGGER':
+      return 'Trigger';
+    case 'GENERATOR':
+      return 'Generator';
+    case 'DOMAIN':
+      return 'Domínio';
+    case 'EXCEPTION':
+      return 'Exception';
+    case 'FUNCTION':
+      return 'Função';
+    case 'PACKAGE':
+      return 'Package';
+    case 'ROLE':
+      return 'Role';
+    default:
+      return 'Objeto';
+  }
+}
+
+export function buildDropObjectDdl(
+  db: FirebirdDatabase | null | undefined,
+  category: string,
+  objectName: string
+): string | null {
+  const cleanName = objectName.trim();
+  if (!cleanName) return null;
+  const quoted = quoteSqlIdentifier(cleanName);
+  switch (category) {
+    case 'TABLE':
+      return `DROP TABLE ${quoted};`;
+    case 'VIEW':
+      return `DROP VIEW ${quoted};`;
+    case 'PROCEDURE':
+      return `DROP PROCEDURE ${quoted};`;
+    case 'TRIGGER':
+      return `DROP TRIGGER ${quoted};`;
+    case 'GENERATOR':
+      return `DROP GENERATOR ${quoted};`;
+    case 'DOMAIN':
+      return `DROP DOMAIN ${quoted};`;
+    case 'EXCEPTION':
+      return `DROP EXCEPTION ${quoted};`;
+    case 'FUNCTION': {
+      const fn = db?.functions.find((f) => f.name.toUpperCase() === cleanName.toUpperCase());
+      return fn?.kind === 'UDF'
+        ? `DROP EXTERNAL FUNCTION ${quoted};`
+        : `DROP FUNCTION ${quoted};`;
+    }
+    case 'PACKAGE':
+      return `DROP PACKAGE ${quoted};`;
+    case 'ROLE':
+      return `DROP ROLE ${quoted};`;
+    default:
+      return null;
+  }
+}
+
+const RDB_DEP_TYPE_LABELS: Record<number, string> = {
+  0: 'Tabela',
+  1: 'View',
+  2: 'Trigger',
+  3: 'Campo calculado',
+  4: 'Validação',
+  5: 'Procedure',
+  6: 'Índice de expressão',
+  7: 'Exception',
+  8: 'Usuário',
+  9: 'Domínio/Campo',
+  10: 'Índice',
+  14: 'Generator',
+  15: 'Função',
+  18: 'Package Header',
+  19: 'Package Body',
+};
+
+export function describeRdbDependentType(typeCode: unknown): string {
+  const num = Number(typeCode);
+  return RDB_DEP_TYPE_LABELS[num] || 'Objeto';
+}

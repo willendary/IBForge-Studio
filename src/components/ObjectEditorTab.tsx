@@ -441,6 +441,19 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                 <SqlCodeEditor
                   value={procBody}
                   onChange={setProcBody}
+                  database={db}
+                  autocompleteVariables={[
+                    ...proc.params.map((p) => ({
+                      name: p.name,
+                      dataType: p.dataType,
+                      kind: p.direction,
+                    })),
+                    ...Object.entries(extractDeclaredVarTypes(procBody)).map(([name, dataType]) => ({
+                      name,
+                      dataType,
+                      kind: 'VAR',
+                    })),
+                  ]}
                   ariaLabel={`Corpo PSQL da procedure ${proc.name}`}
                 />
               </div>
@@ -870,7 +883,7 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
         </div>
         <div className="flex-1 min-h-0 overflow-auto p-4">
           {viewTab === 'SOURCE' && (
-            <SqlCodeEditor value={viewSql} onChange={setViewSql} ariaLabel={`SQL da view ${view.name}`} />
+            <SqlCodeEditor value={viewSql} onChange={setViewSql} database={db} ariaLabel={`SQL da view ${view.name}`} />
           )}
           {viewTab === 'DATA' && viewData && (
             <div className="border border-slate-200 dark:border-slate-800 rounded-md overflow-auto">
@@ -960,7 +973,20 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
         </div>
         {savedNotice && <div className="text-xs text-emerald-700">{savedNotice}</div>}
         <div className="flex-1 min-h-[240px]">
-          <SqlCodeEditor value={trgBody} onChange={setTrgBody} ariaLabel={`Código da trigger ${trigger.name}`} />
+          <SqlCodeEditor
+            value={trgBody}
+            onChange={setTrgBody}
+            database={db}
+            triggerTableName={trigger.tableName}
+            autocompleteVariables={Object.entries(extractDeclaredVarTypes(trgBody)).map(
+              ([name, dataType]) => ({
+                name,
+                dataType,
+                kind: 'VAR',
+              })
+            )}
+            ariaLabel={`Código da trigger ${trigger.name}`}
+          />
         </div>
         <div className="h-40">
           <SqlCodeEditor value={generateTriggerDDL({ ...trigger, active: trgActive, position: trgPosition, body: trgBody })} readOnly />
@@ -1193,7 +1219,7 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
         {savedNotice && <div className="text-emerald-700">{savedNotice}</div>}
         {fnObj.kind === 'PSQL' ? (
           <div className="flex-1 min-h-[220px]">
-            <SqlCodeEditor value={fnBody} onChange={setFnBody} />
+            <SqlCodeEditor value={fnBody} onChange={setFnBody} database={db} />
           </div>
         ) : null}
         <div className="h-44">
@@ -1253,8 +1279,8 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
         </div>
         <div className="flex-1 min-h-0 p-4">
           {savedNotice && <div className="mb-2 text-xs text-emerald-700">{savedNotice}</div>}
-          {pkgTab === 'HEADER' && <SqlCodeEditor value={pkgHeader} onChange={setPkgHeader} />}
-          {pkgTab === 'BODY' && <SqlCodeEditor value={pkgBody} onChange={setPkgBody} />}
+          {pkgTab === 'HEADER' && <SqlCodeEditor value={pkgHeader} onChange={setPkgHeader} database={db} />}
+          {pkgTab === 'BODY' && <SqlCodeEditor value={pkgBody} onChange={setPkgBody} database={db} />}
           {pkgTab === 'DDL' && (
             <SqlCodeEditor value={generatePackageDDL({ ...pkg, header: pkgHeader, body: pkgBody })} readOnly />
           )}

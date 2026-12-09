@@ -33,11 +33,14 @@ import {
   X,
   Check,
   Loader2,
+  RefreshCw,
+  CopyPlus,
 } from 'lucide-react';
 import { DatabaseFolder, DatabaseFolderColor, FirebirdDatabase } from '../engine/types';
 import {
   compareObjectNames,
   formatFolderBreadcrumb,
+  getObjectCategoryLabel,
   quoteSqlIdentifier,
   sortByObjectName,
 } from '../engine/databaseProfile';
@@ -73,8 +76,13 @@ interface DatabaseExplorerProps {
   folders: DatabaseFolder[];
   activeDbId: string;
   connectingDbId?: string | null;
+  refreshingDbId?: string | null;
   onSelectDb: (dbId: string) => void;
   onToggleConnect: (dbId: string) => void;
+  onRefreshMetadata?: (dbId: string) => void;
+  onDuplicateDb?: (dbId: string) => void;
+  onRevealDbFolder?: (dbId: string) => void;
+  onDropObject?: (dbId: string, category: ObjectCategory, objectName: string) => void;
   onOpenObject: (dbId: string, category: ObjectCategory, objectName: string) => void;
   onOpenSystemQuery: (dbId: string, systemTableName: string) => void;
   onRunQuickSql?: (dbId: string, sql: string, autoRun?: boolean) => void;
@@ -154,8 +162,13 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
   folders,
   activeDbId,
   connectingDbId = null,
+  refreshingDbId = null,
   onSelectDb,
   onToggleConnect,
+  onRefreshMetadata,
+  onDuplicateDb,
+  onRevealDbFolder,
+  onDropObject,
   onOpenObject,
   onOpenSystemQuery,
   onRunQuickSql,
@@ -623,6 +636,17 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
         return;
       }
 
+      // F5 refreshes metadata of the active connected Firebird database (and blocks Electron page reload)
+      if (e.key === 'F5' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
+        const activeTarget = databases.find((d) => d.id === activeDbId && d.connected);
+        if (activeTarget && onRefreshMetadata) {
+          e.preventDefault();
+          onRefreshMetadata(activeTarget.id);
+        }
+        return;
+      }
+
       if (contextMenu) return;
       if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
 
@@ -661,7 +685,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
 
     window.addEventListener('keydown', onWindowKeyDown);
     return () => window.removeEventListener('keydown', onWindowKeyDown);
-  }, [contextMenu, databases, filter, startTypeAheadWithValue]);
+  }, [activeDbId, contextMenu, databases, filter, onRefreshMetadata, startTypeAheadWithValue]);
 
   const handleFilterInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Escape') {
@@ -801,7 +825,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
             setDropTargetFolderId(null);
           }}
           onContextMenu={(e) =>
-            openPositionedMenu(e, 236, 260, (x, y) => ({ kind: 'DB', x, y, dbId: db.id }))
+            openPositionedMenu(e, 248, 340, (x, y) => ({ kind: 'DB', x, y, dbId: db.id }))
           }
           title={`${db.alias} — ${
             isConnecting
@@ -883,6 +907,20 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
               </span>
             )}
           </button>
+          {db.connected && onRefreshMetadata && (
+            <button
+              type="button"
+              disabled={refreshingDbId === db.id}
+              onClick={() => onRefreshMetadata(db.id)}
+              aria-label={`Atualizar metadados de ${db.alias}`}
+              title="Atualizar metadados (F5)"
+              className="p-1 rounded text-emerald-700/75 dark:text-emerald-400/80 hover:text-emerald-900 dark:hover:text-emerald-200 hover:bg-emerald-200/60 dark:hover:bg-emerald-900/50 disabled:opacity-70"
+            >
+              <RefreshCw
+                className={`w-3 h-3 ${refreshingDbId === db.id ? 'animate-spin' : ''}`}
+              />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onEditDb(db.id)}
@@ -991,7 +1029,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                               type="button"
                               onClick={() => openMatchItem(db.id, cat.key, it.name)}
                               onContextMenu={(e) =>
-                                openPositionedMenu(e, 228, 220, (x, y) => ({
+                                openPositionedMenu(e, 236, 276, (x, y) => ({
                                   kind: 'OBJECT',
                                   x,
                                   y,
@@ -1506,6 +1544,23 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
               )}
               {db.connected ? 'Desconectar' : 'Conectar'}
             </button>
+            {db.connected && onRefreshMetadata && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onRefreshMetadata(db.id);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center justify-between gap-2"
+              >
+                <span className="flex items-center gap-2">
+                  <RefreshCw className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  Atualizar metadados
+                </span>
+                <span className="font-mono text-[10px] text-slate-400">F5</span>
+              </button>
+            )}
             <button
               type="button"
               role="menuitem"
@@ -1518,6 +1573,34 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
               <Pencil className="w-3.5 h-3.5 text-slate-400" />
               Editar conexão
             </button>
+            {onDuplicateDb && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onDuplicateDb(db.id);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+              >
+                <CopyPlus className="w-3.5 h-3.5 text-slate-400" />
+                Duplicar conexão
+              </button>
+            )}
+            {onRevealDbFolder && db.filePath && typeof window !== 'undefined' && window.ibforgeDesktop?.dialog?.revealInExplorer && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onRevealDbFolder(db.id);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-amber-500" />
+                Abrir pasta no Windows
+              </button>
+            )}
 
             <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
             <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400 flex items-center gap-1.5">
@@ -1709,6 +1792,26 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                 Copiar DDL
               </button>
             )}
+
+            {onDropObject &&
+              contextMenu.category !== 'SYSTEM_TABLE' &&
+              contextMenu.category !== 'USER' && (
+                <>
+                  <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onDropObject(contextMenu.dbId, contextMenu.category, contextMenu.objectName);
+                      setContextMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center gap-2 font-medium"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Excluir {getObjectCategoryLabel(contextMenu.category)} (DROP)
+                  </button>
+                </>
+              )}
           </div>
         );
       })()}

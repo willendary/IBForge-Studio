@@ -1,8 +1,34 @@
 import React, { useEffect, useState } from 'react';
-import { X, Save, Laptop, Terminal, FolderOpen, FolderPlus, Eye, EyeOff, ShieldCheck, RefreshCw, Loader2 } from 'lucide-react';
+import {
+  X,
+  Save,
+  Laptop,
+  Terminal,
+  FolderOpen,
+  FolderPlus,
+  Eye,
+  EyeOff,
+  ShieldCheck,
+  RefreshCw,
+  Loader2,
+  PlugZap,
+  CheckCircle2,
+  AlertTriangle,
+  Trash2,
+  Copy,
+  Check,
+  FileCode2,
+} from 'lucide-react';
 import { DatabaseFolder, DbEnvironment, FirebirdDatabase } from '../engine/types';
-import { formatFolderBreadcrumb } from '../engine/databaseProfile';
-import { pickDatabaseFile } from '../engine/desktopFirebird';
+import {
+  formatFolderBreadcrumb,
+  getObjectCategoryLabel,
+} from '../engine/databaseProfile';
+import {
+  desktopTestConnection,
+  getSavedDatabasePassword,
+  pickDatabaseFile,
+} from '../engine/desktopFirebird';
 import {
   getTelemetryState,
   resetTelemetryInstallId,
@@ -59,6 +85,83 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({
   const [role, setRole] = useState(initialDb?.role || '');
   const [createIfMissing, setCreateIfMissing] = useState(false);
   const [savePassword, setSavePassword] = useState(true);
+  const [testingConn, setTestingConn] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const handleTestConnection = async () => {
+    setTestingConn(true);
+    setTestResult(null);
+    try {
+      let pwdToUse = password;
+      let userToUse = username.trim().toUpperCase() || 'SYSDBA';
+      let roleToUse = role.trim() || undefined;
+      if (!pwdToUse && initialDb) {
+        const saved = await getSavedDatabasePassword(initialDb.id);
+        if (saved?.password) {
+          pwdToUse = saved.password;
+          userToUse = saved.username || userToUse;
+          roleToUse = saved.role ?? roleToUse;
+        }
+      }
+      if (!pwdToUse) {
+        setTestResult({
+          ok: false,
+          text: 'Informe a senha para testar a conexão.',
+        });
+        return;
+      }
+      const probeProfile: FirebirdDatabase = {
+        ...(initialDb || ({} as FirebirdDatabase)),
+        id: initialDb?.id || 'db-probe',
+        alias: alias.trim().toUpperCase() || 'TESTE',
+        environment,
+        server: server.trim() || 'localhost',
+        port,
+        filePath: filePath.trim(),
+        charset,
+        dialect,
+        pageSize,
+        username: userToUse,
+        role: roleToUse,
+        odsVersion: '',
+        serverVersion: '',
+        connected: false,
+        createdAt: '',
+        sweepInterval: 20000,
+        pageBuffers: 2048,
+        oldestTransaction: 1,
+        oldestActive: 1,
+        nextTransaction: 2,
+        domains: [],
+        tables: [],
+        views: [],
+        procedures: [],
+        triggers: [],
+        generators: [],
+        exceptions: [],
+        functions: [],
+        packages: [],
+        roles: [],
+        users: [],
+        grants: [],
+        diagramPositions: {},
+      };
+      const res = await desktopTestConnection(probeProfile, {
+        username: userToUse,
+        password: pwdToUse,
+        role: roleToUse,
+      });
+      if (res.ok) {
+        const ver = res.info?.serverVersion || 'Firebird conectado';
+        const ods = res.info?.odsVersion ? ` · ODS ${res.info.odsVersion}` : '';
+        setTestResult({ ok: true, text: `Conexão OK! ${ver}${ods}` });
+      } else {
+        setTestResult({ ok: false, text: res.error || 'Falha ao conectar no banco informado.' });
+      }
+    } finally {
+      setTestingConn(false);
+    }
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -323,14 +426,50 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({
             />
             Criar o banco se o arquivo ainda não existir
           </label>
+          {testResult && (
+            <div
+              role="status"
+              className={`col-span-2 p-2.5 rounded border flex items-start gap-2 text-[11px] ${
+                testResult.ok
+                  ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                  : 'bg-red-50 dark:bg-red-950/35 border-red-200 dark:border-red-800 text-red-800 dark:text-red-200'
+              }`}
+            >
+              {testResult.ok ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+              )}
+              <span className="break-words">{testResult.text}</span>
+            </div>
+          )}
         </div>
-        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2">
-          <button type="button" onClick={onClose} className="px-3 py-1.5 border border-slate-200 dark:border-slate-700 rounded">
-            Cancelar
-          </button>
-          <button type="submit" className="px-4 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded">
-            {initialDb ? 'Salvar alterações' : 'Registrar conexão'}
-          </button>
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+          <div>
+            {typeof window !== 'undefined' && window.ibforgeDesktop?.firebird?.testConnection && (
+              <button
+                type="button"
+                disabled={testingConn}
+                onClick={() => void handleTestConnection()}
+                className="px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-medium flex items-center gap-1.5 disabled:opacity-60"
+              >
+                {testingConn ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                ) : (
+                  <PlugZap className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                )}
+                {testingConn ? 'Testando...' : 'Testar conexão'}
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={onClose} className="px-3 py-1.5 border border-slate-200 dark:border-slate-700 rounded">
+              Cancelar
+            </button>
+            <button type="submit" className="px-4 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded">
+              {initialDb ? 'Salvar alterações' : 'Registrar conexão'}
+            </button>
+          </div>
         </div>
       </form>
     </div>
@@ -900,6 +1039,217 @@ export const PrivacyTelemetryModal: React.FC<{ onClose: () => void }> = ({ onClo
             className="px-4 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded"
           >
             Fechar
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// --- 6. CONFIRM DROP DATABASE OBJECT MODAL ---
+export interface DropDependencyItem {
+  name: string;
+  type: string;
+}
+
+interface ConfirmDropObjectModalProps {
+  db: FirebirdDatabase;
+  category: ObjectCategory;
+  objectName: string;
+  ddl: string;
+  dependencies: DropDependencyItem[];
+  loadingDependencies: boolean;
+  busy: boolean;
+  error: string | null;
+  onOpenInSql: (sql: string) => void;
+  onConfirm: () => void;
+  onClose: () => void;
+}
+
+export const ConfirmDropObjectModal: React.FC<ConfirmDropObjectModalProps> = ({
+  db,
+  category,
+  objectName,
+  ddl,
+  dependencies,
+  loadingDependencies,
+  busy,
+  error,
+  onOpenInSql,
+  onConfirm,
+  onClose,
+}) => {
+  const [confirmName, setConfirmName] = useState('');
+  const [copied, setCopied] = useState(false);
+
+  const label = getObjectCategoryLabel(category);
+  const isProd = db.environment === 'PRODUCAO';
+  const nameMatches =
+    !isProd || confirmName.trim().toUpperCase() === objectName.trim().toUpperCase();
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(ddl);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // ignore
+    }
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Excluir ${label} ${objectName}`}
+      className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4"
+    >
+      <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-2xl overflow-hidden text-xs">
+        <div className="px-4 py-3 bg-red-50/80 dark:bg-red-950/40 border-b border-red-200 dark:border-red-900/70 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Trash2 className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+            <div className="min-w-0">
+              <h2 className="font-display font-bold text-sm text-red-900 dark:text-red-200 truncate">
+                Excluir {label}: <span className="font-mono">{objectName}</span>
+              </h2>
+              <p className="font-mono text-[11px] text-red-700/80 dark:text-red-300/80 truncate">
+                {db.alias} · Ambiente: {db.environment || 'DESENVOLVIMENTO'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onClose}
+            aria-label="Fechar confirmação de exclusão"
+            className="p-1 text-red-400 hover:text-red-700 dark:hover:text-red-200 disabled:opacity-50"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-4 space-y-3.5 text-slate-700 dark:text-slate-300">
+          <p className="leading-relaxed">
+            Esta ação executará o comando DDL abaixo com <strong>COMMIT imediato</strong> no Firebird e removerá definitivamente{' '}
+            <strong className="font-mono">{objectName}</strong>
+            {category === 'TABLE' ? ' (incluindo todos os registros armazenados na tabela)' : ''}.
+          </p>
+
+          {/* Exact DDL preview */}
+          <div className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 overflow-hidden">
+            <div className="px-2.5 py-1.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-[11px]">
+              <span className="font-semibold text-slate-500">Comando DDL que será executado</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleCopy()}
+                  className="px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1 text-[10px]"
+                >
+                  {copied ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                  {copied ? 'Copiado' : 'Copiar'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenInSql(ddl);
+                    onClose();
+                  }}
+                  className="px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1 text-[10px]"
+                >
+                  <FileCode2 className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                  Abrir no Editor
+                </button>
+              </div>
+            </div>
+            <pre className="p-2.5 font-mono text-[12px] text-red-700 dark:text-red-300 overflow-x-auto m-0">
+              {ddl}
+            </pre>
+          </div>
+
+          {/* Dependencies check */}
+          <div className="rounded border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-2.5 space-y-1.5">
+            <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+              {loadingDependencies ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                  Verificando dependências em RDB$DEPENDENCIES...
+                </>
+              ) : dependencies.length === 0 ? (
+                <>
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  Nenhuma dependência registrada em RDB$DEPENDENCIES.
+                </>
+              ) : (
+                <>
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
+                  Atenção: {dependencies.length} objeto(s) dependem de {objectName}
+                </>
+              )}
+            </div>
+            {!loadingDependencies && dependencies.length > 0 && (
+              <>
+                <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                  O Firebird provavelmente impedirá a exclusão enquanto estes objetos referenciarem este item:
+                </p>
+                <div className="max-h-24 overflow-y-auto flex flex-wrap gap-1 pt-0.5">
+                  {dependencies.map((dep, idx) => (
+                    <span
+                      key={`${dep.type}:${dep.name}:${idx}`}
+                      className="px-1.5 py-0.5 rounded bg-amber-100/90 dark:bg-amber-900/40 text-amber-900 dark:text-amber-200 font-mono text-[10px]"
+                    >
+                      {dep.type}: {dep.name}
+                    </span>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Extra guard for PRODUCTION databases */}
+          {isProd && (
+            <div className="p-2.5 rounded border border-red-300 dark:border-red-800 bg-red-50/70 dark:bg-red-950/30 space-y-1.5">
+              <div className="text-[11px] font-semibold text-red-800 dark:text-red-200 flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                Banco marcado como PRODUÇÃO — confirme digitando o nome exato:
+              </div>
+              <input
+                type="text"
+                autoFocus
+                value={confirmName}
+                onChange={(e) => setConfirmName(e.target.value)}
+                placeholder={objectName}
+                className="w-full px-2.5 py-1.5 font-mono text-xs bg-white dark:bg-slate-950 border border-red-300 dark:border-red-700 rounded focus:outline-none focus:ring-1 focus:ring-red-500"
+              />
+            </div>
+          )}
+
+          {error && (
+            <div
+              role="alert"
+              className="p-2.5 rounded border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-200 font-mono text-[11px] whitespace-pre-wrap break-words"
+            >
+              {error}
+            </div>
+          )}
+        </div>
+
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onClose}
+            className="px-3 py-1.5 border border-slate-200 dark:border-slate-700 rounded disabled:opacity-50"
+          >
+            Cancelar
+          </button>
+          <button
+            type="button"
+            disabled={busy || !nameMatches}
+            onClick={onConfirm}
+            className="px-4 py-1.5 font-semibold text-white bg-red-600 hover:bg-red-700 rounded disabled:opacity-50 flex items-center gap-1.5"
+          >
+            {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+            {busy ? 'Excluindo...' : `Excluir ${label}`}
           </button>
         </div>
       </div>
