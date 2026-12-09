@@ -17,6 +17,19 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.8.2',
+    date: '2026-12-09',
+    headline: 'Novo ícone oficial do IBForge Studio com transparência total em todo o aplicativo',
+    items: [
+      {
+        kind: 'improvement',
+        title: 'Identidade visual oficial sem fundo aplicada em todos os pontos',
+        description:
+          'Novo ícone oficial (fênix Firebird sobre bigorna forjada e banco de dados) com recorte transparente limpo aplicado no executável Windows (.ico multi-resolução 16–256px), instalador NSIS, barra de tarefas, Splash Screen, barra superior, "O que há de novo" e favicon.',
+      },
+    ],
+  },
+  {
     version: '1.8.1',
     date: '2026-12-09',
     headline: 'Duplo clique para conectar no banco, indicador de carregamento e destaque visual entre bancos conectados e desconectados',

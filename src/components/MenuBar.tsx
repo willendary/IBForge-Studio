@@ -195,7 +195,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
       <header className="h-10 px-4 flex items-center justify-between gap-6 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
         {/* Zone 1: Brand wordmark */}
         <div className="flex items-center gap-2 whitespace-nowrap shrink-0">
-          <IBForgeLogo size={22} className="shrink-0 drop-shadow-xs" />
+          <IBForgeLogo size={26} className="shrink-0 drop-shadow-xs" />
           <span className="font-display font-bold text-sm tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0">
             IB<span className="text-orange-600 dark:text-orange-400">Forge</span> Studio
           </span>
