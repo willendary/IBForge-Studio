@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X, Save, Laptop, Terminal, FolderOpen, FolderPlus, Eye, EyeOff, ShieldCheck, RefreshCw } from 'lucide-react';
+import { X, Save, Laptop, Terminal, FolderOpen, FolderPlus, Eye, EyeOff, ShieldCheck, RefreshCw, Loader2 } from 'lucide-react';
 import { DatabaseFolder, DbEnvironment, FirebirdDatabase } from '../engine/types';
 import { formatFolderBreadcrumb } from '../engine/databaseProfile';
 import { pickDatabaseFile } from '../engine/desktopFirebird';
@@ -467,8 +467,9 @@ export const ConnectDbModal: React.FC<ConnectDbModalProps> = ({
           <button
             type="submit"
             disabled={busy}
-            className="px-4 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded disabled:opacity-50"
+            className="px-4 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded disabled:opacity-70 flex items-center gap-1.5"
           >
+            {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
             {busy ? 'Conectando...' : 'Conectar'}
           </button>
         </div>

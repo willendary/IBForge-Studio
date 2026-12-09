@@ -32,6 +32,7 @@ import {
   ExternalLink,
   X,
   Check,
+  Loader2,
 } from 'lucide-react';
 import { DatabaseFolder, DatabaseFolderColor, FirebirdDatabase } from '../engine/types';
 import {
@@ -71,6 +72,7 @@ interface DatabaseExplorerProps {
   databases: FirebirdDatabase[];
   folders: DatabaseFolder[];
   activeDbId: string;
+  connectingDbId?: string | null;
   onSelectDb: (dbId: string) => void;
   onToggleConnect: (dbId: string) => void;
   onOpenObject: (dbId: string, category: ObjectCategory, objectName: string) => void;
@@ -151,6 +153,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
   databases,
   folders,
   activeDbId,
+  connectingDbId = null,
   onSelectDb,
   onToggleConnect,
   onOpenObject,
@@ -755,13 +758,37 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
       return null;
     }
     const isActive = db.id === activeDbId;
+    const isConnecting = connectingDbId === db.id;
     const isOpen =
       (Boolean(normFilter) && db.connected && totalMatches > 0) ||
       (expandedDbs[db.id] ?? false);
 
+    const envBorderClass =
+      db.environment === 'PRODUCAO'
+        ? db.connected
+          ? 'border-l-red-600 dark:border-l-red-500'
+          : 'border-l-red-400/50 dark:border-l-red-800/60'
+        : db.environment === 'HOMOLOGACAO'
+          ? db.connected
+            ? 'border-l-amber-500 dark:border-l-amber-400'
+            : 'border-l-amber-400/50 dark:border-l-amber-700/60'
+          : db.connected
+            ? 'border-l-emerald-500 dark:border-l-emerald-400'
+            : 'border-l-slate-300 dark:border-l-slate-700';
+
+    const rowStateClass = isConnecting
+      ? 'bg-blue-50/95 dark:bg-blue-950/55 text-blue-800 dark:text-blue-200 font-semibold ring-1 ring-blue-400/50 dark:ring-blue-600/50'
+      : db.connected
+        ? isActive
+          ? 'bg-emerald-100/90 dark:bg-emerald-950/75 text-emerald-950 dark:text-emerald-100 font-semibold ring-1 ring-emerald-500/50 dark:ring-emerald-500/40'
+          : 'bg-emerald-50/75 dark:bg-emerald-950/35 text-emerald-900 dark:text-emerald-200 hover:bg-emerald-100/80 dark:hover:bg-emerald-950/55 font-semibold'
+        : isActive
+          ? 'bg-slate-200/75 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 font-medium'
+          : 'text-slate-500 dark:text-slate-400 hover:bg-slate-200/50 dark:hover:bg-slate-800/50 hover:text-slate-700 dark:hover:text-slate-200 font-normal';
+
     return (
       <div key={db.id} className="space-y-0.5">
-        {/* Database Node (draggable into folders) */}
+        {/* Database Node (draggable into folders; double-click connects when disconnected) */}
         <div
           draggable
           onDragStart={(e) => {
@@ -776,41 +803,85 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
           onContextMenu={(e) =>
             openPositionedMenu(e, 236, 260, (x, y) => ({ kind: 'DB', x, y, dbId: db.id }))
           }
-          title={`${db.alias} — Ambiente: ${db.environment || 'DESENVOLVIMENTO'} (${db.fbClientPath || 'fbclient.dll padrão'}) · Arraste para mover para uma pasta`}
-          className={`group flex items-center justify-between px-1.5 py-1.5 rounded text-xs transition-colors border-l-2 ${
+          title={`${db.alias} — ${
+            isConnecting
+              ? 'Conectando...'
+              : db.connected
+                ? 'Conectado'
+                : 'Desconectado (duplo clique para conectar)'
+          } · Ambiente: ${db.environment || 'DESENVOLVIMENTO'} (${db.fbClientPath || 'fbclient.dll padrão'}) · Arraste para mover`}
+          className={`group flex items-center justify-between px-1.5 py-1.5 rounded text-xs transition-colors border-l-2 select-none ${
             draggedDbId === db.id ? 'opacity-50' : ''
-          } ${
-            db.environment === 'PRODUCAO'
-              ? 'border-l-red-600 dark:border-l-red-500'
-              : db.environment === 'HOMOLOGACAO'
-                ? 'border-l-amber-500 dark:border-l-amber-400'
-                : 'border-l-blue-600 dark:border-l-blue-400'
-          } ${
-            isActive
-              ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-900 dark:text-blue-200 font-semibold'
-              : 'text-slate-800 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800/60 font-medium'
-          }`}
+          } ${envBorderClass} ${rowStateClass}`}
         >
           <button
             type="button"
-            onClick={() => toggleDb(db.id)}
-            className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleDb(db.id);
+            }}
+            aria-label={isOpen ? `Recolher ${db.alias}` : `Expandir ${db.alias}`}
+            className="p-0.5 -ml-0.5 rounded hover:bg-black/5 dark:hover:bg-white/10 shrink-0"
           >
             {isOpen ? (
-              <ChevronDown className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+              <ChevronDown
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  db.connected ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
+                }`}
+              />
             ) : (
-              <ChevronRight className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+              <ChevronRight
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  db.connected ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
+                }`}
+              />
             )}
-            <Database
-              className={`w-3.5 h-3.5 shrink-0 ${
-                db.connected
-                  ? 'text-blue-700 dark:text-blue-400'
-                  : 'text-slate-400'
-              }`}
-            />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (db.connected) {
+                toggleDb(db.id);
+              } else {
+                onSelectDb(db.id);
+              }
+            }}
+            onDoubleClick={(e) => {
+              e.preventDefault();
+              if (!db.connected && !isConnecting) {
+                onSelectDb(db.id);
+                onToggleConnect(db.id);
+              }
+            }}
+            className="flex items-center gap-1.5 min-w-0 flex-1 text-left pl-0.5"
+          >
+            {isConnecting ? (
+              <Loader2 className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400 animate-spin" />
+            ) : (
+              <span className="relative shrink-0 flex items-center">
+                <Database
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    db.connected
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                />
+                {db.connected && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-emerald-500 ring-1 ring-white dark:ring-slate-900"
+                  />
+                )}
+              </span>
+            )}
             <span className="truncate font-mono text-[12px]">
               {renderHighlightedName(db.alias, normFilter)}
             </span>
+            {isConnecting && (
+              <span className="text-[10px] font-sans font-medium text-blue-600 dark:text-blue-400 shrink-0">
+                Conectando...
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -832,12 +903,27 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
           </button>
           <button
             type="button"
+            disabled={isConnecting}
             onClick={() => onToggleConnect(db.id)}
-            aria-label={db.connected ? `Desconectar ${db.alias}` : `Conectar ${db.alias}`}
-            title={db.connected ? 'Desconectar' : 'Conectar'}
-            className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700"
+            aria-label={
+              isConnecting
+                ? `Conectando ${db.alias}`
+                : db.connected
+                  ? `Desconectar ${db.alias}`
+                  : `Conectar ${db.alias}`
+            }
+            title={
+              isConnecting
+                ? 'Conectando...'
+                : db.connected
+                  ? 'Desconectar'
+                  : 'Conectar (ou duplo clique no banco)'
+            }
+            className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700 disabled:opacity-80 disabled:cursor-wait"
           >
-            {db.connected ? (
+            {isConnecting ? (
+              <Loader2 className="w-3 h-3 text-blue-600 dark:text-blue-400 animate-spin" />
+            ) : db.connected ? (
               <Plug className="w-3 h-3 text-emerald-700 dark:text-emerald-400" />
             ) : (
               <Unplug className="w-3 h-3" />
@@ -941,15 +1027,24 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
         )}
 
         {isOpen && !db.connected && (
-          <div className="pl-6 py-1.5 text-[11px] text-slate-400">
-            Desconectado.{' '}
-            <button
-              type="button"
-              onClick={() => onToggleConnect(db.id)}
-              className="text-blue-700 dark:text-blue-400 underline"
-            >
-              Conectar agora
-            </button>
+          <div className="pl-6 py-1.5 text-[11px] text-slate-400 flex items-center gap-1.5">
+            {isConnecting ? (
+              <>
+                <Loader2 className="w-3 h-3 text-blue-600 dark:text-blue-400 animate-spin shrink-0" />
+                <span className="text-blue-600 dark:text-blue-400">Conectando ao Firebird...</span>
+              </>
+            ) : (
+              <>
+                Desconectado.{' '}
+                <button
+                  type="button"
+                  onClick={() => onToggleConnect(db.id)}
+                  className="text-blue-700 dark:text-blue-400 underline"
+                >
+                  Conectar agora
+                </button>
+              </>
+            )}
           </div>
         )}
       </div>

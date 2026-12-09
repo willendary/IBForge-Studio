@@ -245,6 +245,7 @@ export default function App() {
   const [connectTarget, setConnectTarget] = useState<FirebirdDatabase | null>(null);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [connectBusy, setConnectBusy] = useState(false);
+  const [connectingDbId, setConnectingDbId] = useState<string | null>(null);
   const [showDesktopInfo, setShowDesktopInfo] = useState(false);
   const [showPrivacyTelemetry, setShowPrivacyTelemetry] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
@@ -849,63 +850,66 @@ export default function App() {
 
   const connectProfile = useCallback(
     async (profile: FirebirdDatabase, credentials: FirebirdCredentialsInput): Promise<boolean> => {
+      setConnectingDbId(profile.id);
       setConnectBusy(true);
       setConnectError(null);
-      const response = await desktopConnect(
-        profile.id,
-        { ...profile, username: credentials.username, role: credentials.role },
-        credentials
-      );
-      if (!response.ok) {
+      try {
+        const response = await desktopConnect(
+          profile.id,
+          { ...profile, username: credentials.username, role: credentials.role },
+          credentials
+        );
+        if (!response.ok) {
+          setConnectError(response.error || 'Não foi possível conectar ao Firebird.');
+          setConnectTarget(profile);
+          return false;
+        }
+        const metadata = await desktopLoadMetadata(profile.id);
+        if (!metadata.ok || !metadata.metadata) {
+          await desktopDisconnect(profile.id);
+          setConnectError(metadata.error || 'Conexão aberta, mas os metadados não puderam ser lidos.');
+          setConnectTarget(profile);
+          return false;
+        }
+        const baseProfile: FirebirdDatabase = {
+          ...profile,
+          username: credentials.username,
+          role: credentials.role,
+        };
+        if (credentials.savePassword && credentials.password) {
+          await saveDatabasePassword(profile.id, credentials.username, credentials.password, credentials.role);
+        } else if (credentials.savePassword === false) {
+          await deleteSavedDatabasePassword(profile.id);
+        }
+        const merged = mergeMetadataIntoDatabase(baseProfile, metadata.metadata, response.info);
+        trackTelemetryEvent('database_connected', {
+          firebird_major: extractFirebirdMajorVersion(response.info?.serverVersion),
+        });
+        setDatabases((prev) => {
+          const hadProfile = prev.some((db) => db.id === profile.id);
+          const withoutPlaceholder = prev.filter((db) => !isPlaceholderDatabase(db));
+          return hadProfile
+            ? withoutPlaceholder.map((db) => (db.id === profile.id ? merged : db))
+            : [...withoutPlaceholder, merged];
+        });
+        setActiveDbId(profile.id);
+        setTxMap((prev) => ({
+          ...prev,
+          [profile.id]: prev[profile.id] || {
+            active: true,
+            txId: 1,
+            isolation: 'READ COMMITTED',
+            autoCommit: false,
+            pendingOps: 0,
+          },
+        }));
+        setConnectTarget(null);
+        setConnectError(null);
+        return true;
+      } finally {
+        setConnectingDbId(null);
         setConnectBusy(false);
-        setConnectError(response.error || 'Não foi possível conectar ao Firebird.');
-        setConnectTarget(profile);
-        return false;
       }
-      const metadata = await desktopLoadMetadata(profile.id);
-      if (!metadata.ok || !metadata.metadata) {
-        await desktopDisconnect(profile.id);
-        setConnectBusy(false);
-        setConnectError(metadata.error || 'Conexão aberta, mas os metadados não puderam ser lidos.');
-        setConnectTarget(profile);
-        return false;
-      }
-      const baseProfile: FirebirdDatabase = {
-        ...profile,
-        username: credentials.username,
-        role: credentials.role,
-      };
-      if (credentials.savePassword && credentials.password) {
-        await saveDatabasePassword(profile.id, credentials.username, credentials.password, credentials.role);
-      } else if (credentials.savePassword === false) {
-        await deleteSavedDatabasePassword(profile.id);
-      }
-      const merged = mergeMetadataIntoDatabase(baseProfile, metadata.metadata, response.info);
-      trackTelemetryEvent('database_connected', {
-        firebird_major: extractFirebirdMajorVersion(response.info?.serverVersion),
-      });
-      setDatabases((prev) => {
-        const hadProfile = prev.some((db) => db.id === profile.id);
-        const withoutPlaceholder = prev.filter((db) => !isPlaceholderDatabase(db));
-        return hadProfile
-          ? withoutPlaceholder.map((db) => (db.id === profile.id ? merged : db))
-          : [...withoutPlaceholder, merged];
-      });
-      setActiveDbId(profile.id);
-      setTxMap((prev) => ({
-        ...prev,
-        [profile.id]: prev[profile.id] || {
-          active: true,
-          txId: 1,
-          isolation: 'READ COMMITTED',
-          autoCommit: false,
-          pendingOps: 0,
-        },
-      }));
-      setConnectBusy(false);
-      setConnectTarget(null);
-      setConnectError(null);
-      return true;
     },
     []
   );
@@ -918,6 +922,7 @@ export default function App() {
   const handleToggleConnect = async (dbId: string) => {
     const db = databases.find((item) => item.id === dbId);
     if (!db) return;
+    if (connectingDbId === dbId) return;
     if (db.connected) {
       await desktopDisconnect(dbId);
       setDatabases((prev) =>
@@ -931,7 +936,13 @@ export default function App() {
       );
       return;
     }
-    const saved = await getSavedDatabasePassword(db.id);
+    setConnectingDbId(dbId);
+    let saved: Awaited<ReturnType<typeof getSavedDatabasePassword>> = null;
+    try {
+      saved = await getSavedDatabasePassword(db.id);
+    } catch {
+      saved = null;
+    }
     if (saved && saved.password) {
       await connectProfile(db, {
         username: saved.username || db.username || 'SYSDBA',
@@ -941,6 +952,7 @@ export default function App() {
       });
       return;
     }
+    setConnectingDbId(null);
     setConnectError(null);
     setConnectTarget(db);
   };
@@ -1694,6 +1706,7 @@ export default function App() {
           databases={databases}
           folders={databaseFolders}
           activeDbId={activeDb.id}
+          connectingDbId={connectingDbId}
           onSelectDb={setActiveDbId}
           onToggleConnect={(dbId) => {
             void handleToggleConnect(dbId);

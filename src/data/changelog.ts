@@ -17,6 +17,31 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.8.1',
+    date: '2026-12-09',
+    headline: 'Duplo clique para conectar no banco, indicador de carregamento e destaque visual entre bancos conectados e desconectados',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Duplo clique no banco desconectado ativa a conexão imediatamente',
+        description:
+          'No Database Explorer, dar duplo clique em qualquer banco desconectado inicia a conexão na hora (usando a senha salva automaticamente quando disponível) e expande os objetos assim que conectar.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Indicador animado "carregando" enquanto tenta conectar',
+        description:
+          'Durante a tentativa de conexão e carregamento de metadados, o banco exibe um ícone giratório de carregamento com rótulo "Conectando..." tanto na árvore do Explorer quanto no botão do modal.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Cor distinta para bancos conectados vs. desconectados',
+        description:
+          'Bancos conectados agora se destacam em verde esmeralda com ponto de status ativo e fonte reforçada, enquanto bancos desconectados ficam em tom neutro discreto para identificação imediata.',
+      },
+    ],
+  },
+  {
     version: '1.8.0',
     date: '2026-12-09',
     headline: 'Telemetria anônima opcional via PostHog com controle completo de privacidade',
