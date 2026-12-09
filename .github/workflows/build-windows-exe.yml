@@ -57,3 +57,20 @@ jobs:
         with:
           files: release/*.exe
           generate_release_notes: true
+
+      - name: Read package version for release commit
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release:')
+        id: package-version
+        shell: pwsh
+        run: |
+          $version = node -p "require('./package.json').version"
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Publish GitHub Release for version commit
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release:')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.package-version.outputs.version }}
+          target_commitish: main
+          files: release/*.exe
+          generate_release_notes: true
