@@ -749,11 +749,15 @@ function startEmbeddedServer() {
                 res.end(JSON.stringify({ error: 'Payload inválido.' }));
                 return;
               }
-              fs.writeFileSync(
-                workspaceFile,
-                JSON.stringify({ databases: body.databases, updatedAt: new Date().toISOString() }, null, 2),
-                'utf-8',
-              );
+              const nextWorkspace = {
+                databases: body.databases,
+                databaseFolders: Array.isArray(body.databaseFolders) ? body.databaseFolders : [],
+                sqlHistory: Array.isArray(body.sqlHistory) ? body.sqlHistory : [],
+                updatedAt: new Date().toISOString(),
+              };
+              const tmpWorkspaceFile = `${workspaceFile}.tmp`;
+              fs.writeFileSync(tmpWorkspaceFile, JSON.stringify(nextWorkspace, null, 2), 'utf-8');
+              fs.renameSync(tmpWorkspaceFile, workspaceFile);
               res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
               res.end(JSON.stringify({ ok: true }));
             } catch {
@@ -785,11 +789,30 @@ function startEmbeddedServer() {
       });
     });
 
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
+    // Prefer a stable localhost port so Chromium preserves localStorage (SQL tabs, preferences) across restarts.
+    const PREFERRED_PORT = 17845;
+    const onFallbackError = (err) => {
+      server.removeListener('listening', onListening);
+      reject(err);
+    };
+    const onPrimaryError = (err) => {
+      if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+        server.once('error', onFallbackError);
+        server.listen(0, '127.0.0.1');
+        return;
+      }
+      server.removeListener('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.removeListener('error', onPrimaryError);
+      server.removeListener('error', onFallbackError);
       const addr = server.address();
       resolve({ server, port: addr.port });
-    });
+    };
+    server.once('listening', onListening);
+    server.once('error', onPrimaryError);
+    server.listen(PREFERRED_PORT, '127.0.0.1');
   });
 }
 

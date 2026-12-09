@@ -33,7 +33,11 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({
   onCreateFolder,
 }) => {
   const [alias, setAlias] = useState(initialDb?.alias || 'NOVO_SISTEMA.FDB');
-  const [folderId, setFolderId] = useState<string>(initialDb?.folderId ?? defaultFolderId ?? '');
+  const initialValidFolderId =
+    initialDb?.folderId && folders.some((f) => f.id === initialDb.folderId)
+      ? initialDb.folderId
+      : '';
+  const [folderId, setFolderId] = useState<string>(initialValidFolderId || defaultFolderId || '');
   const [addingFolder, setAddingFolder] = useState(false);
   const [newFolderDraft, setNewFolderDraft] = useState('');
   const [environment, setEnvironment] = useState<DbEnvironment>(initialDb?.environment || 'DESENVOLVIMENTO');
@@ -53,11 +57,16 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({
     e.preventDefault();
     const cleanAlias = alias.trim().toUpperCase();
     if (!cleanAlias) return;
+    let resolvedFolderId = folderId;
+    if (addingFolder && onCreateFolder && newFolderDraft.trim()) {
+      const created = onCreateFolder(newFolderDraft.trim());
+      resolvedFolderId = created.id;
+    }
     const newDb: FirebirdDatabase = {
       ...(initialDb || {} as FirebirdDatabase),
       id: initialDb?.id || `db-${Date.now()}`,
       alias: cleanAlias,
-      folderId: folderId || undefined,
+      folderId: resolvedFolderId || undefined,
       environment,
       server: server.trim() || 'localhost',
       port,

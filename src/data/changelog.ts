@@ -17,6 +17,31 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.7.3',
+    date: '2026-12-09',
+    headline: 'Correção definitiva na persistência de Pastas (Database Folders), histórico SQL e abas entre reinicializações',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Pastas de bancos (Database Folders) e histórico SQL agora são salvos em workspace.json',
+        description:
+          'Corrigido o bug no servidor embarcado do Electron (e no server.ts) que descartava databaseFolders e sqlHistory ao gravar o workspace.json, fazendo as pastas sumirem ao reabrir o app. A gravação agora também é atômica (.tmp → workspace.json) e faz flush imediato ao fechar a janela.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Porta local estável no Electron preserva abas SQL, histórico e preferências',
+        description:
+          'O servidor interno do Desktop agora usa preferencialmente uma porta fixa em 127.0.0.1 (com fallback automático se ocupada), evitando troca de origem a cada abertura e mantendo intactos abas SQL salvas, "O que há de novo" visto e configurações locais.',
+      },
+      {
+        kind: 'fix',
+        title: 'Criação rápida de pasta no modal de conexão não exige mais clicar em "OK" antes de salvar',
+        description:
+          'Se você clicar em "+ Nova pasta", digitar o nome e clicar diretamente em "Registrar conexão", a pasta agora é criada e vinculada automaticamente ao banco.',
+      },
+    ],
+  },
+  {
     version: '1.7.2',
     date: '2026-12-08',
     headline: 'Download de atualizações em segundo plano com progresso no topo e detecção automática de pacote já baixado',

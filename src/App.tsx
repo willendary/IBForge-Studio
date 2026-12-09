@@ -273,6 +273,8 @@ export default function App() {
   } | null>(null);
 
   const hydratedRef = useRef(false);
+  const latestWorkspacePayloadRef = useRef<string>('');
+  const dirtyWorkspaceRef = useRef(false);
 
   // Show "What's New" once whenever a newer version is opened
   useEffect(() => {
@@ -567,10 +569,10 @@ export default function App() {
     };
   }, [updaterConfig.autoCheckOnStart, updaterConfig.githubRepo]);
 
-  // Load persisted workspace from Express backend if available
+  // Load persisted workspace from local backend if available
   useEffect(() => {
     fetch('/api/workspace')
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => (r.status === 204 ? null : r.ok ? r.json() : null))
       .then((data) => {
         if (data && Array.isArray(data.databases)) {
           const normalized = normalizeStoredDatabases(data.databases);
@@ -592,30 +594,61 @@ export default function App() {
       });
   }, []);
 
-  // Persist changes to localStorage and Express backend
+  // Persist changes to localStorage and local backend (lean payload without transient schema cache)
   useEffect(() => {
+    const persistedDatabases = databases
+      .filter((db) => !isPlaceholderDatabase(db))
+      .map((db) => clearDatabaseMetadata(db));
     const payload = {
-      databases,
+      databases: persistedDatabases,
       databaseFolders,
       sqlHistory: sqlHistory.slice(0, 60),
     };
+    const serialized = JSON.stringify(payload);
+    latestWorkspacePayloadRef.current = serialized;
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      localStorage.setItem(STORAGE_KEY, serialized);
     } catch {
       // quota ignore
     }
     if (!hydratedRef.current) return;
-    const timer = setTimeout(() => {
+    dirtyWorkspaceRef.current = true;
+    const timer = window.setTimeout(() => {
+      if (latestWorkspacePayloadRef.current === serialized) {
+        dirtyWorkspaceRef.current = false;
+      }
       fetch('/api/workspace', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: serialized,
       }).catch(() => {
         // ignore network errors in offline mode
       });
-    }, 500);
-    return () => clearTimeout(timer);
+    }, 150);
+    return () => window.clearTimeout(timer);
   }, [databases, databaseFolders, sqlHistory]);
+
+  // Flush any pending workspace save immediately if the user closes the window right after editing
+  useEffect(() => {
+    const flushWorkspace = () => {
+      if (!hydratedRef.current || !dirtyWorkspaceRef.current || !latestWorkspacePayloadRef.current) return;
+      dirtyWorkspaceRef.current = false;
+      fetch('/api/workspace', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: latestWorkspacePayloadRef.current,
+        keepalive: true,
+      }).catch(() => {
+        // ignore errors during unload
+      });
+    };
+    window.addEventListener('beforeunload', flushWorkspace);
+    window.addEventListener('pagehide', flushWorkspace);
+    return () => {
+      window.removeEventListener('beforeunload', flushWorkspace);
+      window.removeEventListener('pagehide', flushWorkspace);
+    };
+  }, []);
 
   const handleCreateFolder = useCallback(
     (name: string, parentId?: string, color: DatabaseFolderColor = 'amber'): DatabaseFolder => {

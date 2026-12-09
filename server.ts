@@ -39,17 +39,21 @@ async function startServer() {
   app.put('/api/workspace', (req, res) => {
     try {
       ensureDataDir();
-      const { databases, sqlHistory } = req.body || {};
+      const { databases, databaseFolders, sqlHistory } = req.body || {};
       if (!Array.isArray(databases)) {
         res.status(400).json({ error: 'Payload inválido: databases deve ser um array.' });
         return;
       }
-      fs.writeFileSync(
-        WORKSPACE_FILE,
-        JSON.stringify({ databases, sqlHistory: Array.isArray(sqlHistory) ? sqlHistory : [] }, null, 2),
-        'utf-8'
-      );
-      res.json({ ok: true, savedAt: new Date().toISOString() });
+      const nextWorkspace = {
+        databases,
+        databaseFolders: Array.isArray(databaseFolders) ? databaseFolders : [],
+        sqlHistory: Array.isArray(sqlHistory) ? sqlHistory : [],
+        updatedAt: new Date().toISOString(),
+      };
+      const tmpWorkspaceFile = `${WORKSPACE_FILE}.tmp`;
+      fs.writeFileSync(tmpWorkspaceFile, JSON.stringify(nextWorkspace, null, 2), 'utf-8');
+      fs.renameSync(tmpWorkspaceFile, WORKSPACE_FILE);
+      res.json({ ok: true, savedAt: nextWorkspace.updatedAt });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Erro ao gravar workspace.' });
     }
