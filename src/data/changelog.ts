@@ -17,6 +17,19 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.7.4',
+    date: '2026-12-09',
+    headline: 'Senha padrão masterkey preenchida automaticamente nos modais de registro e conexão Firebird',
+    items: [
+      {
+        kind: 'improvement',
+        title: 'Senha padrão "masterkey" + botão para visualizar/ocultar senha',
+        description:
+          'Ao registrar uma nova conexão ou abrir o diálogo "Conectar ao Firebird", o campo Senha já vem preenchido com "masterkey" (junto do usuário padrão SYSDBA), com seleção automática ao focar e ícone de olho para exibir/ocultar. Ao editar uma conexão existente, o campo continua opcional para não sobrescrever senhas personalizadas.',
+      },
+    ],
+  },
+  {
     version: '1.7.3',
     date: '2026-12-09',
     headline: 'Correção definitiva na persistência de Pastas (Database Folders), histórico SQL e abas entre reinicializações',

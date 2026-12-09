@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Save, Laptop, Terminal, FolderOpen, FolderPlus } from 'lucide-react';
+import { X, Save, Laptop, Terminal, FolderOpen, FolderPlus, Eye, EyeOff } from 'lucide-react';
 import { DatabaseFolder, DbEnvironment, FirebirdDatabase } from '../engine/types';
 import { formatFolderBreadcrumb } from '../engine/databaseProfile';
 import { pickDatabaseFile } from '../engine/desktopFirebird';
@@ -48,7 +48,8 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({
   const [dialect, setDialect] = useState<1 | 3>(initialDb?.dialect || 3);
   const [pageSize, setPageSize] = useState<4096 | 8192 | 16384 | 32768>(initialDb?.pageSize || 4096);
   const [username, setUsername] = useState(initialDb?.username || 'SYSDBA');
-  const [password, setPassword] = useState('');
+  const [password, setPassword] = useState(initialDb ? '' : 'masterkey');
+  const [showPassword, setShowPassword] = useState(false);
   const [role, setRole] = useState(initialDb?.role || '');
   const [createIfMissing, setCreateIfMissing] = useState(false);
   const [savePassword, setSavePassword] = useState(true);
@@ -273,14 +274,26 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({
           </div>
           <div>
             <label className="block text-slate-600 dark:text-slate-400 mb-1">Senha</label>
-            <input
-              type="password"
-              required={!initialDb}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              autoComplete="current-password"
-              className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
-            />
+            <div className="relative">
+              <input
+                type={showPassword ? 'text' : 'password'}
+                required={!initialDb}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder={initialDb ? 'Manter senha atual (opcional)' : 'masterkey'}
+                autoComplete="current-password"
+                className="w-full px-2.5 py-1.5 pr-8 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                title={showPassword ? 'Ocultar senha' : 'Exibir senha'}
+                aria-label={showPassword ? 'Ocultar senha' : 'Exibir senha'}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
+                {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+            </div>
           </div>
           <div className="col-span-2">
             <label className="block text-slate-600 dark:text-slate-400 mb-1">Role (opcional)</label>
@@ -335,7 +348,8 @@ export const ConnectDbModal: React.FC<ConnectDbModalProps> = ({
   onConnect,
 }) => {
   const [username, setUsername] = useState(db.username || 'SYSDBA');
-  const [password, setPassword] = useState('');
+  const [password, setPassword] = useState('masterkey');
+  const [showPassword, setShowPassword] = useState(false);
   const [role, setRole] = useState(db.role || '');
   const [createIfMissing, setCreateIfMissing] = useState(false);
   const [savePassword, setSavePassword] = useState(true);
@@ -384,15 +398,28 @@ export const ConnectDbModal: React.FC<ConnectDbModalProps> = ({
           </div>
           <div>
             <label className="block text-slate-600 dark:text-slate-400 mb-1">Senha</label>
-            <input
-              type="password"
-              required
-              autoFocus
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              autoComplete="current-password"
-              className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
-            />
+            <div className="relative">
+              <input
+                type={showPassword ? 'text' : 'password'}
+                required
+                autoFocus
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                onFocus={(e) => e.currentTarget.select()}
+                placeholder="masterkey"
+                autoComplete="current-password"
+                className="w-full px-2.5 py-1.5 pr-8 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                title={showPassword ? 'Ocultar senha' : 'Exibir senha'}
+                aria-label={showPassword ? 'Ocultar senha' : 'Exibir senha'}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
+                {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+            </div>
           </div>
           <div>
             <label className="block text-slate-600 dark:text-slate-400 mb-1">Role (opcional)</label>
