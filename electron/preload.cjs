@@ -44,4 +44,11 @@ contextBridge.exposeInMainWorld('ibforgeDesktop', {
       return () => ipcRenderer.removeListener('ibforge:update-progress', handler);
     },
   },
+  telemetry: {
+    getState: () => ipcRenderer.invoke('ibforge:telemetry-get-state'),
+    setEnabled: (enabled) => ipcRenderer.invoke('ibforge:telemetry-set-enabled', Boolean(enabled)),
+    resetId: () => ipcRenderer.invoke('ibforge:telemetry-reset-id'),
+    capture: (event, properties) =>
+      ipcRenderer.invoke('ibforge:telemetry-capture', { event, properties: properties || {} }),
+  },
 });

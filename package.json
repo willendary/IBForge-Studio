@@ -1,7 +1,7 @@
 {
   "name": "ibforge-studio",
   "private": true,
-  "version": "1.7.4",
+  "version": "1.8.0",
   "description": "IBForge Studio — IDE Desktop para Firebird & InterBase",
   "author": "IBForge Studio",
   "main": "electron/main.cjs",
@@ -12,10 +12,10 @@
     "build": "vite build",
     "preview": "vite preview",
     "electron": "electron electron/main.cjs",
-    "build:exe": "npm run build && npx electron-builder --win --config electron-builder.json --publish never",
+    "build:exe": "npm run build && node scripts/write-telemetry-config.mjs && npx electron-builder --win --config electron-builder.json --publish never",
     "clean": "rm -rf dist release server.js",
     "lint": "tsc --noEmit",
-    "test:engine": "node --test electron/firebirdEngine.test.cjs"
+    "test:engine": "node --test electron/firebirdEngine.test.cjs electron/telemetry.test.cjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

@@ -34,6 +34,7 @@ import {
   generateViewDDL,
 } from '../engine/ddlGenerator';
 import { createPsqlDebugSessionAsync } from '../engine/psqlDebugger';
+import { trackTelemetryEvent } from '../engine/telemetry';
 import { sqlLiteral } from '../engine/sqlUtils';
 import { DebugVariableMeta, SqlCodeEditor } from './SqlCodeEditor';
 
@@ -166,6 +167,7 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
       if (!proc || debugBusy) return;
       setDebugBusy(true);
       setProcTab('DEBUG');
+      trackTelemetryEvent('feature_used', { feature: 'psql_debugger' });
       try {
         const procDraft = { ...proc, body: procBody };
         const session = await createPsqlDebugSessionAsync(

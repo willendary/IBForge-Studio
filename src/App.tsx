@@ -83,6 +83,10 @@ import { UpdateModal } from './components/UpdateModal';
 import { SplashScreen } from './components/SplashScreen';
 import { WhatsNewModal } from './components/WhatsNewModal';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
+import {
+  extractFirebirdMajorVersion,
+  trackTelemetryEvent,
+} from './engine/telemetry';
 import { WHATS_NEW_STORAGE_KEY } from './data/changelog';
 import {
   BlobViewerModal,
@@ -90,6 +94,7 @@ import {
   CreateObjectModal,
   DesktopInfoModal,
   FirebirdCredentialsInput,
+  PrivacyTelemetryModal,
   RegisterDbModal,
 } from './components/Modals';
 
@@ -241,6 +246,7 @@ export default function App() {
   const [connectError, setConnectError] = useState<string | null>(null);
   const [connectBusy, setConnectBusy] = useState(false);
   const [showDesktopInfo, setShowDesktopInfo] = useState(false);
+  const [showPrivacyTelemetry, setShowPrivacyTelemetry] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [showWhatsNew, setShowWhatsNew] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
@@ -490,6 +496,11 @@ export default function App() {
     async (mode: 'restart' | 'quit'): Promise<string | null> => {
       if (window.ibforgeDesktop?.updater) {
         if (updateDownload.filePath) {
+          if (detectedRelease?.latestVersion) {
+            trackTelemetryEvent('update_installed', {
+              target_version: detectedRelease.latestVersion,
+            });
+          }
           const res = await window.ibforgeDesktop.updater.installAndRestart(updateDownload.filePath, mode);
           if (!res.ok) {
             return res.error || 'Não foi possível iniciar o instalador automaticamente.';
@@ -870,6 +881,9 @@ export default function App() {
         await deleteSavedDatabasePassword(profile.id);
       }
       const merged = mergeMetadataIntoDatabase(baseProfile, metadata.metadata, response.info);
+      trackTelemetryEvent('database_connected', {
+        firebird_major: extractFirebirdMajorVersion(response.info?.serverVersion),
+      });
       setDatabases((prev) => {
         const hadProfile = prev.some((db) => db.id === profile.id);
         const withoutPlaceholder = prev.filter((db) => !isPlaceholderDatabase(db));
@@ -1072,6 +1086,11 @@ export default function App() {
         );
       }
 
+      trackTelemetryEvent('feature_used', {
+        feature: 'grid_inline_edit',
+        committed: shouldCommit,
+      });
+
       return { ok: true, appliedCount, committed: shouldCommit };
     },
     [databases, getTxState, pushTrace]
@@ -1105,6 +1124,12 @@ export default function App() {
       );
 
       if (!prepareOnly) {
+        if (db.connected) {
+          trackTelemetryEvent('sql_executed', {
+            statement_type: res.statementType,
+            success: res.success,
+          });
+        }
         setSqlHistory((prev) => [
           {
             id: `h-${Date.now()}`,
@@ -1298,6 +1323,9 @@ export default function App() {
 
   const handleToolAction = useCallback(
     (action: IdeToolAction) => {
+      if (action !== 'privacy-telemetry') {
+        trackTelemetryEvent('feature_used', { feature: action });
+      }
       const db = activeDb;
       switch (action) {
         case 'new-sql':
@@ -1429,6 +1457,9 @@ export default function App() {
           break;
         case 'desktop-export':
           setShowDesktopInfo(true);
+          break;
+        case 'privacy-telemetry':
+          setShowPrivacyTelemetry(true);
           break;
         case 'check-updates':
           setShowUpdateModal(true);
@@ -2156,6 +2187,9 @@ export default function App() {
       )}
 
       {showDesktopInfo && <DesktopInfoModal onClose={() => setShowDesktopInfo(false)} />}
+      {showPrivacyTelemetry && (
+        <PrivacyTelemetryModal onClose={() => setShowPrivacyTelemetry(false)} />
+      )}
 
       {showUpdateModal && (
         <UpdateModal

@@ -17,6 +17,25 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.8.0',
+    date: '2026-12-09',
+    headline: 'Telemetria anônima opcional via PostHog com controle completo de privacidade',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Métricas anônimas de uso (DAU/MAU, versões ativas e ferramentas usadas)',
+        description:
+          'Integração nativa e ultraleve com PostHog diretamente no processo principal do Electron usando apenas um ID aleatório anônimo (UUID) por instalação — nunca coleta nome de usuário, computador, bancos, senhas ou SQL.',
+      },
+      {
+        kind: 'feature',
+        title: 'Nova tela Sistema → Privacidade & Telemetria',
+        description:
+          'Permite visualizar exatamente o que é e o que nunca é enviado, gerar um novo ID anônimo ou desativar a telemetria a qualquer momento com um clique.',
+      },
+    ],
+  },
+  {
     version: '1.7.4',
     date: '2026-12-09',
     headline: 'Senha padrão masterkey preenchida automaticamente nos modais de registro e conexão Firebird',

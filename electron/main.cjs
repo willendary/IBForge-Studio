@@ -5,12 +5,14 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const firebirdEngine = require('./firebirdEngine.cjs');
+const { createTelemetryClient, loadBundledTelemetryConfig } = require('./telemetry.cjs');
 
 let mainWindow = null;
 let splashWindow = null;
 let splashShownAt = null;
 let splashReadyPromise = null;
 let localServer = null;
+let telemetryClient = null;
 
 function getAppIcon() {
   const candidates = [
@@ -884,11 +886,46 @@ function createWindow(url) {
   });
 }
 
+function registerTelemetryIpc() {
+  const dataDir = path.join(app.getPath('userData'), 'data');
+  const stateFile = path.join(dataDir, 'telemetry.json');
+  const bundledCfg = loadBundledTelemetryConfig(path.join(__dirname, 'telemetry.config.json'));
+
+  telemetryClient = createTelemetryClient({
+    stateFile,
+    appVersion: app.getVersion(),
+    apiKey: bundledCfg.apiKey,
+    host: bundledCfg.host,
+  });
+
+  ipcMain.handle('ibforge:telemetry-get-state', () => {
+    return telemetryClient ? telemetryClient.getState() : { enabled: false, configured: false, installId: '', host: '' };
+  });
+
+  ipcMain.handle('ibforge:telemetry-set-enabled', (_event, enabled) => {
+    return telemetryClient ? telemetryClient.setEnabled(Boolean(enabled)) : { enabled: false, configured: false, installId: '', host: '' };
+  });
+
+  ipcMain.handle('ibforge:telemetry-reset-id', () => {
+    return telemetryClient ? telemetryClient.resetInstallId() : { enabled: false, configured: false, installId: '', host: '' };
+  });
+
+  ipcMain.handle('ibforge:telemetry-capture', async (_event, payload) => {
+    if (!telemetryClient || !payload || typeof payload.event !== 'string') {
+      return { sent: false, reason: 'invalid' };
+    }
+    return telemetryClient.capture(payload.event, payload.properties || {});
+  });
+
+  telemetryClient.startHeartbeat();
+}
+
 app.whenReady().then(async () => {
   cleanupOldUpdateInstallers();
   registerUpdaterIpc();
   registerFirebirdIpc();
   registerCredentialsIpc();
+  registerTelemetryIpc();
 
   createSplashWindow();
 
@@ -913,6 +950,9 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => {
+  if (telemetryClient) {
+    telemetryClient.stopHeartbeat();
+  }
   if (localServer) {
     localServer.close();
     localServer = null;

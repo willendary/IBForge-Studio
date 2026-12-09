@@ -1,6 +1,6 @@
 import type { DesktopFirebirdBridge } from './desktopFirebird';
 
-export const APP_VERSION = '1.7.4';
+export const APP_VERSION = '1.8.0';
 export const DEFAULT_GITHUB_REPO = 'willendary/IBForge-Studio';
 export const UPDATER_CONFIG_KEY = 'ibforge_updater_config_v1';
 
@@ -99,6 +99,31 @@ export interface DesktopDialogBridge {
   }>;
 }
 
+export interface DesktopTelemetryBridge {
+  getState: () => Promise<{
+    enabled: boolean;
+    configured: boolean;
+    installId: string;
+    host: string;
+  }>;
+  setEnabled: (enabled: boolean) => Promise<{
+    enabled: boolean;
+    configured: boolean;
+    installId: string;
+    host: string;
+  }>;
+  resetId: () => Promise<{
+    enabled: boolean;
+    configured: boolean;
+    installId: string;
+    host: string;
+  }>;
+  capture: (
+    event: string,
+    properties?: Record<string, string | number | boolean>
+  ) => Promise<{ sent: boolean; reason?: string; status?: number }>;
+}
+
 declare global {
   interface Window {
     ibforgeDesktop?: {
@@ -108,6 +133,7 @@ declare global {
       firebird?: DesktopFirebirdBridge;
       credentials?: DesktopCredentialsBridge;
       dialog?: DesktopDialogBridge;
+      telemetry?: DesktopTelemetryBridge;
     };
   }
 }

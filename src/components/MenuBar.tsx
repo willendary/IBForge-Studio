@@ -61,6 +61,7 @@ export type IdeToolAction =
   | 'eng-scheduler'
   | 'check-updates'
   | 'whats-new'
+  | 'privacy-telemetry'
   | 'command-palette';
 
 interface MenuBarProps {
@@ -135,6 +136,7 @@ const MENUS: MenuGroup[] = [
     items: [
       { label: 'O que há de novo...', action: 'whats-new' },
       { label: 'Verificar Atualizações Automáticas...', action: 'check-updates' },
+      { label: 'Privacidade & Telemetria...', action: 'privacy-telemetry', dividerBefore: true },
       { label: 'Empacotamento Desktop (.EXE Electron)', action: 'desktop-export', dividerBefore: true },
     ],
   },

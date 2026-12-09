@@ -33,6 +33,12 @@ jobs:
       - name: Build frontend bundle
         run: npm run build
 
+      - name: Configure anonymous PostHog telemetry
+        env:
+          POSTHOG_KEY: ${{ secrets.POSTHOG_KEY }}
+          POSTHOG_HOST: ${{ secrets.POSTHOG_HOST }}
+        run: node scripts/write-telemetry-config.mjs
+
       - name: Package Windows EXE (Portable + Installer)
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'

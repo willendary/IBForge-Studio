@@ -1,8 +1,14 @@
-import React, { useState } from 'react';
-import { X, Save, Laptop, Terminal, FolderOpen, FolderPlus, Eye, EyeOff } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { X, Save, Laptop, Terminal, FolderOpen, FolderPlus, Eye, EyeOff, ShieldCheck, RefreshCw } from 'lucide-react';
 import { DatabaseFolder, DbEnvironment, FirebirdDatabase } from '../engine/types';
 import { formatFolderBreadcrumb } from '../engine/databaseProfile';
 import { pickDatabaseFile } from '../engine/desktopFirebird';
+import {
+  getTelemetryState,
+  resetTelemetryInstallId,
+  setTelemetryEnabled,
+  TelemetryState,
+} from '../engine/telemetry';
 import { ObjectCategory } from './DatabaseExplorer';
 import { toHexDump } from '../utils/exportUtils';
 
@@ -720,6 +726,179 @@ export const DesktopInfoModal: React.FC<{ onClose: () => void }> = ({ onClose })
         <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex justify-end">
           <button type="button" onClick={onClose} className="px-4 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded">
             Entendido
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// --- 5. PRIVACY & ANONYMOUS TELEMETRY MODAL (PostHog) ---
+export const PrivacyTelemetryModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+  const [state, setState] = useState<TelemetryState | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void getTelemetryState().then((s) => {
+      if (active) setState(s);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleToggle = async (next: boolean) => {
+    setBusy(true);
+    try {
+      const updated = await setTelemetryEnabled(next);
+      setState(updated);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResetId = async () => {
+    setBusy(true);
+    try {
+      const updated = await resetTelemetryInstallId();
+      setState(updated);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const isDesktop = typeof window !== 'undefined' && Boolean(window.ibforgeDesktop?.telemetry);
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Privacidade e Telemetria Anônima"
+      className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4"
+    >
+      <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden text-xs">
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+            <h2 className="font-display font-bold text-sm">Privacidade &amp; Telemetria Anônima</h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Fechar modal de privacidade"
+            className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-4 space-y-3.5 text-slate-700 dark:text-slate-300 leading-relaxed">
+          <p>
+            O IBForge Studio pode enviar métricas técnicas <strong>100% anônimas</strong> via{' '}
+            <strong>PostHog</strong> para ajudar a entender versões ativas e quais ferramentas priorizar nas próximas atualizações.
+          </p>
+
+          <label
+            className={`flex items-start gap-3 p-3 rounded-md border transition-colors ${
+              state?.enabled
+                ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800'
+                : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800'
+            } ${!isDesktop ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
+          >
+            <input
+              type="checkbox"
+              disabled={!isDesktop || busy || !state}
+              checked={Boolean(state?.enabled)}
+              onChange={(e) => void handleToggle(e.target.checked)}
+              className="mt-0.5 rounded border-slate-300 text-blue-700"
+            />
+            <div className="flex-1">
+              <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center justify-between gap-2">
+                <span>Enviar estatísticas anônimas de uso</span>
+                {state && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                      !isDesktop
+                        ? 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                        : !state.enabled
+                        ? 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                        : state.configured
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-300'
+                        : 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300'
+                    }`}
+                  >
+                    {!isDesktop
+                      ? 'Somente Desktop'
+                      : !state.enabled
+                      ? 'Desativada'
+                      : state.configured
+                      ? 'Ativa'
+                      : 'Sem chave PostHog no build'}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Você pode desativar a qualquer momento. Quando desativada, nenhuma requisição é enviada.
+              </p>
+            </div>
+          </label>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="p-2.5 rounded border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-emerald-950/20">
+              <div className="font-semibold text-emerald-800 dark:text-emerald-300 mb-1">
+                O que é enviado
+              </div>
+              <ul className="space-y-0.5 text-[11px] text-slate-600 dark:text-slate-400 list-disc pl-4">
+                <li>ID aleatório anônimo da instalação (UUID)</li>
+                <li>Versão do IBForge Studio e do Windows</li>
+                <li>Telas/recursos abertos (ex.: SQL, Debug, Grid)</li>
+                <li>Versão principal do Firebird (ex.: 5.0, 3.0)</li>
+              </ul>
+            </div>
+            <div className="p-2.5 rounded border border-red-200/80 dark:border-red-900/60 bg-red-50/40 dark:bg-red-950/20">
+              <div className="font-semibold text-red-800 dark:text-red-300 mb-1">
+                O que NUNCA é enviado
+              </div>
+              <ul className="space-y-0.5 text-[11px] text-slate-600 dark:text-slate-400 list-disc pl-4">
+                <li>Usuário do Windows, nome do PC ou IP</li>
+                <li>Nomes, caminhos ou senhas de bancos</li>
+                <li>Consultas SQL, procedures ou dados</li>
+                <li>Nomes de tabelas, colunas ou erros</li>
+              </ul>
+            </div>
+          </div>
+
+          {state && isDesktop && (
+            <div className="p-2.5 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                  ID anônimo desta instalação
+                </div>
+                <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300 truncate">
+                  {state.installId}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleResetId()}
+                className="px-2 py-1 text-[11px] border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1 shrink-0"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Gerar novo ID
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex justify-end">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded"
+          >
+            Fechar
           </button>
         </div>
       </div>
