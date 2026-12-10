@@ -9,6 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: write
   contents: write
 
 jobs:
@@ -44,12 +45,39 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: npx electron-builder --win --config electron-builder.json --publish never
 
-      - name: Upload Windows EXE Artifacts
+      - name: Upload Windows EXE Artifact
+        id: upload-artifact
+        if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && !startsWith(github.event.head_commit.message, 'release:')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
         uses: actions/upload-artifact@v4
         with:
           name: IBForge-Studio-Windows-EXE
           path: release/*.exe
           if-no-files-found: error
+          retention-days: 3
+
+      - name: Keep only the 3 newest development artifacts
+        if: ${{ steps.upload-artifact.outcome == 'success' }}
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const response = await github.rest.actions.listArtifactsForRepo({
+              owner,
+              repo,
+              per_page: 100
+            });
+            const artifacts = response.data.artifacts
+              .filter(item => item.name === 'IBForge-Studio-Windows-EXE')
+              .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+
+            for (const artifact of artifacts.slice(3)) {
+              await github.rest.actions.deleteArtifact({
+                owner,
+                repo,
+                artifact_id: artifact.id
+              });
+              core.info(`Deleted old temporary artifact ${artifact.id} created at ${artifact.created_at}`);
+            }
 
       - name: Publish GitHub Release on Tag
         if: startsWith(github.ref, 'refs/tags/v')
