@@ -164,6 +164,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
 }) => {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const isDesktopApp = typeof window !== 'undefined' && Boolean(window.ibforgeDesktop);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -233,7 +234,9 @@ export const MenuBar: React.FC<MenuBarProps> = ({
                   role="menu"
                   className="absolute left-0 top-full mt-1 w-80 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md shadow-lg z-50"
                 >
-                  {menu.items.map((item) => (
+                  {menu.items
+                    .filter((item) => !(isDesktopApp && item.action === 'desktop-export'))
+                    .map((item) => (
                     <React.Fragment key={item.label}>
                       {item.dividerBefore && (
                         <div className="my-1 border-t border-slate-200 dark:border-slate-800" />
@@ -255,7 +258,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
                         )}
                       </button>
                     </React.Fragment>
-                  ))}
+                    ))}
                 </div>
               )}
             </div>
@@ -381,15 +384,17 @@ export const MenuBar: React.FC<MenuBarProps> = ({
           >
             <Wrench className="w-3.5 h-3.5" />
           </button>
-          <button
-            type="button"
-            onClick={() => onAction('desktop-export')}
-            aria-label="Projeto Desktop Electron"
-            title="Projeto Desktop Electron"
-            className="p-1.5 rounded text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors"
-          >
-            <Laptop className="w-3.5 h-3.5" />
-          </button>
+          {!isDesktopApp && (
+            <button
+              type="button"
+              onClick={() => onAction('desktop-export')}
+              aria-label="Projeto Desktop Electron"
+              title="Projeto Desktop Electron"
+              className="p-1.5 rounded text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors"
+            >
+              <Laptop className="w-3.5 h-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={onToggleTheme}
