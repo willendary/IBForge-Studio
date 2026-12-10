@@ -707,13 +707,14 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    const colTypes = Object.fromEntries(table.columns.map((c) => [c.name, c.dataType]));
                     downloadTextFile(
                       `${table.name.toLowerCase()}_inserts.sql`,
-                      rowsToSqlInserts(table.name, table.columns.map((c) => c.name), table.rows),
+                      rowsToSqlInserts(table.name, table.columns.map((c) => c.name), table.rows, colTypes),
                       'text/plain;charset=utf-8'
-                    )
-                  }
+                    );
+                  }}
                   className="px-2.5 py-1.5 text-xs border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1"
                 >
                   <Download className="w-3.5 h-3.5" /> SQL INSERTs

@@ -15,6 +15,12 @@ import {
   Activity,
   BookOpen,
   RotateCw,
+  Pin,
+  PinOff,
+  FolderOpen,
+  Save,
+  AlertTriangle,
+  RotateCcw,
 } from 'lucide-react';
 import {
   DatabaseFolder,
@@ -103,21 +109,62 @@ import {
   PrivacyTelemetryModal,
   RegisterDbModal,
 } from './components/Modals';
+import { SavedQueriesPanel } from './components/SavedQueriesPanel';
+import { base64ToBytes, decodeSqlBytes, SqlFileEncoding } from './engine/sqlFileEncoding';
+import { openLocalSqlFile, readDroppedSqlFile, saveLocalSqlFile } from './engine/desktopFiles';
+import {
+  exportConnectionsToJson,
+  mergeImportedConnections,
+  parseConnectionsImportJson,
+} from './engine/connectionsTransfer';
+import {
+  createSavedQuery,
+  loadSavedQueries,
+  persistSavedQueries,
+  SavedQueryItem,
+} from './engine/savedQueries';
+import {
+  clampExplorerWidth,
+  DEFAULT_EXPLORER_WIDTH,
+  getTabsToCloseOthers,
+  getTabsToCloseRight,
+  loadWorkspaceLayoutPrefs,
+  reorderTabs,
+  saveWorkspaceLayoutPrefs,
+  toggleTabPinned,
+  WorkspaceLayoutPrefs,
+} from './engine/workspaceLayout';
+import { downloadTextFile } from './utils/exportUtils';
 
 type WorkspaceTab =
-  | { id: string; kind: 'SQL'; title: string; dbId: string; sql: string; executedSql?: string; result: QueryResult | null }
-  | { id: string; kind: 'TABLE'; title: string; dbId: string; tableName: string }
-  | { id: string; kind: 'OBJECT'; title: string; dbId: string; category: ObjectCategory; objectName: string }
-  | { id: string; kind: 'DESIGNER'; title: string; dbId: string }
-  | { id: string; kind: 'QUERY_BUILDER'; title: string; dbId: string }
-  | { id: string; kind: 'SCRIPT_EXEC'; title: string; dbId: string; initialScript?: string }
-  | { id: string; kind: 'IBEBLOCK'; title: string; dbId: string }
-  | { id: string; kind: 'COMPARER'; title: string; initialMode: 'SCHEMA' | 'DATA' }
-  | { id: string; kind: 'EXTRACT'; title: string; dbId: string }
-  | { id: string; kind: 'SERVICES'; title: string; dbId: string; initialView: ServiceSubView }
-  | { id: string; kind: 'SEARCH'; title: string; dbId: string }
-  | { id: string; kind: 'DBA_SUITE'; title: string; dbId: string; initialSubTab: DbaSubTab }
-  | { id: string; kind: 'DATA_ENG'; title: string; dbId: string; initialSubTab: EngineeringSubTab };
+  | {
+      id: string;
+      kind: 'SQL';
+      title: string;
+      dbId: string;
+      sql: string;
+      executedSql?: string;
+      result: QueryResult | null;
+      pinned?: boolean;
+      filePath?: string;
+      fileName?: string;
+      encoding?: SqlFileEncoding;
+      savedSql?: string;
+      rawBase64?: string;
+      dirty?: boolean;
+    }
+  | { id: string; kind: 'TABLE'; title: string; dbId: string; tableName: string; pinned?: boolean }
+  | { id: string; kind: 'OBJECT'; title: string; dbId: string; category: ObjectCategory; objectName: string; pinned?: boolean }
+  | { id: string; kind: 'DESIGNER'; title: string; dbId: string; pinned?: boolean }
+  | { id: string; kind: 'QUERY_BUILDER'; title: string; dbId: string; pinned?: boolean }
+  | { id: string; kind: 'SCRIPT_EXEC'; title: string; dbId: string; initialScript?: string; pinned?: boolean }
+  | { id: string; kind: 'IBEBLOCK'; title: string; dbId: string; pinned?: boolean }
+  | { id: string; kind: 'COMPARER'; title: string; initialMode: 'SCHEMA' | 'DATA'; pinned?: boolean }
+  | { id: string; kind: 'EXTRACT'; title: string; dbId: string; pinned?: boolean }
+  | { id: string; kind: 'SERVICES'; title: string; dbId: string; initialView: ServiceSubView; pinned?: boolean }
+  | { id: string; kind: 'SEARCH'; title: string; dbId: string; pinned?: boolean }
+  | { id: string; kind: 'DBA_SUITE'; title: string; dbId: string; initialSubTab: DbaSubTab; pinned?: boolean }
+  | { id: string; kind: 'DATA_ENG'; title: string; dbId: string; initialSubTab: EngineeringSubTab; pinned?: boolean };
 
 const INITIAL_SQL = `SELECT
   c.ID,
@@ -140,6 +187,10 @@ interface SavedSqlTab {
   title: string;
   dbId: string;
   sql: string;
+  pinned?: boolean;
+  filePath?: string;
+  fileName?: string;
+  encoding?: SqlFileEncoding;
 }
 
 function loadSavedSqlTabs(fallbackDb: FirebirdDatabase): { tabs: WorkspaceTab[]; activeTabId: string } {
@@ -160,6 +211,12 @@ function loadSavedSqlTabs(fallbackDb: FirebirdDatabase): { tabs: WorkspaceTab[];
             dbId: t.dbId || fallbackDb.id,
             sql: t.sql,
             result: null,
+            pinned: Boolean(t.pinned),
+            filePath: t.filePath,
+            fileName: t.fileName,
+            encoding: t.encoding === 'WIN1252' ? 'WIN1252' : 'UTF-8',
+            savedSql: t.filePath || t.fileName ? t.sql : undefined,
+            dirty: false,
           }));
         if (restored.length > 0) {
           const validActive = restored.some((t) => t.id === parsed.activeTabId)
@@ -327,6 +384,42 @@ export default function App() {
     }
   }, [appVersion]);
 
+  // Workspace layout preferences (#9), Saved Queries (#54), Advanced Tabs (#5), Local .SQL files (#17)
+  const [layoutPrefs, setLayoutPrefs] = useState<WorkspaceLayoutPrefs>(() => loadWorkspaceLayoutPrefs());
+  const [isResizingExplorer, setIsResizingExplorer] = useState(false);
+  const [savedQueries, setSavedQueries] = useState<SavedQueryItem[]>(() => loadSavedQueries());
+  const [sidebarView, setSidebarView] = useState<'EXPLORER' | 'FAVORITES'>('EXPLORER');
+  const [closedTabsStack, setClosedTabsStack] = useState<WorkspaceTab[]>([]);
+  const [draggedTabId, setDraggedTabId] = useState<string | null>(null);
+  const [dragOverTabId, setDragOverTabId] = useState<string | null>(null);
+  const [tabContextMenu, setTabContextMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
+  const [pendingCloseTabId, setPendingCloseTabId] = useState<string | null>(null);
+  const [isFileDragging, setIsFileDragging] = useState(false);
+  const fileDragCounterRef = useRef(0);
+  const importConnInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    saveWorkspaceLayoutPrefs(layoutPrefs);
+  }, [layoutPrefs]);
+
+  useEffect(() => {
+    persistSavedQueries(savedQueries);
+  }, [savedQueries]);
+
+  useEffect(() => {
+    if (!tabContextMenu) return;
+    const close = () => setTabContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [tabContextMenu]);
+
   // Persist open SQL tabs automatically so user work survives restarts
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -334,7 +427,16 @@ export default function App() {
         const sqlTabs: SavedSqlTab[] = tabs
           .filter((t): t is Extract<WorkspaceTab, { kind: 'SQL' }> => t.kind === 'SQL')
           .slice(0, 20)
-          .map((t) => ({ id: t.id, title: t.title, dbId: t.dbId, sql: t.sql }));
+          .map((t) => ({
+            id: t.id,
+            title: t.title,
+            dbId: t.dbId,
+            sql: t.sql,
+            pinned: t.pinned,
+            filePath: t.filePath,
+            fileName: t.fileName,
+            encoding: t.encoding,
+          }));
         localStorage.setItem(
           SQL_TABS_STORAGE_KEY,
           JSON.stringify({ tabs: sqlTabs, activeTabId })
@@ -743,6 +845,7 @@ export default function App() {
 
   // Keep the workspace renderable after the user removes the last saved connection.
   const activeDb = databases.find((d) => d.id === activeDbId) || databases[0] || createEmptyDatabaseProfile();
+  const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
 
   const getTxState = (dbId: string): TransactionState => {
     return (
@@ -792,17 +895,127 @@ export default function App() {
     setActiveTabId(tab.id);
   }, []);
 
-  const closeTab = (tabId: string) => {
-    setTabs((prev) => {
-      const idx = prev.findIndex((t) => t.id === tabId);
-      const next = prev.filter((t) => t.id !== tabId);
-      if (activeTabId === tabId) {
-        const fallback = next[Math.max(0, idx - 1)];
-        setActiveTabId(fallback ? fallback.id : '');
+  const forceCloseTab = useCallback(
+    (tabId: string) => {
+      setTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === tabId);
+        if (idx === -1) return prev;
+        const closing = prev[idx];
+        setClosedTabsStack((stack) => [closing, ...stack.filter((s) => s.id !== closing.id)].slice(0, 15));
+        const next = prev.filter((t) => t.id !== tabId);
+        if (activeTabId === tabId) {
+          const fallback = next[Math.max(0, idx - 1)];
+          setActiveTabId(fallback ? fallback.id : '');
+        }
+        return next;
+      });
+    },
+    [activeTabId]
+  );
+
+  const closeTab = useCallback(
+    (tabId: string) => {
+      const target = tabs.find((t) => t.id === tabId);
+      if (!target) return;
+      if (target.kind === 'SQL' && target.dirty) {
+        setPendingCloseTabId(tabId);
+        return;
       }
-      return next;
+      forceCloseTab(tabId);
+    },
+    [tabs, forceCloseTab]
+  );
+
+  const handleReopenClosedTab = useCallback(() => {
+    setClosedTabsStack((stack) => {
+      if (stack.length === 0) return stack;
+      const [latest, ...rest] = stack;
+      setTabs((prev) => {
+        if (prev.some((t) => t.id === latest.id)) return prev;
+        return [...prev, latest];
+      });
+      setActiveTabId(latest.id);
+      return rest;
     });
-  };
+  }, []);
+
+  const handleTogglePinTab = useCallback((tabId: string) => {
+    setTabs((prev) => toggleTabPinned(prev, tabId));
+  }, []);
+
+  const handleReorderTabs = useCallback((draggedId: string, targetId: string) => {
+    setTabs((prev) => reorderTabs(prev, draggedId, targetId));
+  }, []);
+
+  const handleCloseOtherTabs = useCallback(
+    (keepTabId: string) => {
+      const candidateTabs = getTabsToCloseOthers(tabs, keepTabId);
+      const dirtySkipped = candidateTabs.filter((t) => t.kind === 'SQL' && t.dirty);
+      const safeIds = new Set(
+        candidateTabs.filter((t) => !(t.kind === 'SQL' && t.dirty)).map((t) => t.id)
+      );
+      if (safeIds.size === 0) {
+        if (dirtySkipped.length > 0) {
+          setUpdateBannerMsg(`${dirtySkipped.length} aba(s) com alterações não salvas foram mantidas abertas.`);
+        }
+        return;
+      }
+      const removed = tabs.filter((t) => safeIds.has(t.id));
+      setClosedTabsStack((stack) => [...removed.reverse(), ...stack].slice(0, 15));
+      setTabs((prev) => prev.filter((t) => !safeIds.has(t.id)));
+      setActiveTabId(keepTabId);
+      if (dirtySkipped.length > 0) {
+        setUpdateBannerMsg(`${dirtySkipped.length} aba(s) com alterações não salvas foram preservadas.`);
+      }
+    },
+    [tabs]
+  );
+
+  const handleCloseTabsRight = useCallback(
+    (pivotTabId: string) => {
+      const candidateTabs = getTabsToCloseRight(tabs, pivotTabId);
+      const dirtySkipped = candidateTabs.filter((t) => t.kind === 'SQL' && t.dirty);
+      const safeIds = new Set(
+        candidateTabs.filter((t) => !(t.kind === 'SQL' && t.dirty)).map((t) => t.id)
+      );
+      if (safeIds.size === 0) {
+        if (dirtySkipped.length > 0) {
+          setUpdateBannerMsg(`${dirtySkipped.length} aba(s) à direita com alterações não salvas foram mantidas.`);
+        }
+        return;
+      }
+      const removed = tabs.filter((t) => safeIds.has(t.id));
+      setClosedTabsStack((stack) => [...removed.reverse(), ...stack].slice(0, 15));
+      setTabs((prev) => {
+        const next = prev.filter((t) => !safeIds.has(t.id));
+        if (safeIds.has(activeTabId)) {
+          setActiveTabId(pivotTabId);
+        }
+        return next;
+      });
+      if (dirtySkipped.length > 0) {
+        setUpdateBannerMsg(`${dirtySkipped.length} aba(s) com alterações não salvas foram preservadas.`);
+      }
+    },
+    [tabs, activeTabId]
+  );
+
+  // Resizable Database Explorer vertical splitter (#9)
+  const handleExplorerSplitterMouseDown = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    setIsResizingExplorer(true);
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      const nextWidth = clampExplorerWidth(moveEvent.clientX);
+      setLayoutPrefs((prev) => ({ ...prev, explorerWidth: nextWidth }));
+    };
+    const onMouseUp = () => {
+      setIsResizingExplorer(false);
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+  }, []);
 
   // Mutate a database with transaction snapshot awareness
   const updateDatabase = useCallback(
@@ -1521,6 +1734,188 @@ export default function App() {
     [databases, getTxState, refreshMetadata]
   );
 
+  // Local .SQL File I/O (#17)
+  const openLocalSqlIntoTab = useCallback(
+    (payload: {
+      filePath?: string;
+      fileName: string;
+      content: string;
+      encoding: SqlFileEncoding;
+      rawBase64?: string;
+    }) => {
+      if (payload.filePath) {
+        const existing = tabs.find(
+          (t) => t.kind === 'SQL' && t.filePath === payload.filePath
+        );
+        if (existing) {
+          setActiveTabId(existing.id);
+          return;
+        }
+      }
+      const id = `tab-sql-file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      openOrFocusTab({
+        id,
+        kind: 'SQL',
+        title: payload.fileName,
+        dbId: activeDb.id,
+        sql: payload.content,
+        result: null,
+        filePath: payload.filePath,
+        fileName: payload.fileName,
+        encoding: payload.encoding,
+        savedSql: payload.content,
+        rawBase64: payload.rawBase64,
+        dirty: false,
+      });
+    },
+    [tabs, activeDb.id, openOrFocusTab]
+  );
+
+  const handleOpenSqlFile = useCallback(async () => {
+    const res = await openLocalSqlFile();
+    if (res.canceled) return;
+    if (!res.ok) {
+      setUpdateBannerMsg(res.error || 'Não foi possível abrir o arquivo .SQL.');
+      return;
+    }
+    openLocalSqlIntoTab({
+      filePath: res.filePath,
+      fileName: res.fileName || 'script.sql',
+      content: res.content || '',
+      encoding: res.encoding || 'UTF-8',
+      rawBase64: res.rawBase64,
+    });
+    setUpdateBannerMsg(
+      `Arquivo "${res.fileName || 'script.sql'}" aberto (${res.encoding || 'UTF-8'}).`
+    );
+  }, [openLocalSqlIntoTab]);
+
+  const handleSaveSqlTab = useCallback(
+    async (tabId: string, forceSaveAs = false): Promise<boolean> => {
+      const target = tabs.find((t) => t.id === tabId);
+      if (!target || target.kind !== 'SQL') return false;
+      const encoding: SqlFileEncoding = target.encoding || 'UTF-8';
+      const suggested =
+        target.fileName ||
+        `${target.title.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'consulta'}.sql`;
+      const res = await saveLocalSqlFile({
+        content: target.sql,
+        encoding,
+        filePath: forceSaveAs ? undefined : target.filePath,
+        suggestedName: suggested.toLowerCase().endsWith('.sql') ? suggested : `${suggested}.sql`,
+      });
+      if (res.canceled) return false;
+      if (!res.ok) {
+        setUpdateBannerMsg(res.error || 'Não foi possível salvar o arquivo .SQL.');
+        return false;
+      }
+      const nextName = res.fileName || target.fileName || suggested;
+      const nextPath = res.filePath || target.filePath;
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId && t.kind === 'SQL'
+            ? {
+                ...t,
+                title: nextName,
+                fileName: nextName,
+                filePath: nextPath,
+                savedSql: t.sql,
+                rawBase64: undefined,
+                dirty: false,
+              }
+            : t
+        )
+      );
+      setUpdateBannerMsg(`Arquivo "${nextName}" salvo (${encoding}).`);
+      return true;
+    },
+    [tabs]
+  );
+
+  const handleChangeSqlTabEncoding = useCallback((tabId: string, nextEncoding: SqlFileEncoding) => {
+    setTabs((prev) =>
+      prev.map((t) => {
+        if (t.id !== tabId || t.kind !== 'SQL') return t;
+        if (t.rawBase64 && !t.dirty) {
+          try {
+            const bytes = base64ToBytes(t.rawBase64);
+            const redecoded = decodeSqlBytes(bytes, nextEncoding);
+            return {
+              ...t,
+              encoding: nextEncoding,
+              sql: redecoded.text,
+              savedSql: redecoded.text,
+              dirty: false,
+            };
+          } catch {
+            return { ...t, encoding: nextEncoding };
+          }
+        }
+        return { ...t, encoding: nextEncoding };
+      })
+    );
+  }, []);
+
+  // Export & Import Connections JSON (#52b)
+  const handleExportConnections = useCallback(() => {
+    const json = exportConnectionsToJson(databases, databaseFolders, appVersion);
+    downloadTextFile('ibforge_conexoes.json', json, 'application/json;charset=utf-8');
+    setUpdateBannerMsg('Conexões e pastas exportadas para "ibforge_conexoes.json" (sem senhas).');
+  }, [databases, databaseFolders, appVersion]);
+
+  const handleImportConnectionsFile = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const parsed = parseConnectionsImportJson(text);
+        if (!parsed.ok) {
+          setUpdateBannerMsg(parsed.error || 'Arquivo JSON de conexões inválido.');
+          return;
+        }
+        const merged = mergeImportedConnections(
+          databases,
+          databaseFolders,
+          parsed.databases,
+          parsed.folders
+        );
+        setDatabaseFolders(merged.folders);
+        setDatabases(merged.databases);
+        if (merged.addedDbs > 0 && isPlaceholderDatabase(activeDb)) {
+          const firstReal = merged.databases.find((d) => !isPlaceholderDatabase(d));
+          if (firstReal) setActiveDbId(firstReal.id);
+        }
+        setUpdateBannerMsg(
+          `Importação concluída: ${merged.addedDbs} conexão(ões) e ${merged.addedFolders} pasta(s) adicionada(s)${
+            merged.skippedDbs > 0 ? ` (${merged.skippedDbs} duplicada(s) ignorada(s))` : ''
+          }.`
+        );
+      } catch (err) {
+        setUpdateBannerMsg(
+          `Erro ao importar conexões: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    },
+    [databases, databaseFolders, activeDb]
+  );
+
+  // Saved Queries (#54)
+  const handleSaveFavoriteQuery = useCallback((title: string, folder: string, sql: string) => {
+    const item = createSavedQuery({ title, folder, sql });
+    setSavedQueries((prev) => [item, ...prev]);
+    setUpdateBannerMsg(`Consulta "${item.title}" salva na pasta "${item.folder}".`);
+  }, []);
+
+  const handleDeleteFavoriteQuery = useCallback((id: string) => {
+    setSavedQueries((prev) => prev.filter((q) => q.id !== id));
+  }, []);
+
+  const handleOpenFavoriteQuery = useCallback(
+    (item: SavedQueryItem, autoRun = false) => {
+      openNewSqlTab(activeDb.id, item.sql, Boolean(autoRun));
+    },
+    [activeDb.id, openNewSqlTab]
+  );
+
   const handleToolAction = useCallback(
     (action: IdeToolAction) => {
       if (action !== 'privacy-telemetry') {
@@ -1530,6 +1925,29 @@ export default function App() {
       switch (action) {
         case 'new-sql':
           openNewSqlTab(db.id);
+          break;
+        case 'open-sql-file':
+          void handleOpenSqlFile();
+          break;
+        case 'save-sql-file':
+          if (activeTab?.kind === 'SQL') {
+            void handleSaveSqlTab(activeTab.id, false);
+          } else {
+            setUpdateBannerMsg('Abra ou selecione uma aba SQL para salvar em arquivo .SQL.');
+          }
+          break;
+        case 'save-sql-file-as':
+          if (activeTab?.kind === 'SQL') {
+            void handleSaveSqlTab(activeTab.id, true);
+          } else {
+            setUpdateBannerMsg('Abra ou selecione uma aba SQL para salvar como arquivo .SQL.');
+          }
+          break;
+        case 'export-connections':
+          handleExportConnections();
+          break;
+        case 'import-connections':
+          importConnInputRef.current?.click();
           break;
         case 'query-builder':
           openOrFocusTab({
@@ -1722,32 +2140,67 @@ export default function App() {
         }
       }
     },
-    [activeDb, openNewSqlTab, openOrFocusTab]
+    [
+      activeDb,
+      activeTab,
+      openNewSqlTab,
+      openOrFocusTab,
+      handleOpenSqlFile,
+      handleSaveSqlTab,
+      handleExportConnections,
+    ]
   );
 
-  // Global IDE keyboard shortcuts (Ctrl+K / Ctrl+Shift+P -> Command Palette, F12 -> SQL Editor, Ctrl+Shift+M -> Extract Metadata, Ctrl+Shift+F -> Search)
+  // Global IDE keyboard shortcuts (Command Palette, F12, Extract, Search, Ctrl+O/S/Shift+S, Ctrl+W, Ctrl+Shift+T)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'k') ||
-        ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p')
-      ) {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if ((mod && !e.shiftKey && key === 'k') || (mod && e.shiftKey && key === 'p')) {
         e.preventDefault();
         setShowCommandPalette((v) => !v);
-      } else if (e.key === 'F12' && !e.ctrlKey && !e.metaKey) {
+      } else if (e.key === 'F12' && !mod) {
         e.preventDefault();
         handleToolAction('new-sql');
-      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
+      } else if (mod && e.shiftKey && key === 'm') {
         e.preventDefault();
         handleToolAction('extract-metadata');
-      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+      } else if (mod && e.shiftKey && key === 'f') {
         e.preventDefault();
         handleToolAction('search-metadata');
+      } else if (mod && !e.shiftKey && !e.altKey && key === 'o') {
+        e.preventDefault();
+        void handleOpenSqlFile();
+      } else if (mod && !e.shiftKey && !e.altKey && key === 's') {
+        if (activeTab?.kind === 'SQL') {
+          e.preventDefault();
+          void handleSaveSqlTab(activeTab.id, false);
+        }
+      } else if (mod && e.shiftKey && !e.altKey && key === 's') {
+        if (activeTab?.kind === 'SQL') {
+          e.preventDefault();
+          void handleSaveSqlTab(activeTab.id, true);
+        }
+      } else if (mod && !e.shiftKey && !e.altKey && key === 'w') {
+        if (activeTab && !activeTab.pinned) {
+          e.preventDefault();
+          closeTab(activeTab.id);
+        }
+      } else if (mod && e.shiftKey && !e.altKey && key === 't') {
+        e.preventDefault();
+        handleReopenClosedTab();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleToolAction]);
+  }, [
+    handleToolAction,
+    handleOpenSqlFile,
+    handleSaveSqlTab,
+    activeTab,
+    closeTab,
+    handleReopenClosedTab,
+  ]);
 
   const handleCreateObjectSubmit = async (
     dbId: string,
@@ -1806,7 +2259,6 @@ export default function App() {
     handleOpenObject(dbId, category, name);
   };
 
-  const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
   const activeTx = getTxState(activeDb.id);
 
   const tabIcon = (kind: WorkspaceTab['kind']) => {
@@ -1864,8 +2316,92 @@ export default function App() {
     );
   }
 
+  const existingFavoriteFolders = Array.from(
+    new Set(savedQueries.map((q) => q.folder).filter(Boolean))
+  ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+
+  const handleWindowDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    fileDragCounterRef.current += 1;
+    setIsFileDragging(true);
+  };
+
+  const handleWindowDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleWindowDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    fileDragCounterRef.current = Math.max(0, fileDragCounterRef.current - 1);
+    if (fileDragCounterRef.current === 0) setIsFileDragging(false);
+  };
+
+  const handleWindowDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    fileDragCounterRef.current = 0;
+    setIsFileDragging(false);
+    const files = Array.from(e.dataTransfer.files || []);
+    if (files.length === 0) return;
+    const sqlFiles = files.filter((f) => /\.(sql|txt)$/i.test(f.name));
+    if (sqlFiles.length === 0) return;
+    e.preventDefault();
+    for (const file of sqlFiles) {
+      const res = await readDroppedSqlFile(file);
+      if (res.ok) {
+        openLocalSqlIntoTab({
+          filePath: res.filePath,
+          fileName: res.fileName || file.name,
+          content: res.content || '',
+          encoding: res.encoding || 'UTF-8',
+          rawBase64: res.rawBase64,
+        });
+      } else if (res.error) {
+        setUpdateBannerMsg(res.error);
+      }
+    }
+  };
+
   return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <div
+      onDragEnter={handleWindowDragEnter}
+      onDragOver={handleWindowDragOver}
+      onDragLeave={handleWindowDragLeave}
+      onDrop={(e) => void handleWindowDrop(e)}
+      className="relative h-screen w-screen flex flex-col overflow-hidden bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+    >
+      {/* Hidden JSON file picker for Import Connections (#52b) */}
+      <input
+        ref={importConnInputRef}
+        type="file"
+        accept=".json,application/json"
+        className="sr-only"
+        aria-label="Selecionar arquivo JSON de conexões"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void handleImportConnectionsFile(file);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Drag & Drop .SQL Overlay (#17) */}
+      {isFileDragging && (
+        <div
+          aria-live="polite"
+          className="fixed inset-0 z-50 bg-blue-950/60 backdrop-blur-[2px] flex items-center justify-center pointer-events-none"
+        >
+          <div className="px-8 py-6 rounded-xl border-2 border-dashed border-blue-400 bg-white dark:bg-slate-900 shadow-2xl text-center space-y-2">
+            <FolderOpen className="w-10 h-10 text-blue-600 dark:text-blue-400 mx-auto" />
+            <div className="font-display font-bold text-base text-slate-900 dark:text-slate-100">
+              Solte arquivos .SQL para abrir no Editor
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Detecção automática de encoding UTF-8 e Windows-1252 (ANSI)
+            </p>
+          </div>
+        </div>
+      )}
       {/* Desktop Menu Bar + Quick Tool Strip */}
       <MenuBar
         darkMode={darkMode}
@@ -1960,11 +2496,44 @@ export default function App() {
           onChangeFolderColor={handleChangeFolderColor}
           onDeleteFolder={handleDeleteFolder}
           onMoveDbToFolder={handleMoveDbToFolder}
+          width={layoutPrefs.explorerWidth}
+          onExportConnections={handleExportConnections}
+          onImportConnections={() => importConnInputRef.current?.click()}
+          savedQueriesCount={savedQueries.length}
+          activeSidebarView={sidebarView}
+          onChangeSidebarView={setSidebarView}
+          favoritesContent={
+            <SavedQueriesPanel
+              queries={savedQueries}
+              onOpenQuery={handleOpenFavoriteQuery}
+              onCreateQuery={handleSaveFavoriteQuery}
+              onDeleteQuery={handleDeleteFavoriteQuery}
+              onNotify={(msg) => setUpdateBannerMsg(msg)}
+            />
+          }
+        />
+
+        {/* Resizable Vertical Splitter between Explorer and Main Workspace (#9) */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Redimensionar largura do painel lateral"
+          data-testid="explorer-splitter"
+          onMouseDown={handleExplorerSplitterMouseDown}
+          onDoubleClick={() =>
+            setLayoutPrefs((prev) => ({ ...prev, explorerWidth: DEFAULT_EXPLORER_WIDTH }))
+          }
+          title="Arraste para redimensionar o Database Explorer (duplo clique restaura padrão)"
+          className={`w-1.5 shrink-0 cursor-col-resize transition-colors select-none ${
+            isResizingExplorer
+              ? 'bg-blue-600/60'
+              : 'bg-transparent hover:bg-blue-500/35'
+          }`}
         />
 
         {/* Center MDI Tabbed Workspace */}
         <main className="flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-white dark:bg-slate-950">
-          {/* MDI Tab Bar */}
+          {/* MDI Tab Bar (#5 Drag & Drop, Pin, Context Menu, #7 Env Badges, #17 Dirty dot) */}
           <div
             role="tablist"
             aria-label="Janelas abertas na área de trabalho"
@@ -1972,10 +2541,67 @@ export default function App() {
           >
             {tabs.map((tab) => {
               const isSelected = activeTab?.id === tab.id;
+              const tabDb = 'dbId' in tab ? databases.find((d) => d.id === tab.dbId) : undefined;
+              const env = tabDb && !isPlaceholderDatabase(tabDb) ? tabDb.environment : undefined;
+              const envShort =
+                env === 'PRODUCAO'
+                  ? 'PROD'
+                  : env === 'HOMOLOGACAO'
+                    ? 'HOM'
+                    : env === 'DESENVOLVIMENTO'
+                      ? 'DEV'
+                      : '';
+              const envBadgeCls =
+                env === 'PRODUCAO'
+                  ? 'bg-red-100 text-red-700 dark:bg-red-950/80 dark:text-red-300 border-red-300/70 dark:border-red-800'
+                  : env === 'HOMOLOGACAO'
+                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300 border-amber-300/70 dark:border-amber-800'
+                    : env === 'DESENVOLVIMENTO'
+                      ? 'bg-blue-100 text-blue-700 dark:bg-blue-950/80 dark:text-blue-300 border-blue-300/70 dark:border-blue-800'
+                      : '';
+              const isDirtySql = tab.kind === 'SQL' && Boolean(tab.dirty);
+              const isDropTarget = dragOverTabId === tab.id && draggedTabId && draggedTabId !== tab.id;
               return (
                 <div
                   key={tab.id}
-                  className={`group flex items-center gap-1.5 pl-3 pr-1.5 h-full text-xs border-r border-slate-200 dark:border-slate-800 transition-colors shrink-0 ${
+                  draggable
+                  data-tab-id={tab.id}
+                  onDragStart={(e) => {
+                    setDraggedTabId(tab.id);
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/x-ibforge-tab', tab.id);
+                  }}
+                  onDragOver={(e) => {
+                    if (!draggedTabId) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dragOverTabId !== tab.id) setDragOverTabId(tab.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverTabId === tab.id) setDragOverTabId(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const sourceId = e.dataTransfer.getData('text/x-ibforge-tab') || draggedTabId;
+                    if (sourceId && sourceId !== tab.id) {
+                      handleReorderTabs(sourceId, tab.id);
+                    }
+                    setDraggedTabId(null);
+                    setDragOverTabId(null);
+                  }}
+                  onDragEnd={() => {
+                    setDraggedTabId(null);
+                    setDragOverTabId(null);
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    const x = Math.min(e.clientX, window.innerWidth - 220);
+                    const y = Math.min(e.clientY, window.innerHeight - 190);
+                    setTabContextMenu({ tabId: tab.id, x, y });
+                  }}
+                  className={`group flex items-center gap-1.5 pl-2.5 pr-1.5 h-full text-xs border-r border-slate-200 dark:border-slate-800 transition-colors shrink-0 ${
+                    isDropTarget ? 'border-l-2 border-l-blue-600 bg-blue-50/70 dark:bg-blue-950/50' : ''
+                  } ${
                     isSelected
                       ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-semibold border-t-2 border-t-blue-700 dark:border-t-blue-400'
                       : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-slate-800/60'
@@ -1988,17 +2614,52 @@ export default function App() {
                     onClick={() => setActiveTabId(tab.id)}
                     className="flex items-center gap-1.5 whitespace-nowrap"
                   >
+                    {tab.pinned && (
+                      <Pin
+                        className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0"
+                        aria-label="Aba fixada"
+                      />
+                    )}
                     <span aria-hidden="true">{tabIcon(tab.kind)}</span>
-                    <span className="max-w-[190px] truncate">{tab.title}</span>
+                    <span className="max-w-[170px] truncate">{tab.title}</span>
+                    {isDirtySql && (
+                      <span
+                        data-testid="tab-dirty-dot"
+                        title="Alterações não salvas"
+                        aria-label="Alterações não salvas"
+                        className="w-2 h-2 rounded-full bg-amber-500 shrink-0"
+                      />
+                    )}
+                    {envShort && (
+                      <span
+                        data-testid={`tab-env-${envShort}`}
+                        title={`Ambiente: ${env}`}
+                        className={`px-1 py-0 text-[9px] font-mono font-bold leading-4 rounded border ${envBadgeCls}`}
+                      >
+                        {envShort}
+                      </span>
+                    )}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => closeTab(tab.id)}
-                    aria-label={`Fechar aba ${tab.title}`}
-                    className="p-0.5 rounded text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
+                  {tab.pinned ? (
+                    <button
+                      type="button"
+                      onClick={() => handleTogglePinTab(tab.id)}
+                      aria-label={`Desafixar aba ${tab.title}`}
+                      title="Desafixar aba"
+                      className="p-0.5 rounded text-blue-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <PinOff className="w-3 h-3" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => closeTab(tab.id)}
+                      aria-label={`Fechar aba ${tab.title}`}
+                      className="p-0.5 rounded text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
                 </div>
               );
             })}
@@ -2014,13 +2675,24 @@ export default function App() {
                 <p className="text-xs text-slate-500 max-w-md">
                   Selecione qualquer objeto no Database Explorer à esquerda ou abra uma ferramenta na barra superior (Editor SQL F12, Diagrama ER, Comparador, IBEBlock ou Serviços gbak/gstat).
                 </p>
-                <button
-                  type="button"
-                  onClick={() => openNewSqlTab(activeDb.id)}
-                  className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded"
-                >
-                  Abrir Editor SQL (F12)
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openNewSqlTab(activeDb.id)}
+                    className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded"
+                  >
+                    Abrir Editor SQL (F12)
+                  </button>
+                  {closedTabsStack.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleReopenClosedTab}
+                      className="px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded flex items-center gap-1.5"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" /> Reabrir Última Aba (Ctrl+Shift+T)
+                    </button>
+                  )}
+                </div>
               </div>
             ) : activeTab.kind === 'SQL' ? (
               (() => {
@@ -2028,14 +2700,18 @@ export default function App() {
                 const tabTx = getTxState(tabDb.id);
                 return (
                   <SqlEditorTab
+                    tabId={activeTab.id}
                     db={tabDb}
                     sql={activeTab.sql}
                     executedSql={activeTab.executedSql}
                     onChangeSql={(nextSql) =>
                       setTabs((prev) =>
-                        prev.map((t) =>
-                          t.id === activeTab.id && t.kind === 'SQL' ? { ...t, sql: nextSql } : t
-                        )
+                        prev.map((t) => {
+                          if (t.id !== activeTab.id || t.kind !== 'SQL') return t;
+                          const hasFile = Boolean(t.filePath || t.fileName);
+                          const isDirty = hasFile ? nextSql !== (t.savedSql ?? '') : t.dirty;
+                          return { ...t, sql: nextSql, dirty: isDirty };
+                        })
                       )
                     }
                     result={activeTab.result}
@@ -2065,6 +2741,22 @@ export default function App() {
                       }))
                     }
                     onOpenBlob={(title, value, onSave) => setBlobModal({ title, value, onSave })}
+                    onNavigateToDefinition={(def) => handleOpenObject(tabDb.id, def.category, def.name)}
+                    filePath={activeTab.filePath}
+                    fileName={activeTab.fileName}
+                    encoding={activeTab.encoding || 'UTF-8'}
+                    dirty={Boolean(activeTab.dirty)}
+                    onOpenSqlFile={() => void handleOpenSqlFile()}
+                    onSaveSqlFile={() => void handleSaveSqlTab(activeTab.id, false)}
+                    onSaveSqlFileAs={() => void handleSaveSqlTab(activeTab.id, true)}
+                    onChangeEncoding={(enc) => handleChangeSqlTabEncoding(activeTab.id, enc)}
+                    onSaveFavorite={handleSaveFavoriteQuery}
+                    existingFavoriteFolders={existingFavoriteFolders}
+                    onOpenSqlInNewTab={(snippet) => openNewSqlTab(tabDb.id, snippet, false)}
+                    editorHeightPct={layoutPrefs.sqlEditorHeightPct}
+                    onChangeEditorHeightPct={(pct) =>
+                      setLayoutPrefs((prev) => ({ ...prev, sqlEditorHeightPct: pct }))
+                    }
                   />
                 );
               })()
@@ -2096,6 +2788,7 @@ export default function App() {
                     onUpdateDb={(fn, msg) => updateDatabase(tabDb.id, fn, msg, false)}
                     onOpenInSql={(sql) => openNewSqlTab(tabDb.id, sql, true)}
                     onRunSql={(sql) => runComponentSql(tabDb.id, sql)}
+                    onNavigateToDefinition={(def) => handleOpenObject(tabDb.id, def.category, def.name)}
                   />
                 );
               })()
@@ -2131,11 +2824,13 @@ export default function App() {
                 return (
                   <ScriptExecutiveTab
                     key={`${activeTab.id}-${activeTab.initialScript?.length || 0}`}
+                    tabId={activeTab.id}
                     db={tabDb}
                     initialScript={activeTab.initialScript}
                     onRunScript={(script, stopOnError) =>
                       handleRunScript(tabDb.id, script, stopOnError)
                     }
+                    onNavigateToDefinition={(def) => handleOpenObject(tabDb.id, def.category, def.name)}
                   />
                 );
               })()
@@ -2459,6 +3154,156 @@ export default function App() {
           onToggleTheme={() => setDarkMode((d) => !d)}
         />
       )}
+
+      {/* Tab Bar Right-Click Context Menu (#5) */}
+      {tabContextMenu && (() => {
+        const ctxTab = tabs.find((t) => t.id === tabContextMenu.tabId);
+        if (!ctxTab) return null;
+        const canCloseOthers = getTabsToCloseOthers(tabs, ctxTab.id).length > 0;
+        const canCloseRight = getTabsToCloseRight(tabs, ctxTab.id).length > 0;
+        return (
+          <div
+            role="menu"
+            aria-label="Opções da aba"
+            style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-50 w-60 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md shadow-xl text-xs"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                handleTogglePinTab(ctxTab.id);
+                setTabContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+            >
+              {ctxTab.pinned ? (
+                <PinOff className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+              ) : (
+                <Pin className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+              )}
+              {ctxTab.pinned ? 'Desafixar aba' : 'Fixar aba'}
+            </button>
+            <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!canCloseOthers}
+              onClick={() => {
+                handleCloseOtherTabs(ctxTab.id);
+                setTabContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 disabled:opacity-40 flex items-center justify-between"
+            >
+              <span>Fechar outras abas</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!canCloseRight}
+              onClick={() => {
+                handleCloseTabsRight(ctxTab.id);
+                setTabContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 disabled:opacity-40 flex items-center justify-between"
+            >
+              <span>Fechar abas à direita</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={closedTabsStack.length === 0}
+              onClick={() => {
+                handleReopenClosedTab();
+                setTabContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 disabled:opacity-40 flex items-center justify-between"
+            >
+              <span>Reabrir última fechada</span>
+              <span className="font-mono text-[10px] text-slate-400">Ctrl+Shift+T</span>
+            </button>
+            <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+            <button
+              type="button"
+              role="menuitem"
+              disabled={Boolean(ctxTab.pinned)}
+              onClick={() => {
+                closeTab(ctxTab.id);
+                setTabContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 text-left text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 disabled:opacity-40 flex items-center justify-between"
+            >
+              <span>Fechar aba</span>
+              <span className="font-mono text-[10px] text-slate-400">Ctrl+W</span>
+            </button>
+          </div>
+        );
+      })()}
+
+      {/* Unsaved .SQL File Close Confirmation Modal (#17) */}
+      {pendingCloseTabId && (() => {
+        const pendingTab = tabs.find((t) => t.id === pendingCloseTabId);
+        if (!pendingTab) return null;
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="dirty-close-title"
+            className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          >
+            <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-2xl p-5 space-y-4">
+              <div className="flex items-start gap-3">
+                <div className="p-2 rounded-full bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-400 shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div className="space-y-1">
+                  <h2 id="dirty-close-title" className="font-display font-bold text-sm text-slate-900 dark:text-slate-100">
+                    Alterações não salvas em "{pendingTab.title}"
+                  </h2>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    O arquivo SQL foi modificado. Deseja salvar antes de fechar esta aba?
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPendingCloseTabId(null)}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const id = pendingCloseTabId;
+                    setPendingCloseTabId(null);
+                    forceCloseTab(id);
+                  }}
+                  className="px-3 py-1.5 text-xs font-semibold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 hover:bg-red-100 dark:hover:bg-red-900/60 rounded"
+                >
+                  Descartar alterações
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const id = pendingCloseTabId;
+                    const saved = await handleSaveSqlTab(id, false);
+                    if (saved) {
+                      setPendingCloseTabId(null);
+                      forceCloseTab(id);
+                    }
+                  }}
+                  className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded flex items-center gap-1.5"
+                >
+                  <Save className="w-3.5 h-3.5" /> Salvar e fechar
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {showWhatsNew && !showWebSplash && (
         <WhatsNewModal currentVersion={appVersion} onClose={dismissWhatsNew} />

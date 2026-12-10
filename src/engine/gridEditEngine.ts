@@ -243,7 +243,17 @@ function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }
 
-const ISO_UTC_REGEX = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO_UTC_REGEX =
+  /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})$/;
+const FB_DATE_REGEX = /^(\d{4}-\d{2}-\d{2})$/;
+const FB_TIME_REGEX = /^(\d{2}:\d{2}:\d{2})(?:\.(\d+))?$/;
+const FB_TIMESTAMP_REGEX = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?$/;
+
+function trimZeroFraction(frac?: string): string {
+  if (!frac) return '';
+  const trimmed = frac.replace(/0+$/, '');
+  return trimmed ? `.${trimmed}` : '';
+}
 
 export function isDateType(dataType: string): boolean {
   return /^DATE$/i.test(dataType.trim());
@@ -267,21 +277,55 @@ export function isBooleanType(dataType: string): boolean {
   return /^BOOLEAN$/i.test(dataType.trim());
 }
 
+function isStringType(dataType: string): boolean {
+  return /^(VAR)?CHAR|CSTRING|BLOB/i.test(dataType.trim());
+}
+
 /**
- * Formats a cell value cleanly for display or editing (converts ISO timestamps returned by
- * node-firebird into human/Firebird-friendly local YYYY-MM-DD / YYYY-MM-DD HH:mm:ss strings).
+ * Formats a temporal cell value cleanly for display, editing, and Firebird SQL literals.
+ * Handles direct node-firebird `dateStrings` (`YYYY-MM-DD`, `HH:MM:SS.ffff`, `YYYY-MM-DD HH:MM:SS.ffff`)
+ * as well as legacy ISO 8601 UTC strings (`2027-01-01T03:00:00.000Z`) without shifting DATE days.
  */
 export function formatTemporalValue(val: SqlValue, dataType: string): string {
   if (val === null || val === undefined) return '';
-  const str = String(val);
-  if (ISO_UTC_REGEX.test(str)) {
+  const str = String(val).trim();
+
+  const directTs = FB_TIMESTAMP_REGEX.exec(str);
+  if (directTs) {
+    const ymd = directTs[1];
+    const hms = `${directTs[2]}${trimZeroFraction(directTs[3])}`;
+    if (isDateType(dataType)) return ymd;
+    if (isTimeType(dataType)) return hms;
+    return `${ymd} ${hms}`;
+  }
+
+  const directDate = FB_DATE_REGEX.exec(str);
+  if (directDate) {
+    return directDate[1];
+  }
+
+  const directTime = FB_TIME_REGEX.exec(str);
+  if (directTime) {
+    return `${directTime[1]}${trimZeroFraction(directTime[2])}`;
+  }
+
+  const isoMatch = ISO_UTC_REGEX.exec(str);
+  if (isoMatch) {
+    const [, isoYmd, isoHms, isoFrac, tz] = isoMatch;
+    if (tz === 'Z') {
+      // Preserve calendar date & wall clock cleanly without local-TZ day shift bugs
+      if (isDateType(dataType)) return isoYmd;
+      const frac = trimZeroFraction(isoFrac);
+      if (isTimeType(dataType)) return `${isoHms}${frac}`;
+      return `${isoYmd} ${isoHms}${frac}`;
+    }
     const d = new Date(str);
     if (!Number.isNaN(d.getTime())) {
       const ymd = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
       const hms = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
       if (isDateType(dataType)) return ymd;
       if (isTimeType(dataType)) return hms;
-      if (isTimestampType(dataType)) return `${ymd} ${hms}`;
+      return `${ymd} ${hms}`;
     }
   }
   return str;
@@ -370,11 +414,39 @@ export function toFirebirdSqlLiteral(val: SqlValue, dataType = ''): string {
   if (val === null || val === undefined) return 'NULL';
   if (typeof val === 'number') return Number.isFinite(val) ? String(val) : 'NULL';
   if (typeof val === 'boolean') return val ? 'TRUE' : 'FALSE';
-  const formatted =
-    isDateType(dataType) || isTimestampType(dataType) || isTimeType(dataType)
-      ? formatTemporalValue(val, dataType)
-      : String(val);
-  return `'${formatted.replace(/'/g, "''")}'`;
+
+  if (isDateType(dataType)) {
+    const formatted = formatTemporalValue(val, 'DATE');
+    if (FB_DATE_REGEX.test(formatted)) {
+      return `DATE '${formatted}'`;
+    }
+    return `'${formatted.replace(/'/g, "''")}'`;
+  }
+  if (isTimeType(dataType)) {
+    const formatted = formatTemporalValue(val, 'TIME');
+    if (FB_TIME_REGEX.test(formatted)) {
+      return `TIME '${formatted}'`;
+    }
+    return `'${formatted.replace(/'/g, "''")}'`;
+  }
+  if (isTimestampType(dataType)) {
+    const formatted = formatTemporalValue(val, 'TIMESTAMP');
+    if (FB_TIMESTAMP_REGEX.test(formatted)) {
+      return `TIMESTAMP '${formatted}'`;
+    }
+    return `'${formatted.replace(/'/g, "''")}'`;
+  }
+
+  // Fallback when column metadata type is unavailable (e.g. ad-hoc expression / empty type):
+  // never emit raw ISO UTC `YYYY-MM-DDTHH:MM:SS.000Z` which fails Firebird conversion (ISC 335544334).
+  const raw = String(val);
+  if (!isStringType(dataType) && ISO_UTC_REGEX.test(raw.trim())) {
+    const formatted = formatTemporalValue(raw, 'TIMESTAMP');
+    if (FB_TIMESTAMP_REGEX.test(formatted)) {
+      return `TIMESTAMP '${formatted}'`;
+    }
+  }
+  return `'${raw.replace(/'/g, "''")}'`;
 }
 
 function buildWhereClause(target: EditableGridTarget, originalRow: RowRecord): string {

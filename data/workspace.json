@@ -1,0 +1,134 @@
+{
+  "databases": [
+    {
+      "id": "db-erp-dev",
+      "alias": "ERP_DEV",
+      "server": "127.0.0.1",
+      "port": 3050,
+      "filePath": "C:\\dados\\erp_dev.fdb",
+      "charset": "UTF8",
+      "dialect": 3,
+      "pageSize": 8192,
+      "odsVersion": "",
+      "serverVersion": "",
+      "username": "SYSDBA",
+      "connected": false,
+      "createdAt": "2026-12-09 10:00:00",
+      "sweepInterval": 20000,
+      "pageBuffers": 2048,
+      "oldestTransaction": 1,
+      "oldestActive": 1,
+      "nextTransaction": 2,
+      "domains": [],
+      "tables": [],
+      "views": [],
+      "procedures": [],
+      "triggers": [],
+      "generators": [],
+      "exceptions": [],
+      "functions": [],
+      "packages": [],
+      "roles": [],
+      "users": [],
+      "grants": [],
+      "diagramPositions": {},
+      "role": ""
+    },
+    {
+      "id": "db-prod-1",
+      "alias": "ERP_PROD",
+      "server": "127.0.0.1",
+      "port": 3050,
+      "filePath": "C:\\Dados\\ERP.FDB",
+      "charset": "UTF8",
+      "dialect": 3,
+      "pageSize": 8192,
+      "odsVersion": "",
+      "serverVersion": "",
+      "username": "SYSDBA",
+      "connected": false,
+      "createdAt": "2026-12-10 12:15:52",
+      "sweepInterval": 20000,
+      "pageBuffers": 2048,
+      "oldestTransaction": 1,
+      "oldestActive": 1,
+      "nextTransaction": 2,
+      "domains": [],
+      "tables": [],
+      "views": [],
+      "procedures": [],
+      "triggers": [],
+      "generators": [],
+      "exceptions": [],
+      "functions": [],
+      "packages": [],
+      "roles": [],
+      "users": [],
+      "grants": [],
+      "diagramPositions": {},
+      "folderId": "fld-cli",
+      "environment": "PRODUCAO",
+      "role": ""
+    }
+  ],
+  "databaseFolders": [
+    {
+      "id": "fld-cli",
+      "name": "Clientes",
+      "color": "blue"
+    }
+  ],
+  "sqlHistory": [
+    {
+      "id": "h-1796905045614",
+      "databaseAlias": "ERP_PROD",
+      "sql": "SELECT * FROM TABELA_INEXISTENTE",
+      "executedAt": "12:17:25",
+      "durationMs": 7,
+      "rowsAffected": 1
+    },
+    {
+      "id": "h-1796905045208",
+      "databaseAlias": "ERP_PROD",
+      "sql": "SELECT ID, NOME FROM CLIENTES",
+      "executedAt": "12:17:25",
+      "durationMs": 7,
+      "rowsAffected": 1
+    },
+    {
+      "id": "h-1796904997201",
+      "databaseAlias": "ERP_PROD",
+      "sql": "SELECT * FROM TABELA_INEXISTENTE",
+      "executedAt": "12:16:37",
+      "durationMs": 7,
+      "rowsAffected": 1
+    },
+    {
+      "id": "h-1796904996726",
+      "databaseAlias": "ERP_PROD",
+      "sql": "SELECT ID, NOME FROM CLIENTES",
+      "executedAt": "12:16:36",
+      "durationMs": 7,
+      "rowsAffected": 1
+    },
+    {
+      "id": "h-1796903553615",
+      "databaseAlias": "ERP_DEV",
+      "sql": "SELECT * FROM TRIBUTOSESTADUAIS",
+      "executedAt": "11:52:33",
+      "durationMs": 4,
+      "rowsAffected": 1,
+      "success": true
+    },
+    {
+      "id": "h-1796903520666",
+      "databaseAlias": "ERP_DEV",
+      "sql": "SELECT * FROM TRIBUTOSESTADUAIS",
+      "executedAt": "11:52:00",
+      "durationMs": 4,
+      "rowsAffected": 1,
+      "success": true
+    }
+  ],
+  "updatedAt": "2026-12-10T12:17:25.809Z"
+}

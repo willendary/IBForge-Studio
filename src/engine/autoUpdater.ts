@@ -1,6 +1,6 @@
 import type { DesktopFirebirdBridge } from './desktopFirebird';
 
-export const APP_VERSION = '1.9.0';
+export const APP_VERSION = '1.10.0';
 export const DEFAULT_GITHUB_REPO = 'willendary/IBForge-Studio';
 export const UPDATER_CONFIG_KEY = 'ibforge_updater_config_v1';
 
@@ -128,6 +128,44 @@ export interface DesktopTelemetryBridge {
   ) => Promise<{ sent: boolean; reason?: string; status?: number }>;
 }
 
+export interface DesktopFilesBridge {
+  openSql: (defaultPath?: string) => Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    filePath?: string;
+    fileName?: string;
+    base64?: string;
+    error?: string;
+  }>;
+  readSql: (filePath: string) => Promise<{
+    ok: boolean;
+    filePath?: string;
+    fileName?: string;
+    base64?: string;
+    error?: string;
+  }>;
+  saveSql: (
+    filePath: string,
+    base64: string
+  ) => Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    filePath?: string;
+    fileName?: string;
+    error?: string;
+  }>;
+  saveSqlAs: (
+    defaultPath: string,
+    base64: string
+  ) => Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    filePath?: string;
+    fileName?: string;
+    error?: string;
+  }>;
+}
+
 declare global {
   interface Window {
     ibforgeDesktop?: {
@@ -137,6 +175,7 @@ declare global {
       firebird?: DesktopFirebirdBridge;
       credentials?: DesktopCredentialsBridge;
       dialog?: DesktopDialogBridge;
+      files?: DesktopFilesBridge;
       telemetry?: DesktopTelemetryBridge;
     };
   }

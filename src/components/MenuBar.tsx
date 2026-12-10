@@ -62,7 +62,12 @@ export type IdeToolAction =
   | 'check-updates'
   | 'whats-new'
   | 'privacy-telemetry'
-  | 'command-palette';
+  | 'command-palette'
+  | 'open-sql-file'
+  | 'save-sql-file'
+  | 'save-sql-file-as'
+  | 'export-connections'
+  | 'import-connections';
 
 interface MenuBarProps {
   darkMode: boolean;
@@ -89,6 +94,8 @@ const MENUS: MenuGroup[] = [
       { label: 'Registrar / Criar Banco (.FDB)...', shortcut: 'Ctrl+N', action: 'register-db' },
       { label: 'Nova Tabela...', action: 'create-table' },
       { label: 'Perfil de Ambiente, fbclient.dll & SSH...', action: 'dba-profile' },
+      { label: 'Exportar Conexões e Pastas (JSON)...', action: 'export-connections', dividerBefore: true },
+      { label: 'Importar Conexões e Pastas (JSON)...', action: 'import-connections' },
       { label: 'Extrair Metadados (DDL Completo)', shortcut: 'Ctrl+Shift+M', action: 'extract-metadata', dividerBefore: true },
       { label: 'Documentação Técnica & Git por Objeto', action: 'eng-docs-git' },
       { label: 'Histórico de Versões DDL & Diff', action: 'eng-version-history' },
@@ -102,7 +109,10 @@ const MENUS: MenuGroup[] = [
     label: 'Ferramentas',
     items: [
       { label: 'Editor SQL', shortcut: 'F12', action: 'new-sql' },
-      { label: 'Construtor Visual de Consultas', action: 'query-builder' },
+      { label: 'Abrir arquivo .SQL...', shortcut: 'Ctrl+O', action: 'open-sql-file' },
+      { label: 'Salvar arquivo .SQL', shortcut: 'Ctrl+S', action: 'save-sql-file' },
+      { label: 'Salvar .SQL como...', shortcut: 'Ctrl+Shift+S', action: 'save-sql-file-as' },
+      { label: 'Construtor Visual de Consultas', action: 'query-builder', dividerBefore: true },
       { label: 'Executor de Scripts (Script Executive)', shortcut: 'Ctrl+F12', action: 'script-executive' },
       { label: 'Automação IBEBlock', action: 'ibeblock' },
       { label: 'Designer de Banco (Diagrama ER)', action: 'er-designer', dividerBefore: true },

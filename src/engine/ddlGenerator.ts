@@ -12,6 +12,7 @@ import {
   TriggerDef,
   ViewDef,
 } from './types';
+import { toFirebirdSqlLiteral } from './gridEditEngine';
 
 export function formatSqlLiteral(val: SqlValue): string {
   if (val === null || val === undefined) return 'NULL';
@@ -300,7 +301,7 @@ export function extractDatabaseMetadata(
       if (t.rows.length === 0) continue;
       const colNames = t.columns.map((c) => c.name);
       for (const row of t.rows) {
-        const vals = colNames.map((cn) => formatSqlLiteral(row[cn] ?? null));
+        const vals = t.columns.map((c) => toFirebirdSqlLiteral(row[c.name] ?? null, c.dataType));
         sections.push(`INSERT INTO ${t.name} (${colNames.join(', ')}) VALUES (${vals.join(', ')});`);
       }
       sections.push('');

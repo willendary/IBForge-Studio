@@ -20,6 +20,7 @@ import {
 } from './gridEditEngine';
 import { resolveSqlToExecute, splitSqlStatementsWithRanges } from './sqlStatementSplitter';
 import { extractQueryAliases, getSqlCompletions, isCursorInStringOrComment } from './sqlAutocomplete';
+import { rowsToSqlInserts } from '../utils/exportUtils';
 
 test('SELECT with LEFT JOIN, GROUP BY, aggregates, and ORDER BY works accurately', () => {
   const [prod] = createInitialDatabases();
@@ -604,3 +605,46 @@ test('buildDropObjectDdl generates safe Firebird DROP statements for all categor
   assert.equal(buildDropObjectDdl(prod, 'ROLE', 'RDB_LEITOR'), 'DROP ROLE "RDB_LEITOR";');
   assert.equal(buildDropObjectDdl(prod, 'SYSTEM_TABLE', 'RDB$RELATIONS'), null);
 });
+
+test('rowsToSqlInserts and toFirebirdSqlLiteral emit Firebird-valid DATE/TIME/TIMESTAMP literals without ISO T/Z (#24)', () => {
+  assert.equal(toFirebirdSqlLiteral('2027-01-01', 'DATE'), "DATE '2027-01-01'");
+  assert.equal(toFirebirdSqlLiteral('2027-01-01T03:00:00.000Z', 'DATE'), "DATE '2027-01-01'");
+  assert.equal(toFirebirdSqlLiteral('14:35:00.0000', 'TIME'), "TIME '14:35:00'");
+  assert.equal(toFirebirdSqlLiteral('14:35:00.2500', 'TIME'), "TIME '14:35:00.25'");
+  assert.equal(
+    toFirebirdSqlLiteral('2026-12-09T19:20:00.000Z', 'TIMESTAMP'),
+    "TIMESTAMP '2026-12-09 19:20:00'"
+  );
+  // VARCHAR holding ISO-like text must NOT be converted into a DATE/TIMESTAMP literal
+  assert.equal(
+    toFirebirdSqlLiteral('2026-12-09T19:20:00.000Z', 'VARCHAR(40)'),
+    "'2026-12-09T19:20:00.000Z'"
+  );
+
+  const sql = rowsToSqlInserts(
+    'TRIBUTOSESTADUAIS',
+    ['ID', 'VIGENCIA_INICIO', 'HORA_ENVIO', 'ATUALIZADO_EM', 'OBS'],
+    [
+      {
+        ID: 10,
+        VIGENCIA_INICIO: '2027-01-01T03:00:00.000Z',
+        HORA_ENVIO: '08:15:30.0000',
+        ATUALIZADO_EM: '2026-12-09 19:20:00.5000',
+        OBS: 'Teste OK',
+      },
+    ],
+    {
+      ID: 'INTEGER',
+      VIGENCIA_INICIO: 'DATE',
+      HORA_ENVIO: 'TIME',
+      ATUALIZADO_EM: 'TIMESTAMP',
+      OBS: 'VARCHAR(100)',
+    }
+  );
+  assert.equal(
+    sql,
+    "INSERT INTO TRIBUTOSESTADUAIS (ID, VIGENCIA_INICIO, HORA_ENVIO, ATUALIZADO_EM, OBS) VALUES (10, DATE '2027-01-01', TIME '08:15:30', TIMESTAMP '2026-12-09 19:20:00.5', 'Teste OK');"
+  );
+  assert.equal(sql.includes('T03:00:00.000Z'), false);
+});
+

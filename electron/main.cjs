@@ -218,6 +218,117 @@ function registerCredentialsIpc() {
   });
 }
 
+const MAX_SQL_FILE_BYTES = 20 * 1024 * 1024; // 20 MB guard
+
+function registerSqlFileIpc() {
+  ipcMain.handle('ibforge:file-open-sql', async (_event, defaultPath) => {
+    try {
+      const targetWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const result = await dialog.showOpenDialog(targetWin, {
+        title: 'Abrir arquivo SQL',
+        defaultPath: defaultPath ? String(defaultPath) : undefined,
+        filters: [
+          { name: 'Scripts SQL (*.sql, *.ddl, *.psql)', extensions: ['sql', 'ddl', 'psql'] },
+          { name: 'Arquivos de texto (*.txt)', extensions: ['txt'] },
+          { name: 'Todos os arquivos (*.*)', extensions: ['*'] },
+        ],
+        properties: ['openFile'],
+      });
+      if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
+        return { ok: true, canceled: true };
+      }
+      const filePath = result.filePaths[0];
+      const stat = fs.statSync(filePath);
+      if (stat.size > MAX_SQL_FILE_BYTES) {
+        return { ok: false, error: 'Arquivo SQL excede o limite de 20 MB.' };
+      }
+      const buf = fs.readFileSync(filePath);
+      return {
+        ok: true,
+        canceled: false,
+        filePath,
+        fileName: path.basename(filePath),
+        base64: buf.toString('base64'),
+      };
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:file-read-sql', async (_event, targetPath) => {
+    try {
+      const filePath = String(targetPath || '').trim();
+      if (!filePath || !fs.existsSync(filePath)) {
+        return { ok: false, error: 'Arquivo não encontrado no disco.' };
+      }
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) {
+        return { ok: false, error: 'O caminho selecionado não é um arquivo.' };
+      }
+      if (stat.size > MAX_SQL_FILE_BYTES) {
+        return { ok: false, error: 'Arquivo SQL excede o limite de 20 MB.' };
+      }
+      const buf = fs.readFileSync(filePath);
+      return {
+        ok: true,
+        filePath,
+        fileName: path.basename(filePath),
+        base64: buf.toString('base64'),
+      };
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:file-save-sql', async (_event, payload) => {
+    try {
+      const filePath = String(payload?.filePath || '').trim();
+      const base64 = String(payload?.base64 || '');
+      if (!filePath) return { ok: false, error: 'Caminho de arquivo inválido.' };
+      const buf = Buffer.from(base64, 'base64');
+      fs.writeFileSync(filePath, buf);
+      return {
+        ok: true,
+        canceled: false,
+        filePath,
+        fileName: path.basename(filePath),
+      };
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:file-save-sql-as', async (_event, payload) => {
+    try {
+      const targetWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const defaultPath = payload?.defaultPath ? String(payload.defaultPath) : 'consulta.sql';
+      const base64 = String(payload?.base64 || '');
+      const result = await dialog.showSaveDialog(targetWin, {
+        title: 'Salvar arquivo SQL como...',
+        defaultPath,
+        filters: [
+          { name: 'Script SQL (*.sql)', extensions: ['sql'] },
+          { name: 'Arquivo de texto (*.txt)', extensions: ['txt'] },
+          { name: 'Todos os arquivos (*.*)', extensions: ['*'] },
+        ],
+      });
+      if (result.canceled || !result.filePath) {
+        return { ok: true, canceled: true };
+      }
+      const buf = Buffer.from(base64, 'base64');
+      fs.writeFileSync(result.filePath, buf);
+      return {
+        ok: true,
+        canceled: false,
+        filePath: result.filePath,
+        fileName: path.basename(result.filePath),
+      };
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+}
+
 function fetchJsonHttps(urlStr) {
   return new Promise((resolve, reject) => {
     const req = https.get(
@@ -893,6 +1004,7 @@ function createWindow(url) {
         splashWindow.webContents.executeJavaScript('window.__closeSplash && window.__closeSplash()').catch(() => {});
         setTimeout(() => {
           if (mainWindow && !mainWindow.isDestroyed()) {
+            if (appIcon) mainWindow.setIcon(appIcon);
             mainWindow.show();
             mainWindow.focus();
           }
@@ -901,6 +1013,7 @@ function createWindow(url) {
           }
         }, 320);
       } else if (mainWindow && !mainWindow.isDestroyed()) {
+        if (appIcon) mainWindow.setIcon(appIcon);
         mainWindow.show();
         mainWindow.focus();
       }
@@ -960,6 +1073,7 @@ app.whenReady().then(async () => {
   registerUpdaterIpc();
   registerFirebirdIpc();
   registerCredentialsIpc();
+  registerSqlFileIpc();
   registerTelemetryIpc();
 
   createSplashWindow();

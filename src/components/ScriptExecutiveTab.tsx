@@ -1,16 +1,22 @@
 import React, { useState } from 'react';
-import { Play, Upload, CheckCircle2, XCircle, Trash2 } from 'lucide-react';
+import { Play, Upload, Save, AlignLeft, CheckCircle2, XCircle, Trash2 } from 'lucide-react';
 import { FirebirdDatabase } from '../engine/types';
 import { DesktopScriptStep } from '../engine/desktopFirebird';
 import { SqlCodeEditor } from './SqlCodeEditor';
+import { ResolvedSqlDefinition } from '../engine/sqlGoToDefinition';
+import { formatFirebirdSql } from '../engine/proFeatures';
+import { decodeSqlBytes, SqlFileEncoding } from '../engine/sqlFileEncoding';
+import { saveLocalSqlFile } from '../engine/desktopFiles';
 
 interface ScriptExecutiveTabProps {
+  tabId?: string;
   db: FirebirdDatabase;
   initialScript?: string;
   onRunScript: (script: string, stopOnError: boolean) => Promise<{
     success: boolean;
     steps: DesktopScriptStep[];
   }>;
+  onNavigateToDefinition?: (def: ResolvedSqlDefinition) => void;
 }
 
 const DEFAULT_SCRIPT = `/* Script Executive — Suporta SET TERM ^ ; e múltiplos comandos DDL/DML */
@@ -42,11 +48,16 @@ VALUES (2, 'Monitoramento Datacenter & Backup', 7200.00);
 COMMIT WORK;`;
 
 export const ScriptExecutiveTab: React.FC<ScriptExecutiveTabProps> = ({
+  tabId,
   db,
   initialScript,
   onRunScript,
+  onNavigateToDefinition,
 }) => {
   const [script, setScript] = useState(initialScript || DEFAULT_SCRIPT);
+  const [encoding, setEncoding] = useState<SqlFileEncoding>('UTF-8');
+  const [filePath, setFilePath] = useState<string | undefined>(undefined);
+  const [fileName, setFileName] = useState<string | undefined>(undefined);
   const [stopOnError, setStopOnError] = useState(true);
   const [steps, setSteps] = useState<
     { index: number; sql: string; success: boolean; message: string; durationMs: number }[]
@@ -59,14 +70,29 @@ export const ScriptExecutiveTab: React.FC<ScriptExecutiveTabProps> = ({
     setRunStatus(res.success ? 'SUCCESS' : 'ERROR');
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') setScript(reader.result);
-    };
-    reader.readAsText(file);
+    const buffer = await file.arrayBuffer();
+    const decoded = decodeSqlBytes(new Uint8Array(buffer), 'AUTO');
+    setScript(decoded.text);
+    setEncoding(decoded.encoding);
+    setFileName(file.name);
+    setFilePath(undefined);
+    e.target.value = '';
+  };
+
+  const handleSaveScript = async () => {
+    const res = await saveLocalSqlFile({
+      content: script,
+      encoding,
+      filePath,
+      suggestedName: fileName || `script_${db.alias.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.sql`,
+    });
+    if (res.ok && !res.canceled) {
+      if (res.filePath) setFilePath(res.filePath);
+      if (res.fileName) setFileName(res.fileName);
+    }
   };
 
   return (
@@ -80,7 +106,7 @@ export const ScriptExecutiveTab: React.FC<ScriptExecutiveTabProps> = ({
             Executa lotes completos de instruções Firebird com suporte nativo a SET TERM ^ ; e COMMIT WORK.
           </p>
         </div>
-        <div className="flex items-center gap-2 text-xs">
+        <div className="flex items-center gap-2 text-xs flex-wrap">
           <label className="flex items-center gap-1.5 text-slate-600 dark:text-slate-400 cursor-pointer">
             <input
               type="checkbox"
@@ -89,10 +115,34 @@ export const ScriptExecutiveTab: React.FC<ScriptExecutiveTabProps> = ({
             />
             Parar ao encontrar erro
           </label>
+          <select
+            aria-label="Codificação do script SQL"
+            value={encoding}
+            onChange={(e) => setEncoding(e.target.value as SqlFileEncoding)}
+            className="px-2 py-1.5 font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-700 dark:text-slate-300"
+          >
+            <option value="UTF-8">UTF-8</option>
+            <option value="WIN1252">WIN1252 (ANSI)</option>
+          </select>
+          <button
+            type="button"
+            onClick={() => setScript(formatFirebirdSql(script))}
+            title="Formatar SQL / PSQL (Shift+Alt+F)"
+            className="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1"
+          >
+            <AlignLeft className="w-3.5 h-3.5" /> Formatar
+          </button>
           <label className="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer flex items-center gap-1">
             <Upload className="w-3.5 h-3.5" /> Carregar .SQL
-            <input type="file" accept=".sql,.txt" onChange={handleFileUpload} className="sr-only" />
+            <input type="file" accept=".sql,.txt" onChange={(e) => void handleFileUpload(e)} className="sr-only" />
           </label>
+          <button
+            type="button"
+            onClick={() => void handleSaveScript()}
+            className="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1"
+          >
+            <Save className="w-3.5 h-3.5" /> Salvar .SQL
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -118,7 +168,10 @@ export const ScriptExecutiveTab: React.FC<ScriptExecutiveTabProps> = ({
           value={script}
           onChange={setScript}
           onExecuteShortcut={handleRun}
+          onFormatShortcut={() => setScript(formatFirebirdSql(script))}
           database={db}
+          documentKey={tabId ? `script:${tabId}` : `script:${db.id}`}
+          onNavigateToDefinition={onNavigateToDefinition}
           ariaLabel="Código SQL do Script Executive"
         />
       </div>

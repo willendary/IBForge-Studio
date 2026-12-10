@@ -1,5 +1,5 @@
 import { RowRecord } from '../engine/types';
-import { formatSqlLiteral } from '../engine/ddlGenerator';
+import { toFirebirdSqlLiteral } from '../engine/gridEditEngine';
 
 export function downloadTextFile(filename: string, content: string, mimeType = 'text/plain;charset=utf-8') {
   const blob = new Blob([content], { type: mimeType });
@@ -27,10 +27,24 @@ export function rowsToCsv(columns: string[], rows: RowRecord[], delimiter = ';')
   return [header, ...body].join('\n');
 }
 
-export function rowsToSqlInserts(tableName: string, columns: string[], rows: RowRecord[]): string {
+export function rowsToSqlInserts(
+  tableName: string,
+  columns: string[],
+  rows: RowRecord[],
+  columnTypes?: Record<string, string>
+): string {
+  const typeByUpper = new Map<string, string>();
+  if (columnTypes) {
+    for (const [k, v] of Object.entries(columnTypes)) {
+      if (v) typeByUpper.set(k.toUpperCase(), v);
+    }
+  }
   return rows
     .map((r) => {
-      const vals = columns.map((c) => formatSqlLiteral(r[c] ?? null));
+      const vals = columns.map((c) => {
+        const dt = columnTypes?.[c] ?? typeByUpper.get(c.toUpperCase()) ?? '';
+        return toFirebirdSqlLiteral(r[c] ?? null, dt);
+      });
       return `INSERT INTO ${tableName} (${columns.join(', ')}) VALUES (${vals.join(', ')});`;
     })
     .join('\n');

@@ -35,6 +35,9 @@ import {
   Loader2,
   RefreshCw,
   CopyPlus,
+  Download,
+  Upload,
+  Star,
 } from 'lucide-react';
 import { DatabaseFolder, DatabaseFolderColor, FirebirdDatabase } from '../engine/types';
 import {
@@ -96,6 +99,13 @@ interface DatabaseExplorerProps {
   onChangeFolderColor: (folderId: string, color: DatabaseFolderColor) => void;
   onDeleteFolder: (folderId: string) => void;
   onMoveDbToFolder: (dbId: string, folderId?: string) => void;
+  width?: number;
+  onExportConnections?: () => void;
+  onImportConnections?: () => void;
+  savedQueriesCount?: number;
+  activeSidebarView?: 'EXPLORER' | 'FAVORITES';
+  onChangeSidebarView?: (view: 'EXPLORER' | 'FAVORITES') => void;
+  favoritesContent?: React.ReactNode;
 }
 
 const SYSTEM_TABLES = [
@@ -182,6 +192,13 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
   onChangeFolderColor,
   onDeleteFolder,
   onMoveDbToFolder,
+  width,
+  onExportConnections,
+  onImportConnections,
+  savedQueriesCount = 0,
+  activeSidebarView = 'EXPLORER',
+  onChangeSidebarView,
+  favoritesContent,
 }) => {
   const [filter, setFilter] = useState('');
   const [showSystemTables, setShowSystemTables] = useState(false);
@@ -1253,17 +1270,43 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
       ref={sidebarRef}
       tabIndex={-1}
       aria-label="Explorador de Banco de Dados"
-      className="w-64 lg:w-72 shrink-0 h-full flex flex-col bg-slate-50 dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 select-none focus:outline-none"
+      style={width ? { width: `${width}px` } : undefined}
+      className={`${width ? '' : 'w-64 lg:w-72 '}shrink-0 h-full flex flex-col bg-slate-50 dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 select-none focus:outline-none`}
     >
       {/* Explorer Header */}
       <div className="px-2.5 py-2 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-1">
         <span className="font-display text-xs font-semibold text-slate-800 dark:text-slate-200 tracking-tight truncate">
-          Database Explorer
+          {activeSidebarView === 'FAVORITES' ? 'Favoritas' : 'Explorer'}
         </span>
         <div className="flex items-center gap-0.5 shrink-0">
+          {onExportConnections && (
+            <button
+              type="button"
+              onClick={onExportConnections}
+              aria-label="Exportar conexões em JSON"
+              title="Exportar conexões e pastas em JSON (sem senhas)"
+              className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          )}
+          {onImportConnections && (
+            <button
+              type="button"
+              onClick={onImportConnections}
+              aria-label="Importar conexões de JSON"
+              title="Importar conexões e pastas de JSON"
+              className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded transition-colors"
+            >
+              <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => startCreatingFolder(null)}
+            onClick={() => {
+              onChangeSidebarView?.('EXPLORER');
+              startCreatingFolder(null);
+            }}
             aria-label="Criar nova pasta de bancos"
             title="Nova Pasta de Bancos (Database Folder)"
             className="p-1 text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/50 rounded transition-colors"
@@ -1272,7 +1315,10 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => onRegisterDb(undefined)}
+            onClick={() => {
+              onChangeSidebarView?.('EXPLORER');
+              onRegisterDb(undefined);
+            }}
             aria-label="Registrar novo banco de dados"
             title="Registrar / Criar Banco (.FDB)"
             className="px-1.5 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/60 rounded flex items-center gap-1 transition-colors whitespace-nowrap"
@@ -1283,6 +1329,51 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
         </div>
       </div>
 
+      {/* Sidebar View Switcher (Conexões / Favoritas) */}
+      {favoritesContent && onChangeSidebarView && (
+        <div
+          role="tablist"
+          aria-label="Visão do painel lateral"
+          className="grid grid-cols-2 border-b border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/70 text-[11px] font-medium"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSidebarView === 'EXPLORER'}
+            onClick={() => onChangeSidebarView('EXPLORER')}
+            className={`py-1.5 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
+              activeSidebarView === 'EXPLORER'
+                ? 'border-blue-600 text-blue-700 dark:text-blue-400 bg-white dark:bg-slate-950/80'
+                : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <Database className="w-3 h-3" aria-hidden="true" />
+            <span>Conexões</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSidebarView === 'FAVORITES'}
+            onClick={() => onChangeSidebarView('FAVORITES')}
+            className={`py-1.5 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
+              activeSidebarView === 'FAVORITES'
+                ? 'border-amber-500 text-amber-700 dark:text-amber-400 bg-white dark:bg-slate-950/80'
+                : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <Star className="w-3 h-3" aria-hidden="true" />
+            <span>Favoritas</span>
+            {savedQueriesCount > 0 && (
+              <span className="font-mono text-[10px] text-slate-400">({savedQueriesCount})</span>
+            )}
+          </button>
+        </div>
+      )}
+
+      {activeSidebarView === 'FAVORITES' && favoritesContent ? (
+        <div className="flex-1 min-h-0 flex flex-col">{favoritesContent}</div>
+      ) : (
+        <>
       {/* Filter & System Tables Toggle */}
       <div className="p-2.5 border-b border-slate-200 dark:border-slate-800 space-y-2">
         <div className="relative">
@@ -1391,6 +1482,8 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
         {/* Root-level databases (not assigned to any folder) */}
         {rootDbs.map((entry) => renderDatabaseEntry(entry))}
       </div>
+        </>
+      )}
 
       {/* Right-click Context Menus */}
       {contextMenu?.kind === 'ROOT' && (

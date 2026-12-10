@@ -124,3 +124,12 @@ test('sortByName orders Firebird metadata alphabetically (case-insensitive and n
   // Original array must remain untouched
   assert.equal(unsorted[0].name, 'RECIBOS');
 });
+
+test('buildOptions enables dateStrings to prevent local/UTC timezone drift on DATE columns (#24)', () => {
+  const opts = engine.buildOptions(
+    { server: '127.0.0.1', port: 3050, filePath: 'C:\\db\\erp.fdb' },
+    { username: 'SYSDBA', password: 'masterkey' }
+  );
+  assert.equal(opts.dateStrings, true);
+});
+

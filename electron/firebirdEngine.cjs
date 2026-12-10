@@ -297,6 +297,7 @@ function buildOptions(profile, credentials, createIfMissing) {
     encoding: charset,
     lowercase_keys: false,
     blobAsText: true,
+    dateStrings: true,
     wireCrypt,
     connectTimeout: 20000,
     createIfMissing,
@@ -1212,4 +1213,5 @@ module.exports = {
   stripTrailingSemicolon,
   compareObjectNames,
   sortByName,
+  buildOptions,
 };

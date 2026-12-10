@@ -37,6 +37,7 @@ import { createPsqlDebugSessionAsync } from '../engine/psqlDebugger';
 import { trackTelemetryEvent } from '../engine/telemetry';
 import { sqlLiteral } from '../engine/sqlUtils';
 import { DebugVariableMeta, SqlCodeEditor } from './SqlCodeEditor';
+import { ResolvedSqlDefinition } from '../engine/sqlGoToDefinition';
 
 function extractDeclaredVarTypes(body: string): Record<string, string> {
   const map: Record<string, string> = {};
@@ -59,6 +60,7 @@ interface ObjectEditorTabProps {
   onUpdateDb: (updater: (db: FirebirdDatabase) => FirebirdDatabase, traceMsg: string) => void;
   onOpenInSql: (sql: string) => void;
   onRunSql: (sql: string) => Promise<QueryResult>;
+  onNavigateToDefinition?: (def: ResolvedSqlDefinition) => void;
 }
 
 export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
@@ -68,6 +70,7 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
   onUpdateDb,
   onOpenInSql,
   onRunSql,
+  onNavigateToDefinition,
 }) => {
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const flashSaved = (msg: string) => {
@@ -442,6 +445,8 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                   value={procBody}
                   onChange={setProcBody}
                   database={db}
+                  documentKey={`proc:${db.id}:${proc.name}`}
+                  onNavigateToDefinition={onNavigateToDefinition}
                   autocompleteVariables={[
                     ...proc.params.map((p) => ({
                       name: p.name,
@@ -883,7 +888,14 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
         </div>
         <div className="flex-1 min-h-0 overflow-auto p-4">
           {viewTab === 'SOURCE' && (
-            <SqlCodeEditor value={viewSql} onChange={setViewSql} database={db} ariaLabel={`SQL da view ${view.name}`} />
+            <SqlCodeEditor
+              value={viewSql}
+              onChange={setViewSql}
+              database={db}
+              documentKey={`view:${db.id}:${view.name}`}
+              onNavigateToDefinition={onNavigateToDefinition}
+              ariaLabel={`SQL da view ${view.name}`}
+            />
           )}
           {viewTab === 'DATA' && viewData && (
             <div className="border border-slate-200 dark:border-slate-800 rounded-md overflow-auto">
@@ -977,6 +989,8 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
             value={trgBody}
             onChange={setTrgBody}
             database={db}
+            documentKey={`trg:${db.id}:${trigger.name}`}
+            onNavigateToDefinition={onNavigateToDefinition}
             triggerTableName={trigger.tableName}
             autocompleteVariables={Object.entries(extractDeclaredVarTypes(trgBody)).map(
               ([name, dataType]) => ({
@@ -1219,7 +1233,13 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
         {savedNotice && <div className="text-emerald-700">{savedNotice}</div>}
         {fnObj.kind === 'PSQL' ? (
           <div className="flex-1 min-h-[220px]">
-            <SqlCodeEditor value={fnBody} onChange={setFnBody} database={db} />
+            <SqlCodeEditor
+              value={fnBody}
+              onChange={setFnBody}
+              database={db}
+              documentKey={`fn:${db.id}:${fnObj.name}`}
+              onNavigateToDefinition={onNavigateToDefinition}
+            />
           </div>
         ) : null}
         <div className="h-44">
@@ -1279,8 +1299,24 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
         </div>
         <div className="flex-1 min-h-0 p-4">
           {savedNotice && <div className="mb-2 text-xs text-emerald-700">{savedNotice}</div>}
-          {pkgTab === 'HEADER' && <SqlCodeEditor value={pkgHeader} onChange={setPkgHeader} database={db} />}
-          {pkgTab === 'BODY' && <SqlCodeEditor value={pkgBody} onChange={setPkgBody} database={db} />}
+          {pkgTab === 'HEADER' && (
+            <SqlCodeEditor
+              value={pkgHeader}
+              onChange={setPkgHeader}
+              database={db}
+              documentKey={`pkg-hdr:${db.id}:${pkg.name}`}
+              onNavigateToDefinition={onNavigateToDefinition}
+            />
+          )}
+          {pkgTab === 'BODY' && (
+            <SqlCodeEditor
+              value={pkgBody}
+              onChange={setPkgBody}
+              database={db}
+              documentKey={`pkg-body:${db.id}:${pkg.name}`}
+              onNavigateToDefinition={onNavigateToDefinition}
+            />
+          )}
           {pkgTab === 'DDL' && (
             <SqlCodeEditor value={generatePackageDDL({ ...pkg, header: pkgHeader, body: pkgBody })} readOnly />
           )}

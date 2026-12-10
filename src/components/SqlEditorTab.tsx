@@ -31,6 +31,10 @@ import {
   Pencil,
   Ban,
   RefreshCw,
+  FolderOpen,
+  Star,
+  Search,
+  ExternalLink,
 } from 'lucide-react';
 import {
   FirebirdDatabase,
@@ -72,6 +76,10 @@ import {
   valuesAreEquivalent,
 } from '../engine/gridEditEngine';
 import { resolveSqlToExecute } from '../engine/sqlStatementSplitter';
+import { ResolvedSqlDefinition } from '../engine/sqlGoToDefinition';
+import { SqlFileEncoding } from '../engine/sqlFileEncoding';
+import { DEFAULT_QUERY_FOLDER, filterSqlHistory } from '../engine/savedQueries';
+import { clampSqlEditorHeightPct, DEFAULT_SQL_EDITOR_HEIGHT_PCT } from '../engine/workspaceLayout';
 
 export interface GridApplyOutcome {
   ok: boolean;
@@ -82,6 +90,7 @@ export interface GridApplyOutcome {
 }
 
 interface SqlEditorTabProps {
+  tabId?: string;
   db: FirebirdDatabase;
   sql: string;
   executedSql?: string;
@@ -103,6 +112,20 @@ interface SqlEditorTabProps {
   onToggleAutoCommit: () => void;
   onChangeIsolation: (level: IsolationLevel) => void;
   onOpenBlob: (title: string, value: string, onSave?: (nextVal: string) => void) => void;
+  onNavigateToDefinition?: (def: ResolvedSqlDefinition) => void;
+  filePath?: string;
+  fileName?: string;
+  encoding?: SqlFileEncoding;
+  dirty?: boolean;
+  onOpenSqlFile?: () => void;
+  onSaveSqlFile?: () => void;
+  onSaveSqlFileAs?: () => void;
+  onChangeEncoding?: (encoding: SqlFileEncoding) => void;
+  onSaveFavorite?: (title: string, folder: string, sql: string) => void;
+  existingFavoriteFolders?: string[];
+  onOpenSqlInNewTab?: (sql: string) => void;
+  editorHeightPct?: number;
+  onChangeEditorHeightPct?: (pct: number) => void;
 }
 
 const QUICK_SNIPPETS: { label: string; sql: string }[] = [
@@ -182,6 +205,7 @@ interface CellContextMenuState {
 }
 
 export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
+  tabId,
   db,
   sql,
   executedSql,
@@ -199,6 +223,20 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   onToggleAutoCommit,
   onChangeIsolation,
   onOpenBlob,
+  onNavigateToDefinition,
+  filePath,
+  fileName,
+  encoding = 'UTF-8',
+  dirty = false,
+  onOpenSqlFile,
+  onSaveSqlFile,
+  onSaveSqlFileAs,
+  onChangeEncoding,
+  onSaveFavorite,
+  existingFavoriteFolders = [],
+  onOpenSqlInNewTab,
+  editorHeightPct = DEFAULT_SQL_EDITOR_HEIGHT_PCT,
+  onChangeEditorHeightPct,
 }) => {
   const [subTab, setSubTab] = useState<SubTab>('DATA');
   const [gridFilter, setGridFilter] = useState('');
@@ -209,6 +247,72 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
     start: 0,
     end: 0,
   });
+
+  // Favorite query popover state (#54)
+  const [showFavPopover, setShowFavPopover] = useState(false);
+  const [favTitle, setFavTitle] = useState('');
+  const [favFolder, setFavFolder] = useState(DEFAULT_QUERY_FOLDER);
+
+  // Searchable / filterable SQL History state (#53)
+  const [historySearch, setHistorySearch] = useState('');
+  const [historyDbFilter, setHistoryDbFilter] = useState('ALL');
+  const [historyStatusFilter, setHistoryStatusFilter] = useState<'ALL' | 'SUCCESS' | 'ERROR'>('ALL');
+
+  // Vertical resizable splitter between SQL editor and results grid (#9)
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const [isDraggingSplitter, setIsDraggingSplitter] = useState(false);
+
+  const handleSplitterMouseDown = useCallback(
+    (e: React.MouseEvent) => {
+      if (!onChangeEditorHeightPct) return;
+      e.preventDefault();
+      setIsDraggingSplitter(true);
+      const onMouseMove = (moveEvent: MouseEvent) => {
+        const container = splitContainerRef.current;
+        if (!container) return;
+        const rect = container.getBoundingClientRect();
+        if (rect.height <= 0) return;
+        const nextPct = ((moveEvent.clientY - rect.top) / rect.height) * 100;
+        onChangeEditorHeightPct(clampSqlEditorHeightPct(nextPct));
+      };
+      const onMouseUp = () => {
+        setIsDraggingSplitter(false);
+        window.removeEventListener('mousemove', onMouseMove);
+        window.removeEventListener('mouseup', onMouseUp);
+      };
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', onMouseUp);
+    },
+    [onChangeEditorHeightPct]
+  );
+
+  const historyDatabases = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of history) {
+      if (item.databaseAlias) set.add(item.databaseAlias);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [history]);
+
+  const filteredHistory = useMemo(
+    () =>
+      filterSqlHistory(history, {
+        search: historySearch,
+        databaseAlias: historyDbFilter,
+        status: historyStatusFilter,
+      }),
+    [history, historySearch, historyDbFilter, historyStatusFilter]
+  );
+
+  const handleConfirmSaveFavorite = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSaveFavorite) return;
+    const trimmedTitle = favTitle.trim();
+    if (!trimmedTitle || !sql.trim()) return;
+    onSaveFavorite(trimmedTitle, favFolder.trim() || DEFAULT_QUERY_FOLDER, sql);
+    setShowFavPopover(false);
+    setFavTitle('');
+  };
 
   // Editable grid state
   const [lastQuerySql, setLastQuerySql] = useState<string>(executedSql || sql);
@@ -712,7 +816,13 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
     } else if (exportFormat === 'JSON') {
       downloadTextFile(`consulta_${stamp}.json`, JSON.stringify(exportRows, null, 2), 'application/json');
     } else if (exportFormat === 'SQL') {
-      downloadTextFile(`consulta_${stamp}.sql`, rowsToSqlInserts(tableName, cols, exportRows), 'text/plain;charset=utf-8');
+      const colTypes: Record<string, string> = {};
+      for (const c of result.columns) colTypes[c.name] = colTypeOf(c.name);
+      downloadTextFile(
+        `consulta_${stamp}.sql`,
+        rowsToSqlInserts(tableName, cols, exportRows, colTypes),
+        'text/plain;charset=utf-8'
+      );
     } else if (exportFormat === 'MD') {
       downloadTextFile(`consulta_${stamp}.md`, rowsToMarkdown(cols, exportRows), 'text/markdown;charset=utf-8');
     } else {
@@ -929,12 +1039,134 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
           <button
             type="button"
             onClick={() => onChangeSql(formatFirebirdSql(sql))}
-            title="Formatar e indentar SQL / PSQL automaticamente"
+            title="Formatar e indentar SQL / PSQL automaticamente (Shift+Alt+F)"
             className="px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded flex items-center gap-1.5 transition-colors whitespace-nowrap"
           >
             <AlignLeft className="w-3.5 h-3.5" aria-hidden="true" />
             Formatar
           </button>
+
+          {/* Local .SQL File Actions (#17) & Save Favorite (#54) */}
+          {(onOpenSqlFile || onSaveSqlFile || onSaveFavorite) && (
+            <>
+              <div className="h-5 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" aria-hidden="true" />
+              {onOpenSqlFile && (
+                <button
+                  type="button"
+                  onClick={onOpenSqlFile}
+                  title="Abrir arquivo .SQL local (Ctrl+O)"
+                  aria-label="Abrir arquivo SQL"
+                  className="p-1.5 text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded transition-colors"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              )}
+              {onSaveSqlFile && (
+                <button
+                  type="button"
+                  onClick={onSaveSqlFile}
+                  title={filePath || fileName ? `Salvar ${fileName || filePath} (Ctrl+S)` : 'Salvar consulta como arquivo .SQL (Ctrl+S)'}
+                  aria-label="Salvar arquivo SQL"
+                  className={`px-2 py-1.5 text-xs font-medium bg-white dark:bg-slate-950 border rounded flex items-center gap-1 transition-colors whitespace-nowrap ${
+                    dirty
+                      ? 'border-amber-400 dark:border-amber-600 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Salvar</span>
+                  {dirty && <span className="w-1.5 h-1.5 rounded-full bg-amber-500" aria-label="Alterações não salvas" />}
+                </button>
+              )}
+              {onSaveFavorite && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!showFavPopover) {
+                        const firstLine = sql.trim().split('\n')[0]?.replace(/^--+\s*/, '').slice(0, 42) || 'Consulta SQL';
+                        setFavTitle(fileName ? fileName.replace(/\.sql$/i, '') : firstLine);
+                        setFavFolder(existingFavoriteFolders[0] || DEFAULT_QUERY_FOLDER);
+                      }
+                      setShowFavPopover((v) => !v);
+                    }}
+                    title="Salvar consulta atual nas Queries Favoritas"
+                    aria-label="Favoritar consulta"
+                    className={`px-2 py-1.5 text-xs font-medium bg-white dark:bg-slate-950 border rounded flex items-center gap-1 transition-colors whitespace-nowrap ${
+                      showFavPopover
+                        ? 'border-amber-400 text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Star className="w-3.5 h-3.5 text-amber-500" aria-hidden="true" />
+                    Favoritar
+                  </button>
+                  {showFavPopover && (
+                    <form
+                      onSubmit={handleConfirmSaveFavorite}
+                      className="absolute left-0 top-full mt-1.5 z-40 w-72 p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md shadow-xl space-y-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-slate-800 dark:text-slate-100">Salvar nos Favoritos</span>
+                        <button
+                          type="button"
+                          onClick={() => setShowFavPopover(false)}
+                          className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                          aria-label="Fechar"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-slate-500">Nome da consulta</span>
+                        <input
+                          type="text"
+                          value={favTitle}
+                          onChange={(e) => setFavTitle(e.target.value)}
+                          placeholder="Ex: Relatório mensal"
+                          autoFocus
+                          required
+                          className="w-full px-2 py-1 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-slate-500">Pasta</span>
+                        <input
+                          type="text"
+                          value={favFolder}
+                          onChange={(e) => setFavFolder(e.target.value)}
+                          list="sql-editor-fav-folders"
+                          placeholder={DEFAULT_QUERY_FOLDER}
+                          className="w-full px-2 py-1 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                        />
+                        <datalist id="sql-editor-fav-folders">
+                          <option value={DEFAULT_QUERY_FOLDER} />
+                          {existingFavoriteFolders.map((f) => (
+                            <option key={f} value={f} />
+                          ))}
+                        </datalist>
+                      </label>
+                      <div className="flex items-center justify-end gap-1.5 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setShowFavPopover(false)}
+                          className="px-2 py-1 text-[11px] text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
+                        >
+                          Cancelar
+                        </button>
+                        <button
+                          type="submit"
+                          className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded"
+                        >
+                          Salvar Favorito
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              )}
+            </>
+          )}
 
           <div className="h-5 w-px bg-slate-200 dark:bg-slate-700 mx-1" aria-hidden="true" />
 
@@ -982,7 +1214,20 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
           </label>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          {onChangeEncoding && (
+            <select
+              aria-label="Codificação do arquivo SQL"
+              title="Codificação ao abrir/salvar arquivo .SQL"
+              value={encoding}
+              onChange={(e) => onChangeEncoding(e.target.value as SqlFileEncoding)}
+              className="px-2 py-1 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-700 dark:text-slate-300"
+            >
+              <option value="UTF-8">UTF-8</option>
+              <option value="WIN1252">WIN1252 (ANSI)</option>
+            </select>
+          )}
+
           <select
             aria-label="Nível de isolamento da transação"
             value={txState.isolation}
@@ -1011,6 +1256,37 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
           </select>
         </div>
       </div>
+
+      {/* Active local .SQL file strip */}
+      {(filePath || fileName) && (
+        <div className="px-3 py-1 bg-slate-100/70 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+          <div className="flex items-center gap-2 min-w-0">
+            <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
+            <span className="font-mono truncate" title={filePath || fileName}>
+              {filePath || fileName}
+            </span>
+            {dirty && (
+              <span className="text-amber-700 dark:text-amber-400 font-medium shrink-0">
+                • Modificado
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+              {encoding}
+            </span>
+            {onSaveSqlFileAs && (
+              <button
+                type="button"
+                onClick={onSaveSqlFileAs}
+                className="text-[11px] text-blue-700 dark:text-blue-400 hover:underline"
+              >
+                Salvar Como...
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Production Safety Guard Banner */}
       {pendingDangerSql && (
@@ -1057,22 +1333,52 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
         </div>
       )}
 
-      {/* Top Pane: SQL Code Editor */}
-      <div className="h-[42%] min-h-[170px] p-3 pb-1.5 flex flex-col">
-        <SqlCodeEditor
-          value={sql}
-          onChange={onChangeSql}
-          onSelectionChange={setEditorSelection}
-          onExecuteShortcut={(sel) => runActiveSql(sel)}
-          database={db}
-          ariaLabel="Editor de comando SQL Firebird"
-          placeholder="Digite uma ou mais consultas SQL Firebird (Ctrl+Espaço para sugestões, F9 para executar)..."
-          suggestions={suggestions}
-        />
-      </div>
+      {/* Resizable Split Workspace: SQL Editor (Top) + Results/History (Bottom) */}
+      <div ref={splitContainerRef} className="flex-1 min-h-0 flex flex-col">
+        {/* Top Pane: SQL Code Editor */}
+        <div
+          style={{ height: `${clampSqlEditorHeightPct(editorHeightPct)}%` }}
+          className="min-h-[120px] p-3 pb-1 flex flex-col shrink-0"
+        >
+          <SqlCodeEditor
+            value={sql}
+            onChange={onChangeSql}
+            onSelectionChange={setEditorSelection}
+            onExecuteShortcut={(sel) => runActiveSql(sel)}
+            onFormatShortcut={() => onChangeSql(formatFirebirdSql(sql))}
+            database={db}
+            documentKey={tabId ? `sql:${tabId}` : undefined}
+            onNavigateToDefinition={onNavigateToDefinition}
+            ariaLabel="Editor de comando SQL Firebird"
+            placeholder="Digite uma ou mais consultas SQL Firebird (Ctrl+Espaço para sugestões, F9 para executar, Shift+Alt+F para formatar)..."
+            suggestions={suggestions}
+          />
+        </div>
 
-      {/* Bottom Pane: Results / Plan / Performance / Messages / History */}
-      <div className="flex-1 min-h-0 flex flex-col px-3 pt-1.5 pb-3">
+        {/* Draggable Horizontal Splitter (#9) */}
+        <div
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Redimensionar altura do editor SQL e grade de resultados"
+          data-testid="sql-editor-splitter"
+          onMouseDown={handleSplitterMouseDown}
+          onDoubleClick={() => onChangeEditorHeightPct?.(DEFAULT_SQL_EDITOR_HEIGHT_PCT)}
+          title="Arraste para redimensionar Editor / Resultados (duplo clique restaura padrão)"
+          className={`h-2 shrink-0 cursor-row-resize flex items-center justify-center group select-none ${
+            isDraggingSplitter ? 'bg-blue-500/20' : 'hover:bg-blue-500/10'
+          }`}
+        >
+          <div
+            className={`w-14 h-1 rounded-full transition-colors ${
+              isDraggingSplitter
+                ? 'bg-blue-600'
+                : 'bg-slate-200 dark:bg-slate-700 group-hover:bg-blue-500'
+            }`}
+          />
+        </div>
+
+        {/* Bottom Pane: Results / Plan / Performance / Messages / History */}
+        <div className="flex-1 min-h-0 flex flex-col px-3 pt-1 pb-3">
         <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 mb-2 gap-2">
           <div role="tablist" aria-label="Abas de resultado SQL" className="flex items-center gap-1 overflow-x-auto">
             {(
@@ -1437,7 +1743,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
           className="flex-1 min-h-0 overflow-auto border border-slate-200 dark:border-slate-800 rounded-md bg-white dark:bg-slate-950 focus:outline-none"
         >
           {/* Error Banner */}
-          {result && !result.success && (
+          {result && !result.success && subTab !== 'HISTORY' && (
             <div role="alert" className="p-4 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200 border-b border-red-200 dark:border-red-900 text-xs space-y-1">
               <div className="font-semibold">
                 Erro de Execução Firebird {result.iscErrorCode ? `(ISC ${result.iscErrorCode} / SQLSTATE ${result.sqlState})` : ''}
@@ -1832,44 +2138,120 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
           )}
 
           {subTab === 'HISTORY' && (
-            <div className="divide-y divide-slate-100 dark:divide-slate-800">
-              {history.length === 0 ? (
-                <div className="p-6 text-center text-xs text-slate-400">
-                  O histórico de comandos SQL executados aparecerá aqui.
-                </div>
-              ) : (
-                history.map((item) => (
-                  <div
-                    key={item.id}
-                    className="p-3 hover:bg-slate-50 dark:hover:bg-slate-900 flex items-start justify-between gap-4"
-                  >
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-                        <Clock className="w-3 h-3" aria-hidden="true" />
-                        <span className="font-mono">{item.executedAt}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono">{item.databaseAlias}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono">{item.durationMs} ms</span>
-                        <span aria-hidden="true">·</span>
-                        <span className={item.success ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}>
-                          {item.success ? `${item.rowsAffected} reg.` : 'Erro'}
-                        </span>
-                      </div>
-                      <pre className="font-mono text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap line-clamp-2">
-                        {item.sql}
-                      </pre>
-                    </div>
+            <div className="flex flex-col h-full min-h-0">
+              {/* Search & Filter Bar (#53) */}
+              <div className="p-2 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2 text-xs shrink-0">
+                <div className="relative flex-1 min-w-[180px]">
+                  <Search
+                    className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    value={historySearch}
+                    onChange={(e) => setHistorySearch(e.target.value)}
+                    placeholder="Buscar no histórico SQL..."
+                    aria-label="Buscar no histórico SQL"
+                    data-testid="history-search-input"
+                    className="w-full pl-8 pr-7 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                  />
+                  {historySearch && (
                     <button
                       type="button"
-                      onClick={() => onChangeSql(item.sql)}
-                      className="px-2.5 py-1 text-xs font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/60 rounded whitespace-nowrap shrink-0"
+                      onClick={() => setHistorySearch('')}
+                      aria-label="Limpar busca do histórico"
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
                     >
-                      Carregar
+                      <X className="w-3 h-3" />
                     </button>
+                  )}
+                </div>
+
+                <select
+                  aria-label="Filtrar histórico por banco de dados"
+                  value={historyDbFilter}
+                  onChange={(e) => setHistoryDbFilter(e.target.value)}
+                  className="px-2 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-700 dark:text-slate-300"
+                >
+                  <option value="ALL">Todos os bancos</option>
+                  {historyDatabases.map((alias) => (
+                    <option key={alias} value={alias}>
+                      {alias}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Filtrar histórico por status"
+                  value={historyStatusFilter}
+                  onChange={(e) => setHistoryStatusFilter(e.target.value as 'ALL' | 'SUCCESS' | 'ERROR')}
+                  className="px-2 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-700 dark:text-slate-300"
+                >
+                  <option value="ALL">Todos status</option>
+                  <option value="SUCCESS">Apenas Sucesso</option>
+                  <option value="ERROR">Apenas Erros</option>
+                </select>
+
+                <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                  {filteredHistory.length} / {history.length}
+                </span>
+              </div>
+
+              <div className="flex-1 overflow-auto divide-y divide-slate-100 dark:divide-slate-800">
+                {history.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-400">
+                    O histórico de comandos SQL executados aparecerá aqui.
                   </div>
-                ))
-              )}
+                ) : filteredHistory.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-400">
+                    Nenhum comando encontrado com os filtros atuais.
+                  </div>
+                ) : (
+                  filteredHistory.map((item) => (
+                    <div
+                      key={item.id}
+                      className="p-3 hover:bg-slate-50 dark:hover:bg-slate-900 flex items-start justify-between gap-4"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400 flex-wrap">
+                          <Clock className="w-3 h-3" aria-hidden="true" />
+                          <span className="font-mono">{item.executedAt}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono">{item.databaseAlias}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono">{item.durationMs} ms</span>
+                          <span aria-hidden="true">·</span>
+                          <span className={item.success ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}>
+                            {item.success ? `${item.rowsAffected} reg.` : 'Erro'}
+                          </span>
+                        </div>
+                        <pre className="font-mono text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap line-clamp-2">
+                          {item.sql}
+                        </pre>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onChangeSql(item.sql)}
+                          className="px-2.5 py-1 text-xs font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/60 rounded whitespace-nowrap"
+                        >
+                          Carregar
+                        </button>
+                        {onOpenSqlInNewTab && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenSqlInNewTab(item.sql)}
+                            title="Abrir esta consulta em uma nova aba SQL"
+                            className="p-1.5 text-slate-500 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/60 rounded"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -1895,6 +2277,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
             </span>
           </div>
         )}
+        </div>
       </div>
 
       {/* Right-click Cell Context Menu */}
@@ -2003,10 +2386,13 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
               type="button"
               role="menuitem"
               onClick={() => {
+                const colTypes: Record<string, string> = {};
+                for (const c of result.columns) colTypes[c.name] = colTypeOf(c.name);
                 const insertSql = rowsToSqlInserts(
                   editableTarget?.tableName || 'TABELA',
                   result.columns.map((c) => c.name),
-                  [rowData]
+                  [rowData],
+                  colTypes
                 );
                 navigator.clipboard?.writeText(insertSql).catch(() => {});
                 setGridNotice({ type: 'info', message: 'SQL INSERT da linha copiado.' });

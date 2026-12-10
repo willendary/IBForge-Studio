@@ -697,7 +697,10 @@ export const ServicesTab: React.FC<ServicesTabProps> = ({
                         const cols = t.columns.map((c) => c.name);
                         if (fmt === 'CSV') downloadTextFile(`${t.name}.csv`, rowsToCsv(cols, t.rows), 'text/csv');
                         else if (fmt === 'JSON') downloadTextFile(`${t.name}.json`, JSON.stringify(t.rows, null, 2), 'application/json');
-                        else if (fmt === 'SQL') downloadTextFile(`${t.name}.sql`, rowsToSqlInserts(t.name, cols, t.rows));
+                        else if (fmt === 'SQL') {
+                          const colTypes = Object.fromEntries(t.columns.map((c) => [c.name, c.dataType]));
+                          downloadTextFile(`${t.name}.sql`, rowsToSqlInserts(t.name, cols, t.rows, colTypes));
+                        }
                         else if (fmt === 'HTML') downloadTextFile(`${t.name}.html`, rowsToHtmlTable(t.name, cols, t.rows), 'text/html');
                         else downloadTextFile(`${t.name}.xml`, rowsToXml(t.name, cols, t.rows), 'application/xml');
                       }}

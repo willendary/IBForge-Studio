@@ -25,6 +25,13 @@ contextBridge.exposeInMainWorld('ibforgeDesktop', {
     pickDatabaseFile: (defaultPath) => ipcRenderer.invoke('ibforge:pick-db-file', defaultPath),
     revealInExplorer: (targetPath) => ipcRenderer.invoke('ibforge:reveal-in-explorer', targetPath),
   },
+  files: {
+    openSql: (defaultPath) => ipcRenderer.invoke('ibforge:file-open-sql', defaultPath),
+    readSql: (filePath) => ipcRenderer.invoke('ibforge:file-read-sql', filePath),
+    saveSql: (filePath, base64) => ipcRenderer.invoke('ibforge:file-save-sql', { filePath, base64 }),
+    saveSqlAs: (defaultPath, base64) =>
+      ipcRenderer.invoke('ibforge:file-save-sql-as', { defaultPath, base64 }),
+  },
   credentials: {
     save: (dbId, username, password, role) =>
       ipcRenderer.invoke('ibforge:cred-save', { id: dbId, username, password, role }),

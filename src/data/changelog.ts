@@ -17,6 +17,49 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.10.0',
+    date: '2026-12-10',
+    headline: 'Arquivos .SQL locais (UTF-8/WIN1252), Queries Favoritas, Histórico filtrável, Painéis redimensionáveis, Abas avançadas, Signature Help e Go-to-Definition',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Abrir, editar e salvar arquivos .SQL locais com detecção UTF-8 / Windows-1252 (#17)',
+        description:
+          'Abra arquivos .sql do disco com Ctrl+O ou arrastando diretamente para a janela (Drag & Drop), salve com Ctrl+S / Ctrl+Shift+S, alterne a codificação entre UTF-8 e WIN1252 (ANSI) preservando acentuação legada e conte com indicador visual de alterações não salvas e confirmação segura ao fechar.',
+      },
+      {
+        kind: 'feature',
+        title: 'Queries Favoritas, Histórico SQL pesquisável e Importar/Exportar conexões JSON (#7)',
+        description:
+          'Salve suas consultas frequentes organizadas por pastas na aba Favoritas do painel lateral; pesquise e filtre o Histórico SQL por texto, banco e status (Sucesso/Erro); e exporte/importe conexões e pastas em JSON sem incluir senhas.',
+      },
+      {
+        kind: 'feature',
+        title: 'Painéis redimensionáveis, Abas avançadas e Badges de ambiente (#8)',
+        description:
+          'Arraste as divisórias do Explorer lateral e do Editor SQL/Grade com proporções salvas automaticamente; reorganize abas por Drag & Drop, fixe abas, use o menu de contexto (Fechar outras / Fechar à direita), Ctrl+W e Ctrl+Shift+T; e identifique rapidamente o ambiente (PROD, HOM, DEV) direto em cada aba.',
+      },
+      {
+        kind: 'feature',
+        title: 'Parâmetros de Procedures/Funções (Signature Help) e Navegação para Definição (#22, #26)',
+        description:
+          'Visualize em tempo real os parâmetros esperados ao escrever chamadas de Stored Procedures e Funções (com destaque no parâmetro ativo) e use Ctrl+Clique ou F12 sobre nomes de procedures, tabelas, views, triggers, generators e packages para abrir sua definição sem interferir no duplo clique.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Atalho Shift+Alt+F para formatar SQL/PSQL (#3)',
+        description:
+          'Formate e indente rapidamente consultas SQL e blocos PSQL usando Shift+Alt+F diretamente no Editor SQL e no Script Executive, totalmente integrado ao histórico de desfazer (Ctrl+Z).',
+      },
+      {
+        kind: 'fix',
+        title: 'Correções críticas no Editor SQL, Grade e Identidade Visual (#21, #23, #24, #25)',
+        description:
+          'Restaurado Ctrl+Z / Ctrl+Y independente por aba nos editores SQL e Scripts; corrigido destaque visual das ocorrências na busca Ctrl+F (com contador preciso 0/0); ajustada formatação de literais DATE/TIME/TIMESTAMP Firebird ao copiar ou exportar INSERT SQL; e unificado o ícone oficial em toda a aplicação.',
+      },
+    ],
+  },
+  {
     version: '1.9.0',
     date: '2026-12-09',
     headline: 'Autocomplete inteligente (ao digitar + Ctrl+Espaço), exclusão DROP pelo botão direito, Busca/Substituição (Ctrl+F/H) e ações rápidas no Explorer',
