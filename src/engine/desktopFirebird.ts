@@ -244,32 +244,40 @@ export async function saveDatabasePassword(
   username: string,
   password: string,
   role?: string
-): Promise<boolean> {
+): Promise<{ ok: boolean; error?: string }> {
   const cred = typeof window !== 'undefined' ? window.ibforgeDesktop?.credentials : undefined;
-  if (!cred || !password) return false;
+  if (!cred || !password) return { ok: false };
   try {
     const res = await cred.save(dbId, username, password, role);
-    return Boolean(res?.ok);
-  } catch {
-    return false;
+    return { ok: Boolean(res?.ok), error: res?.error };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
-export async function getSavedDatabasePassword(dbId: string): Promise<FirebirdCredentials | null> {
+export interface SavedDatabasePassword {
+  credentials: FirebirdCredentials | null;
+  discardedLegacy: boolean;
+}
+
+export async function getSavedDatabasePassword(dbId: string): Promise<SavedDatabasePassword> {
   const cred = typeof window !== 'undefined' ? window.ibforgeDesktop?.credentials : undefined;
-  if (!cred) return null;
+  if (!cred) return { credentials: null, discardedLegacy: false };
   try {
     const res = await cred.get(dbId);
     if (res?.ok && res.hasPassword && res.password) {
       return {
-        username: res.username || 'SYSDBA',
-        password: res.password,
-        role: res.role,
+        credentials: {
+          username: res.username || 'SYSDBA',
+          password: res.password,
+          role: res.role,
+        },
+        discardedLegacy: false,
       };
     }
-    return null;
+    return { credentials: null, discardedLegacy: Boolean(res?.discardedLegacy) };
   } catch {
-    return null;
+    return { credentials: null, discardedLegacy: false };
   }
 }
 

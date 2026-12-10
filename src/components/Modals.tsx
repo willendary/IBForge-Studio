@@ -97,10 +97,10 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({
       let roleToUse = role.trim() || undefined;
       if (!pwdToUse && initialDb) {
         const saved = await getSavedDatabasePassword(initialDb.id);
-        if (saved?.password) {
-          pwdToUse = saved.password;
-          userToUse = saved.username || userToUse;
-          roleToUse = saved.role ?? roleToUse;
+        if (saved.credentials?.password) {
+          pwdToUse = saved.credentials.password;
+          userToUse = saved.credentials.username || userToUse;
+          roleToUse = saved.credentials.role ?? roleToUse;
         }
       }
       if (!pwdToUse) {

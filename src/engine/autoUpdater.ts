@@ -85,6 +85,7 @@ export interface DesktopCredentialsBridge {
     username?: string;
     password?: string;
     role?: string;
+    discardedLegacy?: boolean;
     error?: string;
   }>;
   remove: (dbId: string) => Promise<{ ok: boolean; error?: string }>;

@@ -15,7 +15,7 @@
     "build:exe": "npm run build && node scripts/write-telemetry-config.mjs && npx electron-builder --win --config electron-builder.json --publish never",
     "clean": "rm -rf dist release server.js",
     "lint": "tsc --noEmit",
-    "test:engine": "node --test electron/firebirdEngine.test.cjs electron/telemetry.test.cjs"
+    "test:engine": "node --test electron/firebirdEngine.test.cjs electron/telemetry.test.cjs electron/credentials.test.cjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

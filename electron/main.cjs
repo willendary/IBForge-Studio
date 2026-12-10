@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const firebirdEngine = require('./firebirdEngine.cjs');
+const { createCredentialsStore } = require('./credentials.cjs');
 const { createTelemetryClient, loadBundledTelemetryConfig } = require('./telemetry.cjs');
 
 let mainWindow = null;
@@ -124,59 +125,19 @@ function getCredentialsFilePath() {
   return path.join(dir, 'credentials.json');
 }
 
-function readCredentialsStore() {
-  try {
-    const file = getCredentialsFilePath();
-    if (!fs.existsSync(file)) return {};
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeCredentialsStore(store) {
-  const file = getCredentialsFilePath();
-  fs.writeFileSync(file, JSON.stringify(store, null, 2), 'utf-8');
-}
-
-function encryptSecret(plain) {
-  if (!plain) return '';
-  if (safeStorage && safeStorage.isEncryptionAvailable()) {
-    return `dpapi:${safeStorage.encryptString(String(plain)).toString('base64')}`;
-  }
-  return `b64:${Buffer.from(String(plain), 'utf-8').toString('base64')}`;
-}
-
-function decryptSecret(encoded) {
-  if (!encoded || typeof encoded !== 'string') return '';
-  try {
-    if (encoded.startsWith('dpapi:') && safeStorage && safeStorage.isEncryptionAvailable()) {
-      return safeStorage.decryptString(Buffer.from(encoded.slice(6), 'base64'));
-    }
-    if (encoded.startsWith('b64:')) {
-      return Buffer.from(encoded.slice(4), 'base64').toString('utf-8');
-    }
-  } catch {
-    return '';
-  }
-  return '';
-}
-
 function registerCredentialsIpc() {
+  const credentialsStore = createCredentialsStore({
+    safeStorage,
+    filePath: getCredentialsFilePath(),
+  });
+
   ipcMain.handle('ibforge:cred-save', (_event, payload) => {
     try {
-      const id = String(payload?.id || '').trim();
-      if (!id) return { ok: false, error: 'ID do banco inválido.' };
-      const store = readCredentialsStore();
-      store[id] = {
-        username: String(payload?.username || 'SYSDBA').trim().toUpperCase(),
-        role: payload?.role ? String(payload.role).trim() : '',
-        passwordEnc: encryptSecret(String(payload?.password || '')),
-        updatedAt: new Date().toISOString(),
-      };
-      writeCredentialsStore(store);
-      return { ok: true };
+      return credentialsStore.save(payload?.id, {
+        username: payload?.username,
+        role: payload?.role,
+        password: payload?.password,
+      });
     } catch (err) {
       return errorPayload(err);
     }
@@ -184,20 +145,7 @@ function registerCredentialsIpc() {
 
   ipcMain.handle('ibforge:cred-get', (_event, dbId) => {
     try {
-      const id = String(dbId || '').trim();
-      const store = readCredentialsStore();
-      const entry = store[id];
-      if (!entry || !entry.passwordEnc) {
-        return { ok: true, hasPassword: false };
-      }
-      const password = decryptSecret(entry.passwordEnc);
-      return {
-        ok: true,
-        hasPassword: Boolean(password),
-        username: entry.username || 'SYSDBA',
-        role: entry.role || undefined,
-        password,
-      };
+      return credentialsStore.get(dbId);
     } catch (err) {
       return errorPayload(err);
     }
@@ -205,13 +153,7 @@ function registerCredentialsIpc() {
 
   ipcMain.handle('ibforge:cred-delete', (_event, dbId) => {
     try {
-      const id = String(dbId || '').trim();
-      const store = readCredentialsStore();
-      if (id in store) {
-        delete store[id];
-        writeCredentialsStore(store);
-      }
-      return { ok: true };
+      return credentialsStore.remove(dbId);
     } catch (err) {
       return errorPayload(err);
     }

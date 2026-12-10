@@ -1278,7 +1278,18 @@ export default function App() {
           role: credentials.role,
         };
         if (credentials.savePassword && credentials.password) {
-          await saveDatabasePassword(profile.id, credentials.username, credentials.password, credentials.role);
+          const savedPassword = await saveDatabasePassword(
+            profile.id,
+            credentials.username,
+            credentials.password,
+            credentials.role
+          );
+          if (!savedPassword.ok) {
+            setUpdateBannerMsg(
+              savedPassword.error ||
+                'Senha não foi salva: armazenamento seguro indisponível neste computador. A conexão continua válida nesta sessão.'
+            );
+          }
         } else if (credentials.savePassword === false) {
           await deleteSavedDatabasePassword(profile.id);
         }
@@ -1338,20 +1349,28 @@ export default function App() {
       return;
     }
     setConnectingDbId(dbId);
-    let saved: Awaited<ReturnType<typeof getSavedDatabasePassword>> = null;
+    let saved: Awaited<ReturnType<typeof getSavedDatabasePassword>> = {
+      credentials: null,
+      discardedLegacy: false,
+    };
     try {
       saved = await getSavedDatabasePassword(db.id);
     } catch {
-      saved = null;
+      saved = { credentials: null, discardedLegacy: false };
     }
-    if (saved && saved.password) {
+    if (saved.credentials && saved.credentials.password) {
       await connectProfile(db, {
-        username: saved.username || db.username || 'SYSDBA',
-        password: saved.password,
-        role: saved.role ?? db.role,
+        username: saved.credentials.username || db.username || 'SYSDBA',
+        password: saved.credentials.password,
+        role: saved.credentials.role ?? db.role,
         savePassword: true,
       });
       return;
+    }
+    if (saved.discardedLegacy) {
+      setUpdateBannerMsg(
+        'A senha salva em formato antigo e inseguro foi descartada. Informe a senha novamente: ela será salva com a criptografia do Windows.'
+      );
     }
     setConnectingDbId(null);
     setConnectError(null);
