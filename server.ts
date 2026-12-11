@@ -7,7 +7,9 @@ import { createServer as createViteServer } from 'vite';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DATA_DIR = path.resolve(__dirname, 'data');
+const DATA_DIR = process.env.IBFORGE_DATA_DIR
+  ? path.resolve(process.env.IBFORGE_DATA_DIR)
+  : path.resolve(__dirname, '.local');
 const WORKSPACE_FILE = path.join(DATA_DIR, 'workspace.json');
 
 const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);

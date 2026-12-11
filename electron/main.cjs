@@ -1133,7 +1133,40 @@ function registerTelemetryIpc() {
   telemetryClient.startHeartbeat();
 }
 
+function registerCrashHandlers() {
+  const writeCrashLog = (kind, err) => {
+    try {
+      const dir = path.join(app.getPath('userData'), 'logs');
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, 'main-crash.log');
+      const detail = err && err.stack ? err.stack : String(err);
+      fs.appendFileSync(file, `[${new Date().toISOString()}] ${kind}: ${detail}\n\n`, 'utf-8');
+      return file;
+    } catch {
+      return '';
+    }
+  };
+
+  process.on('uncaughtException', (err) => {
+    const logFile = writeCrashLog('uncaughtException', err);
+    try {
+      dialog.showErrorBox(
+        'IBForge Studio encontrou um erro',
+        `${err && err.message ? err.message : String(err)}${logFile ? `\n\nLog: ${logFile}` : ''}`
+      );
+    } catch {
+      // dialog may be unavailable during shutdown
+    }
+    app.exit(1);
+  });
+
+  process.on('unhandledRejection', (reason) => {
+    writeCrashLog('unhandledRejection', reason);
+  });
+}
+
 app.whenReady().then(async () => {
+  registerCrashHandlers();
   cleanupOldUpdateInstallers();
   registerUpdaterIpc();
   registerFirebirdIpc();

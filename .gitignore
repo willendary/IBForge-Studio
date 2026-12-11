@@ -3,6 +3,8 @@ build/
 dist/
 release/
 coverage/
+data/
+.local/
 .DS_Store
 *.log
 .env*
