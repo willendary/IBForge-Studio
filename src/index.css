@@ -8,6 +8,44 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
+/* Accent Theme Tokens (Cobalt SQL, Forge Amber, Emerald DBA, Cyber Violet) */
+:root,
+[data-accent="cobalt"] {
+  --ibf-accent: #1d4ed8;
+  --ibf-accent-hover: #1e40af;
+  --ibf-accent-light: #3b82f6;
+  --ibf-accent-soft: rgba(29, 78, 216, 0.11);
+  --ibf-accent-glow: rgba(59, 130, 246, 0.28);
+  --ibf-accent-border: rgba(59, 130, 246, 0.45);
+}
+
+[data-accent="forge"] {
+  --ibf-accent: #c2410c;
+  --ibf-accent-hover: #9a3412;
+  --ibf-accent-light: #f97316;
+  --ibf-accent-soft: rgba(234, 88, 12, 0.12);
+  --ibf-accent-glow: rgba(249, 115, 22, 0.30);
+  --ibf-accent-border: rgba(249, 115, 22, 0.50);
+}
+
+[data-accent="emerald"] {
+  --ibf-accent: #047857;
+  --ibf-accent-hover: #065f46;
+  --ibf-accent-light: #10b981;
+  --ibf-accent-soft: rgba(16, 185, 129, 0.12);
+  --ibf-accent-glow: rgba(16, 185, 129, 0.28);
+  --ibf-accent-border: rgba(16, 185, 129, 0.45);
+}
+
+[data-accent="violet"] {
+  --ibf-accent: #6d28d9;
+  --ibf-accent-hover: #5b21b6;
+  --ibf-accent-light: #8b5cf6;
+  --ibf-accent-soft: rgba(139, 92, 246, 0.12);
+  --ibf-accent-glow: rgba(139, 92, 246, 0.30);
+  --ibf-accent-border: rgba(139, 92, 246, 0.48);
+}
+
 @layer base {
   html, body, #root {
     height: 100%;
@@ -56,6 +94,260 @@
   background: rgba(148, 163, 184, 0.38);
 }
 
+/* Dynamic Accent Helpers */
+.ibf-accent-btn {
+  background-color: var(--ibf-accent);
+  color: #ffffff;
+  transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1), transform 140ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 180ms ease;
+}
+
+.ibf-accent-btn:hover:not(:disabled) {
+  background-color: var(--ibf-accent-hover);
+  box-shadow: 0 2px 10px -2px var(--ibf-accent-glow);
+}
+
+.ibf-accent-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.ibf-accent-tab-active {
+  border-top-color: var(--ibf-accent) !important;
+}
+
+.dark .ibf-accent-tab-active {
+  border-top-color: var(--ibf-accent-light) !important;
+}
+
+/* Glassmorphism Panel (Modals, Command Palette, Zen Pill) */
+.ibf-glass-panel {
+  background: rgba(255, 255, 255, 0.90);
+  backdrop-filter: blur(14px) saturate(150%);
+  -webkit-backdrop-filter: blur(14px) saturate(150%);
+}
+
+.dark .ibf-glass-panel {
+  background: rgba(15, 23, 42, 0.88);
+  backdrop-filter: blur(16px) saturate(160%);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+}
+
+[data-fx="off"] .ibf-glass-panel {
+  background: #ffffff;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.dark[data-fx="off"] .ibf-glass-panel {
+  background: #0f172a;
+}
+
+/* Spotlight Cursor-Following Card */
+.ibf-spotlight-card {
+  position: relative;
+  overflow: hidden;
+  transition: border-color 180ms ease, transform 180ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 180ms ease;
+}
+
+.ibf-spotlight-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 220ms ease;
+  background: radial-gradient(
+    240px circle at var(--mx, 50%) var(--my, 50%),
+    var(--ibf-accent-soft),
+    transparent 72%
+  );
+}
+
+.ibf-spotlight-card:hover::before {
+  opacity: 1;
+}
+
+.ibf-spotlight-card:hover {
+  border-color: var(--ibf-accent-border);
+}
+
+[data-fx="subtle"] .ibf-spotlight-card::before {
+  background: radial-gradient(
+    180px circle at var(--mx, 50%) var(--my, 50%),
+    var(--ibf-accent-soft),
+    transparent 60%
+  );
+}
+
+[data-fx="off"] .ibf-spotlight-card::before {
+  display: none;
+}
+
+/* Living Environment Glow Bar */
+@keyframes ibf-env-prod-pulse {
+  0%, 100% {
+    opacity: 0.92;
+    box-shadow: 0 1px 10px rgba(220, 38, 38, 0.55);
+  }
+  50% {
+    opacity: 1;
+    box-shadow: 0 1px 16px rgba(239, 68, 68, 0.85);
+  }
+}
+
+.ibf-env-bar-prod {
+  background: linear-gradient(90deg, #b91c1c, #ef4444, #dc2626);
+  animation: ibf-env-prod-pulse 2.4s ease-in-out infinite;
+}
+
+.ibf-env-bar-hom {
+  background: linear-gradient(90deg, #d97706, #f59e0b, #d97706);
+  box-shadow: 0 1px 8px rgba(245, 158, 11, 0.42);
+}
+
+.ibf-env-bar-dev {
+  background: linear-gradient(90deg, var(--ibf-accent), var(--ibf-accent-light), var(--ibf-accent));
+  box-shadow: 0 1px 8px var(--ibf-accent-glow);
+}
+
+[data-fx="subtle"] .ibf-env-bar-prod {
+  animation: none;
+  box-shadow: 0 1px 6px rgba(220, 38, 38, 0.35);
+}
+
+[data-fx="off"] .ibf-env-bar-prod,
+[data-fx="off"] .ibf-env-bar-hom,
+[data-fx="off"] .ibf-env-bar-dev {
+  animation: none;
+  box-shadow: none;
+}
+
+/* SQL Execution Light Beam */
+@keyframes ibf-exec-beam-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.ibf-exec-beam-track {
+  position: relative;
+  height: 2px;
+  width: 100%;
+  overflow: hidden;
+  background: var(--ibf-accent-soft);
+}
+
+.ibf-exec-beam-bar {
+  position: absolute;
+  inset: 0;
+  width: 42%;
+  background: linear-gradient(90deg, transparent, var(--ibf-accent-light), var(--ibf-accent), transparent);
+  box-shadow: 0 0 10px var(--ibf-accent-glow);
+  animation: ibf-exec-beam-slide 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Cinematic SQL Feedback Animations */
+@keyframes ibf-pulse-success {
+  0% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55);
+    transform: scale(1.03);
+  }
+  100% {
+    box-shadow: 0 0 0 10px rgba(16, 185, 129, 0);
+    transform: scale(1);
+  }
+}
+
+.ibf-pulse-success {
+  animation: ibf-pulse-success 520ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes ibf-shake-error {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-4px); }
+  45% { transform: translateX(4px); }
+  70% { transform: translateX(-2px); }
+  88% { transform: translateX(2px); }
+}
+
+.ibf-shake-error {
+  animation: ibf-shake-error 260ms cubic-bezier(0.36, 0.07, 0.19, 0.97);
+}
+
+@keyframes ibf-cell-flash {
+  0% {
+    background-color: var(--ibf-accent-glow);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.ibf-cell-flash {
+  animation: ibf-cell-flash 550ms ease-out;
+}
+
+/* Modal & Dropdown Fluid Entrance */
+@keyframes ibf-modal-enter {
+  0% {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.ibf-modal-enter {
+  animation: ibf-modal-enter 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* ERD Animated FK Relationship Flow */
+@keyframes ibf-erd-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.ibf-erd-flow {
+  stroke-dasharray: 6 6;
+  animation: ibf-erd-flow 0.9s linear infinite;
+}
+
+[data-fx="subtle"] .ibf-erd-flow {
+  animation-duration: 1.6s;
+}
+
+[data-fx="off"] .ibf-erd-flow {
+  stroke-dasharray: none;
+  animation: none;
+}
+
+/* Discreet Celebration Spark Particles */
+@keyframes ibf-spark-fly {
+  0% {
+    opacity: 1;
+    transform: translate(0, 0) scale(1) rotate(0deg);
+  }
+  75% {
+    opacity: 0.9;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(var(--tx, 0px), var(--ty, -36px)) scale(0.35) rotate(var(--rot, 90deg));
+  }
+}
+
+.ibf-spark-particle {
+  animation: ibf-spark-fly 850ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 /* IBForge Logo Subtle Ambient Animations */
 @keyframes ibf-flame-pulse {
   0%, 100% {
@@ -83,6 +375,14 @@
 
 .ibf-spark-twinkle {
   animation: ibf-spark-twinkle 1.8s ease-in-out infinite;
+}
+
+[data-fx="off"] *,
+[data-fx="off"] *::before,
+[data-fx="off"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

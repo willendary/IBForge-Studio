@@ -17,6 +17,55 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.13.0',
+    date: '2026-12-11',
+    headline: 'Atualização silenciosa sem perder o ícone fixado, associação de arquivos (.sql/.fdb/.gdb), Query Builder avançado, Saúde Firebird, Diagrama ER vivo, Snippets parametrizados e Temas + Modo Zen',
+    items: [
+      {
+        kind: 'improvement',
+        title: 'Atualização silenciosa no mesmo diretório preservando o ícone na barra de tarefas',
+        description:
+          'O atualizador agora grava um AppUserModelID fixo (com.ibforge.studio) e aplica a nova versão silenciosamente (/S) no mesmo diretório de instalação com reabertura automática — sem abrir assistente de instalação e sem desfazer o atalho fixado no Windows.',
+      },
+      {
+        kind: 'feature',
+        title: 'Associação nativa de arquivos .SQL, .FDB e .GDB (#13)',
+        description:
+          'Clique duas vezes em arquivos .sql, .fdb ou .gdb no Windows Explorer para abri-los diretamente na janela ativa do IBForge Studio (instância única), com detecção automática de encoding UTF-8/WIN1252.',
+      },
+      {
+        kind: 'feature',
+        title: 'Construtor Visual de Consultas avançado (#34)',
+        description:
+          'Suporte completo a JOINs editáveis por tabela com detecção automática de FK, filtros compostos AND/OR (IN, BETWEEN, IS NULL, IS NOT NULL, STARTING WITH), DISTINCT, paginação FIRST/SKIP, agregações (COUNT, SUM, AVG, MIN, MAX), GROUP BY automático, HAVING e ordenação múltipla.',
+      },
+      {
+        kind: 'feature',
+        title: 'Painel de Saúde & Diagnóstico da Conexão Firebird (#31)',
+        description:
+          'Acompanhe o score de saúde da conexão, gap OIT/OAT, barra de proximidade do Sweep automático, sondagem de latência ao vivo (SELECT 1 FROM RDB$DATABASE), sessões ativas e ranking de consultas lentas.',
+      },
+      {
+        kind: 'feature',
+        title: 'Diagrama ER interativo com fluxos FK animados e inspetor de tabela (#32)',
+        description:
+          'Busca instantânea por tabela ou coluna, layout hierárquico automático, destaque da vizinhança conectada com fluxo animado nas linhas de chave estrangeira e painel inspetor lateral com atalhos para Abrir Tabela, SELECT 100 e Gerar CRUD.',
+      },
+      {
+        kind: 'feature',
+        title: 'Snippets SQL parametrizados ({{variáveis}}) e Histórico Global pesquisável',
+        description:
+          'Biblioteca de templates SQL prontos e personalizados com preenchimento interativo de placeholders, além da nova aba Histórico na barra lateral com filtro por texto, status e banco.',
+      },
+      {
+        kind: 'feature',
+        title: 'Temas de destaque, Modo Zen (Ctrl+Shift+Z) e efeitos visuais configuráveis',
+        description:
+          'Novos pacotes de cor (Cobalt SQL, Forge Amber, Emerald DBA, Cyber Violet), Modo Zen para foco total, glassmorphism em modais e paleta de comandos, cards com spotlight, barra viva de ambiente no topo, feixe/feedback de execução SQL, contadores animados e micro-celebração — tudo ajustável em Preferências (Completo / Sutil / Desligado).',
+      },
+    ],
+  },
+  {
     version: '1.12.0',
     date: '2026-12-11',
     headline: 'Reconexão segura de sessão Firebird, Gerador rápido de CRUD, Script Executive ao vivo, Editor de Tabela unificado, Acessibilidade por teclado e Conexão automática ao abrir',

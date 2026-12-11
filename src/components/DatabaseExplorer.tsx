@@ -38,6 +38,7 @@ import {
   Download,
   Upload,
   Star,
+  History,
 } from 'lucide-react';
 import { DatabaseFolder, DatabaseFolderColor, FirebirdDatabase } from '../engine/types';
 import { SessionHealthEntry } from '../engine/sessionRecovery';
@@ -107,9 +108,11 @@ interface DatabaseExplorerProps {
   onExportConnections?: () => void;
   onImportConnections?: () => void;
   savedQueriesCount?: number;
-  activeSidebarView?: 'EXPLORER' | 'FAVORITES';
-  onChangeSidebarView?: (view: 'EXPLORER' | 'FAVORITES') => void;
+  historyCount?: number;
+  activeSidebarView?: 'EXPLORER' | 'FAVORITES' | 'HISTORY';
+  onChangeSidebarView?: (view: 'EXPLORER' | 'FAVORITES' | 'HISTORY') => void;
   favoritesContent?: React.ReactNode;
+  historyContent?: React.ReactNode;
 }
 
 const SYSTEM_TABLES = [
@@ -203,9 +206,11 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
   onExportConnections,
   onImportConnections,
   savedQueriesCount = 0,
+  historyCount = 0,
   activeSidebarView = 'EXPLORER',
   onChangeSidebarView,
   favoritesContent,
+  historyContent,
 }) => {
   const [filter, setFilter] = useState('');
   const [showSystemTables, setShowSystemTables] = useState(false);
@@ -1308,7 +1313,11 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
       {/* Explorer Header */}
       <div className="px-2.5 py-2 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-1">
         <span className="font-display text-xs font-semibold text-slate-800 dark:text-slate-200 tracking-tight truncate">
-          {activeSidebarView === 'FAVORITES' ? 'Favoritas' : 'Explorer'}
+          {activeSidebarView === 'FAVORITES'
+            ? 'Favoritas'
+            : activeSidebarView === 'HISTORY'
+            ? 'Histórico SQL'
+            : 'Explorer'}
         </span>
         <div className="flex items-center gap-0.5 shrink-0">
           {onExportConnections && (
@@ -1361,49 +1370,71 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
         </div>
       </div>
 
-      {/* Sidebar View Switcher (Conexões / Favoritas) */}
-      {favoritesContent && onChangeSidebarView && (
+      {/* Sidebar View Switcher (Conexões / Favoritas / Histórico) */}
+      {(favoritesContent || historyContent) && onChangeSidebarView && (
         <div
           role="tablist"
           aria-label="Visão do painel lateral"
-          className="grid grid-cols-2 border-b border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/70 text-[11px] font-medium"
+          className={`grid ${historyContent ? 'grid-cols-3' : 'grid-cols-2'} border-b border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/70 text-[11px] font-medium`}
         >
           <button
             type="button"
             role="tab"
             aria-selected={activeSidebarView === 'EXPLORER'}
             onClick={() => onChangeSidebarView('EXPLORER')}
-            className={`py-1.5 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
+            className={`py-1.5 px-1.5 flex items-center justify-center gap-1 border-b-2 transition-colors ${
               activeSidebarView === 'EXPLORER'
                 ? 'border-blue-600 text-blue-700 dark:text-blue-400 bg-white dark:bg-slate-950/80'
                 : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
-            <Database className="w-3 h-3" aria-hidden="true" />
-            <span>Conexões</span>
+            <Database className="w-3 h-3 shrink-0" aria-hidden="true" />
+            <span className="truncate">Conexões</span>
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={activeSidebarView === 'FAVORITES'}
             onClick={() => onChangeSidebarView('FAVORITES')}
-            className={`py-1.5 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
+            className={`py-1.5 px-1.5 flex items-center justify-center gap-1 border-b-2 transition-colors ${
               activeSidebarView === 'FAVORITES'
                 ? 'border-amber-500 text-amber-700 dark:text-amber-400 bg-white dark:bg-slate-950/80'
                 : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
-            <Star className="w-3 h-3" aria-hidden="true" />
-            <span>Favoritas</span>
+            <Star className="w-3 h-3 shrink-0" aria-hidden="true" />
+            <span className="truncate">Favoritas</span>
             {savedQueriesCount > 0 && (
               <span className="font-mono text-[10px] text-slate-400">({savedQueriesCount})</span>
             )}
           </button>
+          {historyContent && (
+            <button
+              type="button"
+              role="tab"
+              data-testid="sidebar-tab-history"
+              aria-selected={activeSidebarView === 'HISTORY'}
+              onClick={() => onChangeSidebarView('HISTORY')}
+              className={`py-1.5 px-1.5 flex items-center justify-center gap-1 border-b-2 transition-colors ${
+                activeSidebarView === 'HISTORY'
+                  ? 'border-emerald-600 text-emerald-700 dark:text-emerald-400 bg-white dark:bg-slate-950/80'
+                  : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <History className="w-3 h-3 shrink-0" aria-hidden="true" />
+              <span className="truncate">Histórico</span>
+              {historyCount > 0 && (
+                <span className="font-mono text-[10px] text-slate-400">({historyCount})</span>
+              )}
+            </button>
+          )}
         </div>
       )}
 
       {activeSidebarView === 'FAVORITES' && favoritesContent ? (
         <div className="flex-1 min-h-0 flex flex-col">{favoritesContent}</div>
+      ) : activeSidebarView === 'HISTORY' && historyContent ? (
+        <div className="flex-1 min-h-0 flex flex-col">{historyContent}</div>
       ) : (
         <>
       {/* Filter & System Tables Toggle */}

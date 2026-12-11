@@ -23,6 +23,9 @@ import {
   Loader2,
   RotateCw,
   Settings,
+  Maximize2,
+  Code2,
+  HeartPulse,
 } from 'lucide-react';
 import { DbEnvironment } from '../engine/types';
 import { UpdateDownloadState } from '../engine/autoUpdater';
@@ -47,6 +50,7 @@ export type IdeToolAction =
   | 'register-db'
   | 'create-table'
   | 'desktop-export'
+  | 'dba-health'
   | 'dba-transactions'
   | 'dba-index-advisor'
   | 'dba-fragmentation'
@@ -69,7 +73,9 @@ export type IdeToolAction =
   | 'save-sql-file-as'
   | 'export-connections'
   | 'import-connections'
-  | 'system-preferences';
+  | 'system-preferences'
+  | 'snippets-manager'
+  | 'toggle-zen-mode';
 
 interface MenuBarProps {
   darkMode: boolean;
@@ -80,6 +86,8 @@ interface MenuBarProps {
   currentVersion: string;
   availableUpdateVersion?: string;
   updateDownloadState?: UpdateDownloadState;
+  showEnvironmentGlow?: boolean;
+  zenMode?: boolean;
 }
 
 interface MenuGroup {
@@ -115,6 +123,7 @@ const MENUS: MenuGroup[] = [
       { label: 'Salvar arquivo .SQL', shortcut: 'Ctrl+S', action: 'save-sql-file' },
       { label: 'Salvar .SQL como...', shortcut: 'Ctrl+Shift+S', action: 'save-sql-file-as' },
       { label: 'Construtor Visual de Consultas', action: 'query-builder', dividerBefore: true },
+      { label: 'Snippets & Templates SQL...', action: 'snippets-manager' },
       { label: 'Executor de Scripts (Script Executive)', shortcut: 'Ctrl+F12', action: 'script-executive' },
       { label: 'Automação IBEBlock', action: 'ibeblock' },
       { label: 'Designer de Banco (Diagrama ER)', action: 'er-designer', dividerBefore: true },
@@ -129,6 +138,7 @@ const MENUS: MenuGroup[] = [
     id: 'servicos',
     label: 'Serviços DBA',
     items: [
+      { label: 'Saúde & Diagnóstico Firebird', action: 'dba-health' },
       { label: 'Monitor Gráfico de Transações (OIT/OAT) & MON$', action: 'dba-transactions' },
       { label: 'Consultor Automático de Índices', action: 'dba-index-advisor' },
       { label: 'Mapa de Fragmentação (gstat -d -r)', action: 'dba-fragmentation' },
@@ -146,7 +156,8 @@ const MENUS: MenuGroup[] = [
     id: 'desktop',
     label: 'Sistema',
     items: [
-      { label: 'Preferências e Inicialização...', action: 'system-preferences' },
+      { label: 'Preferências, Temas e Efeitos Visuais...', action: 'system-preferences' },
+      { label: 'Alternar Modo Zen (Foco Total)', shortcut: 'Ctrl+Shift+Z', action: 'toggle-zen-mode' },
       { label: 'O que há de novo...', action: 'whats-new', dividerBefore: true },
       { label: 'Verificar Atualizações Automáticas...', action: 'check-updates' },
       { label: 'Privacidade & Telemetria...', action: 'privacy-telemetry', dividerBefore: true },
@@ -164,6 +175,8 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   currentVersion,
   availableUpdateVersion,
   updateDownloadState,
+  showEnvironmentGlow = true,
+  zenMode = false,
 }) => {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const openMenuRef = useRef<string | null>(null);
@@ -309,20 +322,26 @@ export const MenuBar: React.FC<MenuBarProps> = ({
     }
   };
 
-  const envBarClass =
-    activeEnvironment === 'PRODUCAO'
-      ? 'bg-red-600'
+  const envBarClass = showEnvironmentGlow
+    ? activeEnvironment === 'PRODUCAO'
+      ? 'ibf-env-bar-prod'
       : activeEnvironment === 'HOMOLOGACAO'
-      ? 'bg-amber-500'
-      : 'bg-blue-700';
+      ? 'ibf-env-bar-hom'
+      : 'ibf-env-bar-dev'
+    : activeEnvironment === 'PRODUCAO'
+    ? 'bg-red-600'
+    : activeEnvironment === 'HOMOLOGACAO'
+    ? 'bg-amber-500'
+    : 'bg-blue-700';
 
   const toolbarButtons: { id: IdeToolAction; label: string; icon: React.ReactNode }[] = [
     { id: 'new-sql', label: 'Editor SQL', icon: <Terminal className="w-3.5 h-3.5" /> },
     { id: 'query-builder', label: 'Query Builder', icon: <LayoutGrid className="w-3.5 h-3.5" /> },
+    { id: 'snippets-manager', label: 'Snippets', icon: <Code2 className="w-3.5 h-3.5" /> },
     { id: 'script-executive', label: 'Scripts', icon: <FileCode2 className="w-3.5 h-3.5" /> },
     { id: 'er-designer', label: 'Diagrama ER', icon: <Network className="w-3.5 h-3.5" /> },
     { id: 'db-comparer', label: 'Comparar', icon: <GitCompare className="w-3.5 h-3.5" /> },
-    { id: 'dba-transactions', label: 'Central DBA', icon: <Activity className="w-3.5 h-3.5" /> },
+    { id: 'dba-health', label: 'Central DBA', icon: <HeartPulse className="w-3.5 h-3.5" /> },
     { id: 'eng-test-data', label: 'Engenharia', icon: <BookOpen className="w-3.5 h-3.5" /> },
     { id: 'ibeblock', label: 'IBEBlock', icon: <Blocks className="w-3.5 h-3.5" /> },
     { id: 'backup-restore', label: 'Backup', icon: <HardDrive className="w-3.5 h-3.5" /> },
@@ -332,8 +351,12 @@ export const MenuBar: React.FC<MenuBarProps> = ({
 
   return (
     <div ref={menuRef} className="shrink-0 select-none">
-      {/* Subtle 2px environment indicator strip (Production = Red, Staging = Amber, Dev = Blue) */}
-      <div className={`h-0.5 w-full ${envBarClass}`} aria-hidden="true" />
+      {/* Living environment indicator strip (Production = Red pulse, Staging = Amber flow, Dev = Accent) */}
+      <div
+        data-testid="environment-glow-bar"
+        className={`h-[3px] w-full ${envBarClass}`}
+        aria-hidden="true"
+      />
 
       {/* Row 1: Top Menu Bar */}
       <header className="h-10 px-3 flex items-center justify-between gap-2 xl:gap-6 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
@@ -374,7 +397,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
                   role="menu"
                   aria-label={menu.label}
                   onKeyDown={(e) => handleMenuDropdownKeyDown(menuIdx, e)}
-                  className="absolute left-0 top-full mt-1 w-80 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md shadow-lg z-50"
+                  className="absolute left-0 top-full mt-1 w-80 py-1 ibf-glass-panel ibf-modal-enter border border-slate-200/90 dark:border-slate-700/90 rounded-md shadow-lg z-50"
                 >
                   {menu.items
                     .filter((item) => !(isDesktopApp && item.action === 'desktop-export'))
@@ -469,7 +492,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
           <button
             type="button"
             onClick={() => onAction('new-sql')}
-            className="px-3 py-1 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
+            className="px-3 py-1 text-xs font-semibold text-white ibf-accent-btn rounded transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
           >
             <Plus className="w-3.5 h-3.5" aria-hidden="true" />
             Nova Consulta SQL
@@ -478,14 +501,14 @@ export const MenuBar: React.FC<MenuBarProps> = ({
       </header>
 
       {/* Row 2: Workspace Tool Strip */}
-      <div className="h-10 px-3 flex items-center justify-between gap-2 bg-white dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 overflow-x-auto">
+      <div className="h-10 px-2.5 flex items-center justify-between gap-1.5 bg-white dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 overflow-x-auto">
         <div className="flex items-center gap-0.5">
           {toolbarButtons.map((btn) => (
             <button
               key={btn.id}
               type="button"
               onClick={() => onAction(btn.id)}
-              className="px-2.5 py-1.5 rounded text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-900 hover:text-slate-950 dark:hover:text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              className="px-2 py-1 rounded text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-900 hover:text-slate-950 dark:hover:text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
             >
               <span className="text-slate-500 dark:text-slate-400" aria-hidden="true">
                 {btn.icon}
@@ -495,10 +518,10 @@ export const MenuBar: React.FC<MenuBarProps> = ({
           ))}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0 pl-2 border-l border-slate-200 dark:border-slate-800">
+        <div className="flex items-center gap-1 shrink-0 pl-2 border-l border-slate-200 dark:border-slate-800">
           <span
             title={`Ambiente: ${activeEnvironment}`}
-            className={`hidden xl:inline text-xs font-mono whitespace-nowrap ${
+            className={`hidden 2xl:inline text-xs font-mono whitespace-nowrap mr-1 ${
               activeEnvironment === 'PRODUCAO'
                 ? 'text-red-700 dark:text-red-400 font-semibold'
                 : activeEnvironment === 'HOMOLOGACAO'
@@ -539,9 +562,23 @@ export const MenuBar: React.FC<MenuBarProps> = ({
           )}
           <button
             type="button"
+            data-testid="toggle-zen-mode-btn"
+            onClick={() => onAction('toggle-zen-mode')}
+            aria-label={zenMode ? 'Sair do Modo Zen (Ctrl+Shift+Z)' : 'Ativar Modo Zen (Ctrl+Shift+Z)'}
+            title="Modo Zen — foco total no SQL (Ctrl+Shift+Z)"
+            className={`p-1.5 rounded transition-colors ${
+              zenMode
+                ? 'bg-blue-100 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-900'
+            }`}
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
             onClick={() => onAction('system-preferences')}
-            aria-label="Preferências e Inicialização"
-            title="Preferências e Inicialização"
+            aria-label="Preferências, Temas e Inicialização"
+            title="Preferências, Temas e Efeitos Visuais"
             className="p-1.5 rounded text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors"
           >
             <Settings className="w-3.5 h-3.5" />

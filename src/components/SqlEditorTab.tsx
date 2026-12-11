@@ -126,6 +126,8 @@ interface SqlEditorTabProps {
   onOpenSqlInNewTab?: (sql: string) => void;
   editorHeightPct?: number;
   onChangeEditorHeightPct?: (pct: number) => void;
+  onOpenSnippets?: () => void;
+  onCelebrate?: (label: string) => void;
 }
 
 const QUICK_SNIPPETS: { label: string; sql: string }[] = [
@@ -237,6 +239,8 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   onOpenSqlInNewTab,
   editorHeightPct = DEFAULT_SQL_EDITOR_HEIGHT_PCT,
   onChangeEditorHeightPct,
+  onOpenSnippets,
+  onCelebrate,
 }) => {
   const [subTab, setSubTab] = useState<SubTab>('DATA');
   const [gridFilter, setGridFilter] = useState('');
@@ -247,6 +251,39 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
     start: 0,
     end: 0,
   });
+  const [flashedCellKey, setFlashedCellKey] = useState<string | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+  const [execFeedback, setExecFeedback] = useState<'idle' | 'success' | 'error'>('idle');
+  const lastResultRef = useRef<QueryResult | null>(result);
+
+  const cellKeyOf = (cell: CellRef) =>
+    cell.kind === 'INSERTED' ? `ins:${cell.tempId}:${cell.colName}` : `ex:${cell.origIdx}:${cell.colName}`;
+
+  const triggerCellFlash = useCallback((cell: CellRef) => {
+    const k = cellKeyOf(cell);
+    setFlashedCellKey(k);
+    if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => {
+      setFlashedCellKey(null);
+      flashTimerRef.current = null;
+    }, 600);
+  }, []);
+
+  useEffect(() => {
+    if (result && result !== lastResultRef.current) {
+      lastResultRef.current = result;
+      setExecFeedback(result.success ? 'success' : 'error');
+      const timer = window.setTimeout(() => setExecFeedback('idle'), 900);
+      return () => window.clearTimeout(timer);
+    }
+    lastResultRef.current = result;
+  }, [result]);
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
+    };
+  }, []);
 
   // Favorite query popover state (#54)
   const [showFavPopover, setShowFavPopover] = useState(false);
@@ -530,6 +567,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
             return { ...r, values: { ...r.values, [cell.colName]: nextVal }, touched };
           })
         );
+        triggerCellFlash(cell);
         return;
       }
 
@@ -549,8 +587,9 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
         }
         return next;
       });
+      triggerCellFlash(cell);
     },
-    [colTypeOf, isColEditable, result]
+    [colTypeOf, isColEditable, result, triggerCellFlash]
   );
 
   const revertSingleCell = useCallback((origIdx: number, colName: string) => {
@@ -713,6 +752,9 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
               ? `${outcome.appliedCount} alteração(ões) aplicada(s) e confirmada(s) com COMMIT em ${editableTarget.tableName}.`
               : `${outcome.appliedCount} alteração(ões) aplicada(s) na Transação #${txState.txId}. Clique em Commit para confirmar ou Rollback para desfazer.`,
           });
+          if (outcome.committed) {
+            onCelebrate?.(`${outcome.appliedCount} registro(s) confirmados em ${editableTarget.tableName}!`);
+          }
         } else {
           setGridNotice({
             type: 'error',
@@ -724,7 +766,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
         setGridBusy(false);
       }
     },
-    [db.environment, dmlStatements, editableTarget, effectiveSelectSql, onApplyGridChanges, txState.txId]
+    [db.environment, dmlStatements, editableTarget, effectiveSelectSql, onApplyGridChanges, onCelebrate, txState.txId]
   );
 
   const handleCommitClick = async (retaining = false) => {
@@ -993,7 +1035,9 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
                   ? `Executa apenas a instrução sob o cursor (${(executionTarget.statementIndex ?? 0) + 1} de ${executionTarget.totalStatements}) — F9 ou Ctrl+Enter`
                   : 'Executar consulta SQL (F9 ou Ctrl+Enter)'
             }
-            className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 disabled:cursor-wait rounded flex items-center gap-1.5 transition-colors whitespace-nowrap"
+            className={`px-3 py-1.5 text-xs font-semibold text-white ibf-accent-btn disabled:opacity-60 disabled:cursor-wait rounded flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+              execFeedback === 'success' ? 'ibf-pulse-success' : ''
+            }`}
           >
             {isExecuting ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
@@ -1045,6 +1089,19 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
             <AlignLeft className="w-3.5 h-3.5" aria-hidden="true" />
             Formatar
           </button>
+
+          {onOpenSnippets && (
+            <button
+              type="button"
+              data-testid="sql-editor-snippets-btn"
+              onClick={onOpenSnippets}
+              title="Inserir ou gerenciar Snippets & Templates SQL parametrizados"
+              className="px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded flex items-center gap-1.5 transition-colors whitespace-nowrap"
+            >
+              <Code2 className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" aria-hidden="true" />
+              Snippets
+            </button>
+          )}
 
           {/* Local .SQL File Actions (#17) & Save Favorite (#54) */}
           {(onOpenSqlFile || onSaveSqlFile || onSaveFavorite) && (
@@ -1742,9 +1799,21 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
           onKeyDown={handleGridKeyDown}
           className="flex-1 min-h-0 overflow-auto border border-slate-200 dark:border-slate-800 rounded-md bg-white dark:bg-slate-950 focus:outline-none"
         >
+          {/* Cinematic SQL Execution Light Beam */}
+          {isExecuting && (
+            <div data-testid="sql-exec-beam" className="ibf-exec-beam-track">
+              <div className="ibf-exec-beam-bar" />
+            </div>
+          )}
+
           {/* Error Banner */}
           {result && !result.success && subTab !== 'HISTORY' && (
-            <div role="alert" className="p-4 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200 border-b border-red-200 dark:border-red-900 text-xs space-y-1">
+            <div
+              role="alert"
+              className={`p-4 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200 border-b border-red-200 dark:border-red-900 text-xs space-y-1 ${
+                execFeedback === 'error' ? 'ibf-shake-error' : ''
+              }`}
+            >
               <div className="font-semibold">
                 Erro de Execução Firebird {result.iscErrorCode ? `(ISC ${result.iscErrorCode} / SQLSTATE ${result.sqlState})` : ''}
               </div>
@@ -1977,6 +2046,10 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
                                 } ${
                                   isSelected
                                     ? 'ring-2 ring-inset ring-blue-500'
+                                    : ''
+                                } ${
+                                  flashedCellKey === cellKeyOf(cellRef)
+                                    ? 'ibf-cell-flash'
                                     : ''
                                 } ${editable ? 'cursor-text' : ''}`}
                               >
@@ -2374,6 +2447,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
               onClick={() => {
                 const text = curVal === null || curVal === undefined ? 'NULL' : formatCellForInput(curVal, dt);
                 navigator.clipboard?.writeText(text).catch(() => {});
+                triggerCellFlash(cell);
                 setCellContextMenu(null);
               }}
               className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"

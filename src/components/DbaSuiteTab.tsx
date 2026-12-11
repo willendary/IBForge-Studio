@@ -14,12 +14,15 @@ import {
   Unlock,
   Download,
   RefreshCw,
+  HeartPulse,
 } from 'lucide-react';
 import { DbEnvironment, FirebirdDatabase, QueryResult, SqlHistoryItem } from '../engine/types';
 import { analyzeIndexRecommendations, computeTableFragmentation } from '../engine/proFeatures';
 import { downloadTextFile } from '../utils/exportUtils';
+import { ConnectionHealthPanel } from './ConnectionHealthPanel';
+import { AnimatedCounter } from './VisualEffects';
 
-export type DbaSubTab = 'TRANSACTIONS' | 'INDEX_ADVISOR' | 'FRAGMENTATION' | 'PLAN_COMPARE' | 'FIREBIRD_LOG' | 'NBACKUP_REPL' | 'CONN_PROFILE';
+export type DbaSubTab = 'HEALTH' | 'TRANSACTIONS' | 'INDEX_ADVISOR' | 'FRAGMENTATION' | 'PLAN_COMPARE' | 'FIREBIRD_LOG' | 'NBACKUP_REPL' | 'CONN_PROFILE';
 
 interface DbaSuiteTabProps {
   db: FirebirdDatabase;
@@ -27,6 +30,8 @@ interface DbaSuiteTabProps {
   initialSubTab?: DbaSubTab;
   onUpdateDb: (updater: (db: FirebirdDatabase) => FirebirdDatabase, traceMsg: string) => void;
   onExecuteQuery: (sql: string) => Promise<QueryResult>;
+  onOpenSql?: (sql: string, autoRun?: boolean) => void;
+  onCelebrate?: (label: string) => void;
 }
 
 interface MonSession {
@@ -60,11 +65,25 @@ SRV-ERP-01  Fri Dec 04 11:02:48 2026
 export const DbaSuiteTab: React.FC<DbaSuiteTabProps> = ({
   db,
   history,
-  initialSubTab = 'TRANSACTIONS',
+  initialSubTab = 'HEALTH',
   onUpdateDb,
   onExecuteQuery,
+  onOpenSql,
+  onCelebrate,
 }) => {
   const [subTab, setSubTab] = useState<DbaSubTab>(initialSubTab);
+
+  const handleRunSweep = () => {
+    onUpdateDb(
+      (prev) => ({
+        ...prev,
+        oldestTransaction: prev.nextTransaction - 2,
+        oldestActive: prev.nextTransaction - 1,
+      }),
+      'gfix -sweep (Coleta de lixo e avanço de OIT)'
+    );
+    onCelebrate?.(`Sweep concluído em ${db.alias}!`);
+  };
 
   // 1. Live MON$ Sessions
   const [sessions, setSessions] = useState<MonSession[]>([]);
@@ -188,6 +207,7 @@ export const DbaSuiteTab: React.FC<DbaSuiteTabProps> = ({
       <div className="px-3 pt-2 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1 overflow-x-auto shrink-0">
         {(
           [
+            { id: 'HEALTH', label: 'Saúde & Diagnóstico', icon: <HeartPulse className="w-3.5 h-3.5" /> },
             { id: 'TRANSACTIONS', label: 'Transações & MON$', icon: <Activity className="w-3.5 h-3.5" /> },
             { id: 'INDEX_ADVISOR', label: `Consultor de Índices (${indexRecs.length})`, icon: <Sparkles className="w-3.5 h-3.5" /> },
             { id: 'FRAGMENTATION', label: 'Fragmentação (gstat)', icon: <BarChart3 className="w-3.5 h-3.5" /> },
@@ -215,6 +235,18 @@ export const DbaSuiteTab: React.FC<DbaSuiteTabProps> = ({
 
       {/* Content Area */}
       <div className="flex-1 min-h-0 overflow-auto p-4 text-xs">
+        {/* 0. CONNECTION HEALTH & DIAGNOSTICS (#31) */}
+        {subTab === 'HEALTH' && (
+          <ConnectionHealthPanel
+            db={db}
+            history={history}
+            activeSessionsCount={sessions.length}
+            onExecuteQuery={onExecuteQuery}
+            onRunSweep={handleRunSweep}
+            onOpenSql={onOpenSql}
+          />
+        )}
+
         {/* 1. TRANSACTIONS & MON$ */}
         {subTab === 'TRANSACTIONS' && (
           <div className="space-y-5 max-w-5xl">
@@ -225,16 +257,7 @@ export const DbaSuiteTab: React.FC<DbaSuiteTabProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() =>
-                  onUpdateDb(
-                    (prev) => ({
-                      ...prev,
-                      oldestTransaction: prev.nextTransaction - 2,
-                      oldestActive: prev.nextTransaction - 1,
-                    }),
-                    'gfix -sweep (Coleta de lixo e avanço de OIT)'
-                  )
-                }
+                onClick={handleRunSweep}
                 className="px-3 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded flex items-center gap-1.5"
               >
                 <RefreshCw className="w-3.5 h-3.5" /> Executar Sweep Agora
@@ -250,7 +273,9 @@ export const DbaSuiteTab: React.FC<DbaSuiteTabProps> = ({
               ].map((m) => (
                 <div key={m.label} className="p-3 border border-slate-200 dark:border-slate-800 rounded bg-slate-50/70 dark:bg-slate-900">
                   <div className="text-slate-500 text-[11px]">{m.label}</div>
-                  <div className="font-mono text-lg font-bold tabular-nums mt-0.5 text-slate-900 dark:text-slate-100">{m.val}</div>
+                  <div className="text-lg font-bold mt-0.5 text-slate-900 dark:text-slate-100">
+                    <AnimatedCounter value={m.val} />
+                  </div>
                   <div className="text-[11px] text-slate-400 mt-0.5">{m.sub}</div>
                 </div>
               ))}

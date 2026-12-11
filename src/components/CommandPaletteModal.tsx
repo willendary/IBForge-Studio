@@ -21,6 +21,8 @@ import {
   Plus,
   RefreshCw,
   Settings,
+  HeartPulse,
+  Maximize2,
 } from 'lucide-react';
 import { FirebirdDatabase } from '../engine/types';
 import { ObjectCategory } from './DatabaseExplorer';
@@ -162,11 +164,39 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         run: () => onAction('whats-new'),
       },
       {
+        id: 'cmd-snippets',
+        group: 'Ações',
+        label: 'Snippets & Templates SQL',
+        detail: 'Inserir ou criar templates SQL parametrizados com {{variaveis}}',
+        searchKey: 'snippets templates sql blocos atalho placeholder',
+        icon: <Code2 className="w-4 h-4 text-violet-600 dark:text-violet-400" />,
+        run: () => onAction('snippets-manager'),
+      },
+      {
+        id: 'cmd-dba-health',
+        group: 'Ações',
+        label: 'Saúde & Diagnóstico Firebird',
+        detail: 'Score OIT/OAT, Sweep, latência ao vivo e queries lentas',
+        searchKey: 'saude diagnostico health sweep oit oat latencia dba',
+        icon: <HeartPulse className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />,
+        run: () => onAction('dba-health'),
+      },
+      {
+        id: 'cmd-zen-mode',
+        group: 'Ações',
+        label: 'Alternar Modo Zen (Foco Total)',
+        detail: 'Oculta menus, barra lateral e rodapé para tela limpa de trabalho',
+        badge: 'Ctrl+Shift+Z',
+        searchKey: 'modo zen foco tela cheia fullscreen ocultar barra',
+        icon: <Maximize2 className="w-4 h-4 text-sky-600 dark:text-sky-400" />,
+        run: () => onAction('toggle-zen-mode'),
+      },
+      {
         id: 'cmd-system-preferences',
         group: 'Ações',
-        label: 'Preferências e Inicialização',
-        detail: 'Configurar conexão automática no último banco ao abrir o sistema',
-        searchKey: 'preferencias configuracoes inicializacao conectar automaticamente ultimo banco startup',
+        label: 'Preferências, Temas e Efeitos Visuais',
+        detail: 'Personalizar pacote de destaque, efeitos visuais e inicialização',
+        searchKey: 'preferencias configuracoes inicializacao tema accent efeitos visuais startup',
         icon: <Settings className="w-4 h-4 text-blue-600 dark:text-blue-400" />,
         run: () => onAction('system-preferences'),
       },
@@ -413,7 +443,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       <div
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
-        className="w-full max-w-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[70vh]"
+        className="w-full max-w-2xl ibf-glass-panel ibf-modal-enter border border-slate-200/90 dark:border-slate-700/90 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[70vh]"
       >
         {/* Search Input */}
         <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center gap-3">

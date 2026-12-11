@@ -21,6 +21,8 @@ import {
   Settings,
   Database,
   KeyRound,
+  Palette,
+  Sparkles,
 } from 'lucide-react';
 import { DatabaseFolder, DbEnvironment, FirebirdDatabase } from '../engine/types';
 import {
@@ -29,6 +31,11 @@ import {
   isPlaceholderDatabase,
 } from '../engine/databaseProfile';
 import { StartupPrefs } from '../engine/startupPrefs';
+import {
+  ACCENT_THEMES,
+  VisualEffectsLevel,
+  VisualPrefs,
+} from '../engine/visualPrefs';
 import {
   desktopTestConnection,
   getSavedDatabasePassword,
@@ -1262,6 +1269,8 @@ interface SystemPreferencesModalProps {
   prefs: StartupPrefs;
   databases: FirebirdDatabase[];
   onChangePrefs: (next: StartupPrefs) => void;
+  visualPrefs?: VisualPrefs;
+  onChangeVisualPrefs?: (next: VisualPrefs) => void;
   onClose: () => void;
 }
 
@@ -1269,6 +1278,8 @@ export const SystemPreferencesModal: React.FC<SystemPreferencesModalProps> = ({
   prefs,
   databases,
   onChangePrefs,
+  visualPrefs,
+  onChangeVisualPrefs,
   onClose,
 }) => {
   const registeredDatabases = databases.filter((db) => !isPlaceholderDatabase(db));
@@ -1296,13 +1307,13 @@ export const SystemPreferencesModal: React.FC<SystemPreferencesModalProps> = ({
   };
 
   return (
-    <AccessibleDialog ariaLabel="Preferências e Inicialização" onClose={onClose}>
-      <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden text-xs">
-        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+    <AccessibleDialog ariaLabel="Preferências, Temas e Inicialização" onClose={onClose}>
+      <div className="w-full max-w-xl ibf-glass-panel ibf-modal-enter border border-slate-200/90 dark:border-slate-700/90 rounded-lg shadow-2xl overflow-hidden text-xs flex flex-col max-h-[86vh]">
+        <div className="px-4 py-3 bg-slate-50/80 dark:bg-slate-950/80 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2">
             <Settings className="w-4 h-4 text-blue-700 dark:text-blue-400" />
             <h2 className="font-display font-bold text-sm text-slate-900 dark:text-slate-100">
-              Preferências e Inicialização
+              Preferências, Temas e Inicialização
             </h2>
           </div>
           <button
@@ -1315,7 +1326,133 @@ export const SystemPreferencesModal: React.FC<SystemPreferencesModalProps> = ({
           </button>
         </div>
 
-        <div className="p-4 space-y-4 text-slate-700 dark:text-slate-300 leading-relaxed">
+        <div className="p-4 space-y-4 text-slate-700 dark:text-slate-300 leading-relaxed overflow-y-auto flex-1">
+          {visualPrefs && onChangeVisualPrefs && (
+            <div className="p-3.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                  <Palette className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Aparência, Tema de Destaque &amp; Efeitos Visuais</span>
+                </div>
+                <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                  Modo Zen: Ctrl+Shift+Z
+                </span>
+              </div>
+
+              {/* Accent Pack Picker */}
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                  Pacote de cor de destaque (Accent Pack)
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {ACCENT_THEMES.map((pack) => {
+                    const active = visualPrefs.accentTheme === pack.id;
+                    return (
+                      <button
+                        key={pack.id}
+                        type="button"
+                        data-testid={`accent-pack-${pack.id}`}
+                        aria-pressed={active}
+                        onClick={() =>
+                          onChangeVisualPrefs({ ...visualPrefs, accentTheme: pack.id })
+                        }
+                        className={`p-2 rounded-md border text-left transition-all ${
+                          active
+                            ? 'border-[var(--ibf-accent)] bg-white dark:bg-slate-900 shadow-xs ring-1 ring-[var(--ibf-accent-glow)]'
+                            : 'border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-900/50 hover:border-slate-300 dark:hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className="w-3.5 h-3.5 rounded-full shrink-0 border border-black/10"
+                            style={{ backgroundColor: pack.swatchHex }}
+                          />
+                          <span className="font-semibold text-[11px] text-slate-900 dark:text-slate-100 truncate">
+                            {pack.name}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                          {pack.description}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Effects Intensity */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                  <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                  <span>Intensidade de animações e efeitos</span>
+                </div>
+                <div className="inline-flex rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5">
+                  {(
+                    [
+                      { id: 'FULL', label: 'Completo' },
+                      { id: 'SUBTLE', label: 'Sutil' },
+                      { id: 'OFF', label: 'Desligado' },
+                    ] as { id: VisualEffectsLevel; label: string }[]
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`fx-level-${opt.id.toLowerCase()}`}
+                      aria-pressed={visualPrefs.effectsLevel === opt.id}
+                      onClick={() =>
+                        onChangeVisualPrefs({ ...visualPrefs, effectsLevel: opt.id })
+                      }
+                      className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors ${
+                        visualPrefs.effectsLevel === opt.id
+                          ? 'ibf-accent-btn text-white'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Individual visual toggles */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                <label className="flex items-center gap-2 p-2 rounded border border-slate-200/80 dark:border-slate-800 bg-white/70 dark:bg-slate-900/50 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="toggle-env-glow"
+                    checked={visualPrefs.showEnvironmentGlow}
+                    onChange={(e) =>
+                      onChangeVisualPrefs({
+                        ...visualPrefs,
+                        showEnvironmentGlow: e.target.checked,
+                      })
+                    }
+                    className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                  />
+                  <span className="text-[11px] text-slate-700 dark:text-slate-300">
+                    Brilho vivo de ambiente no topo
+                  </span>
+                </label>
+                <label className="flex items-center gap-2 p-2 rounded border border-slate-200/80 dark:border-slate-800 bg-white/70 dark:bg-slate-900/50 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="toggle-celebration-sparks"
+                    checked={visualPrefs.showCelebrations}
+                    onChange={(e) =>
+                      onChangeVisualPrefs({
+                        ...visualPrefs,
+                        showCelebrations: e.target.checked,
+                      })
+                    }
+                    className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                  />
+                  <span className="text-[11px] text-slate-700 dark:text-slate-300">
+                    Micro-celebração em conclusões
+                  </span>
+                </label>
+              </div>
+            </div>
+          )}
           <label
             className={`flex items-start gap-3 p-3.5 rounded-md border transition-colors cursor-pointer ${
               prefs.autoConnectLastDb
@@ -1469,11 +1606,11 @@ export const SystemPreferencesModal: React.FC<SystemPreferencesModalProps> = ({
           </div>
         </div>
 
-        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex justify-end">
+        <div className="px-4 py-3 bg-slate-50/80 dark:bg-slate-950/80 border-t border-slate-200 dark:border-slate-800 flex justify-end shrink-0">
           <button
             type="button"
             onClick={onClose}
-            className="px-4 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded"
+            className="px-4 py-1.5 font-semibold text-white ibf-accent-btn rounded transition-colors"
           >
             Concluir
           </button>

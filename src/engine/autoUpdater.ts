@@ -1,6 +1,6 @@
 import type { DesktopFirebirdBridge } from './desktopFirebird';
 
-export const APP_VERSION = '1.12.0';
+export const APP_VERSION = '1.13.0';
 export const DEFAULT_GITHUB_REPO = 'willendary/IBForge-Studio';
 export const UPDATER_CONFIG_KEY = 'ibforge_updater_config_v1';
 
@@ -165,6 +165,12 @@ export interface DesktopFilesBridge {
     fileName?: string;
     error?: string;
   }>;
+  getPendingExternalFiles?: () => Promise<
+    { kind: 'SQL' | 'DATABASE'; filePath: string; fileName: string }[]
+  >;
+  onOpenExternalFile?: (
+    cb: (payload: { kind: 'SQL' | 'DATABASE'; filePath: string; fileName: string }) => void
+  ) => () => void;
 }
 
 declare global {

@@ -21,6 +21,9 @@ import {
   Save,
   AlertTriangle,
   RotateCcw,
+  Minimize2,
+  Code2,
+  HeartPulse,
 } from 'lucide-react';
 import {
   DatabaseFolder,
@@ -127,6 +130,20 @@ import {
   StartupPrefs,
 } from './engine/startupPrefs';
 import { SavedQueriesPanel } from './components/SavedQueriesPanel';
+import { ExecutionHistoryPanel } from './components/ExecutionHistoryPanel';
+import { SnippetsModal } from './components/SnippetsModal';
+import { CelebrationBurst, SpotlightCard } from './components/VisualEffects';
+import {
+  loadVisualPrefs,
+  resolveEffectiveFxLevel,
+  saveVisualPrefs,
+  VisualPrefs,
+} from './engine/visualPrefs';
+import {
+  loadCustomSnippets,
+  saveCustomSnippets,
+  SqlSnippet,
+} from './engine/snippets';
 import { base64ToBytes, decodeSqlBytes, SqlFileEncoding } from './engine/sqlFileEncoding';
 import { openLocalSqlFile, readDroppedSqlFile, saveLocalSqlFile } from './engine/desktopFiles';
 import {
@@ -423,7 +440,12 @@ export default function App() {
   const [layoutPrefs, setLayoutPrefs] = useState<WorkspaceLayoutPrefs>(() => loadWorkspaceLayoutPrefs());
   const [isResizingExplorer, setIsResizingExplorer] = useState(false);
   const [savedQueries, setSavedQueries] = useState<SavedQueryItem[]>(() => loadSavedQueries());
-  const [sidebarView, setSidebarView] = useState<'EXPLORER' | 'FAVORITES'>('EXPLORER');
+  const [sidebarView, setSidebarView] = useState<'EXPLORER' | 'FAVORITES' | 'HISTORY'>('EXPLORER');
+  const [visualPrefs, setVisualPrefs] = useState<VisualPrefs>(() => loadVisualPrefs());
+  const [zenMode, setZenMode] = useState(false);
+  const [customSnippets, setCustomSnippets] = useState<SqlSnippet[]>(() => loadCustomSnippets());
+  const [showSnippetsModal, setShowSnippetsModal] = useState(false);
+  const [celebration, setCelebration] = useState<{ key: number; label: string }>({ key: 0, label: '' });
   const [closedTabsStack, setClosedTabsStack] = useState<WorkspaceTab[]>([]);
   const [draggedTabId, setDraggedTabId] = useState<string | null>(null);
   const [dragOverTabId, setDragOverTabId] = useState<string | null>(null);
@@ -432,6 +454,32 @@ export default function App() {
   const [isFileDragging, setIsFileDragging] = useState(false);
   const fileDragCounterRef = useRef(0);
   const importConnInputRef = useRef<HTMLInputElement | null>(null);
+
+  const triggerCelebration = useCallback(
+    (label: string) => {
+      if (!visualPrefs.showCelebrations || visualPrefs.effectsLevel === 'OFF') return;
+      setCelebration({ key: Date.now(), label });
+    },
+    [visualPrefs.showCelebrations, visualPrefs.effectsLevel]
+  );
+
+  useEffect(() => {
+    saveVisualPrefs(visualPrefs);
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.accent = visualPrefs.accentTheme;
+      const reducedMotion =
+        typeof window !== 'undefined' &&
+        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      document.documentElement.dataset.fx = resolveEffectiveFxLevel(
+        visualPrefs,
+        reducedMotion
+      ).toLowerCase();
+    }
+  }, [visualPrefs]);
+
+  useEffect(() => {
+    saveCustomSnippets(customSnippets);
+  }, [customSnippets]);
 
   useEffect(() => {
     saveWorkspaceLayoutPrefs(layoutPrefs);
@@ -2496,6 +2544,13 @@ export default function App() {
         case 'command-palette':
           setShowCommandPalette(true);
           break;
+        case 'snippets-manager':
+          setShowSnippetsModal(true);
+          break;
+        case 'toggle-zen-mode':
+          setZenMode((z) => !z);
+          break;
+        case 'dba-health':
         case 'dba-transactions':
         case 'dba-index-advisor':
         case 'dba-fragmentation':
@@ -2504,6 +2559,7 @@ export default function App() {
         case 'dba-nbackup':
         case 'dba-profile': {
           const map: Record<string, DbaSubTab> = {
+            'dba-health': 'HEALTH',
             'dba-transactions': 'TRANSACTIONS',
             'dba-index-advisor': 'INDEX_ADVISOR',
             'dba-fragmentation': 'FRAGMENTATION',
@@ -2559,7 +2615,66 @@ export default function App() {
     ]
   );
 
-  // Global IDE keyboard shortcuts (Command Palette, F12, Extract, Search, Ctrl+O/S/Shift+S, Ctrl+W, Ctrl+Shift+T)
+  // Listen for OS double-clicked .SQL / .FDB / .GDB files from Electron single-instance IPC (#13)
+  useEffect(() => {
+    const filesBridge = window.ibforgeDesktop?.files;
+    if (!filesBridge) return;
+
+    const handleExternalFile = (ev: {
+      kind: 'SQL' | 'DATABASE';
+      filePath: string;
+      fileName: string;
+      base64?: string;
+    }) => {
+      if (ev.kind === 'SQL' && ev.base64) {
+        const decoded = decodeSqlBytes(base64ToBytes(ev.base64), 'AUTO');
+        const id = `tab-sql-ext-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        openOrFocusTab({
+          id,
+          kind: 'SQL',
+          title: ev.fileName,
+          dbId: activeDb.id,
+          sql: decoded.text,
+          savedSql: decoded.text,
+          filePath: ev.filePath,
+          fileName: ev.fileName,
+          encoding: decoded.encoding,
+          dirty: false,
+          result: null,
+        });
+        setUpdateBannerMsg(`Arquivo "${ev.fileName}" aberto via associação do sistema (${decoded.encoding}).`);
+      } else if (ev.kind === 'DATABASE') {
+        const normalizedPath = ev.filePath.toLowerCase();
+        const matched = databasesRef.current.find(
+          (d) => d.filePath && d.filePath.toLowerCase() === normalizedPath
+        );
+        if (matched) {
+          setActiveDbId(matched.id);
+          setUpdateBannerMsg(`Conexão "${matched.alias}" selecionada para ${ev.fileName}.`);
+          if (!matched.connected) {
+            setConnectTarget(matched);
+          }
+        } else {
+          setEditingDb(null);
+          setShowRegisterDb(true);
+          setUpdateBannerMsg(`Arquivo Firebird recebido: ${ev.filePath} — registre a conexão para conectar.`);
+        }
+      }
+    };
+
+    const unsubscribe = filesBridge.onOpenExternalFile?.(handleExternalFile);
+    if (filesBridge.getPendingExternalFiles) {
+      void filesBridge.getPendingExternalFiles().then((pending) => {
+        pending.forEach(handleExternalFile);
+      });
+    }
+
+    return () => {
+      unsubscribe?.();
+    };
+  }, [activeDb.id, openOrFocusTab]);
+
+  // Global IDE keyboard shortcuts (Command Palette, F12, Extract, Search, Ctrl+O/S/Shift+S, Ctrl+W, Ctrl+Shift+T, Ctrl+Shift+Z)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
@@ -2576,6 +2691,9 @@ export default function App() {
       } else if (mod && e.shiftKey && key === 'f') {
         e.preventDefault();
         handleToolAction('search-metadata');
+      } else if (mod && e.shiftKey && !e.altKey && key === 'z') {
+        e.preventDefault();
+        setZenMode((z) => !z);
       } else if (mod && !e.shiftKey && !e.altKey && key === 'o') {
         e.preventDefault();
         void handleOpenSqlFile();
@@ -2810,17 +2928,28 @@ export default function App() {
           </div>
         </div>
       )}
-      {/* Desktop Menu Bar + Quick Tool Strip */}
-      <MenuBar
-        darkMode={darkMode}
-        onToggleTheme={() => setDarkMode((d) => !d)}
-        onAction={handleToolAction}
-        activeDbAlias={activeDb.alias}
-        activeEnvironment={activeDb.environment}
-        currentVersion={appVersion}
-        availableUpdateVersion={detectedRelease?.hasUpdate ? detectedRelease.latestVersion : undefined}
-        updateDownloadState={updateDownload}
+      {/* Tasteful Celebration Spark Burst */}
+      <CelebrationBurst
+        burstKey={celebration.key}
+        label={celebration.label}
+        enabled={visualPrefs.showCelebrations && visualPrefs.effectsLevel !== 'OFF'}
       />
+
+      {/* Desktop Menu Bar + Quick Tool Strip (Hidden in Zen Mode) */}
+      {!zenMode && (
+        <MenuBar
+          darkMode={darkMode}
+          onToggleTheme={() => setDarkMode((d) => !d)}
+          onAction={handleToolAction}
+          activeDbAlias={activeDb.alias}
+          activeEnvironment={activeDb.environment}
+          currentVersion={appVersion}
+          availableUpdateVersion={detectedRelease?.hasUpdate ? detectedRelease.latestVersion : undefined}
+          updateDownloadState={updateDownload}
+          showEnvironmentGlow={visualPrefs.showEnvironmentGlow}
+          zenMode={zenMode}
+        />
+      )}
 
       {/* Session Recovery Banner (#48) */}
       {Object.entries(sessionHealthMap)
@@ -2882,118 +3011,131 @@ export default function App() {
 
       {/* Main Split Workspace */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Left Sidebar: Database Explorer */}
-        <DatabaseExplorer
-          databases={databases}
-          folders={databaseFolders}
-          activeDbId={activeDb.id}
-          connectingDbId={connectingDbId}
-          refreshingDbId={refreshingDbId}
-          sessionHealthMap={sessionHealthMap}
-          onReconnectDb={(dbId) => {
-            void handleReconnectDb(dbId);
-          }}
-          onSelectDb={setActiveDbId}
-          onToggleConnect={(dbId) => {
-            void handleToggleConnect(dbId);
-          }}
-          onRefreshMetadata={(dbId) => {
-            void refreshMetadata(dbId, true);
-          }}
-          onDuplicateDb={handleDuplicateDb}
-          onRevealDbFolder={(dbId) => {
-            void handleRevealDbFolder(dbId);
-          }}
-          onDropObject={(dbId, category, objectName) => {
-            void handleRequestDropObject(dbId, category, objectName);
-          }}
-          onOpenObject={handleOpenObject}
-          onOpenSystemQuery={(dbId, sysTable) =>
-            openNewSqlTab(dbId, `SELECT * FROM ${sysTable};`, true)
-          }
-          onRunQuickSql={(dbId, sql, autoRun) => openNewSqlTab(dbId, sql, Boolean(autoRun))}
-          onOpenCrudGenerator={(dbId, tableName) => setCrudGeneratorTarget({ dbId, tableName })}
-          onNotify={(msg) => setUpdateBannerMsg(msg)}
-          onCreateObject={(dbId, category) => setCreateObjModal({ dbId, category })}
-          onRegisterDb={(folderId) => {
-            setEditingDb(null);
-            setRegisterDbFolderId(folderId);
-            setShowRegisterDb(true);
-          }}
-          onEditDb={(dbId) => {
-            const db = databases.find((item) => item.id === dbId);
-            if (db) {
-              setEditingDb(db);
-              setRegisterDbFolderId(db.folderId);
-              setShowRegisterDb(true);
-            }
-          }}
-          onDeleteDb={(dbId) => {
-            const target = databases.find((item) => item.id === dbId);
-            if (!target || !window.confirm(`Remover a conexão "${target.alias}" do IBForge? O arquivo do banco não será apagado.`)) return;
-            void desktopDisconnect(dbId);
-            const remaining = databases.filter((item) => item.id !== dbId);
-            setDatabases(remaining);
-            setTabs((prev) => {
-              const next = prev.filter((tab) => !('dbId' in tab) || tab.dbId !== dbId);
-              if (next.length > 0) return next;
-              const emptyTab: WorkspaceTab = {
-                id: 'tab-sql-empty',
-                kind: 'SQL',
-                title: 'SQL Editor',
-                dbId: '',
-                sql: '',
-                result: null,
-              };
-              setActiveTabId(emptyTab.id);
-              return [emptyTab];
-            });
-            setTxMap((prev) => { const next = { ...prev }; delete next[dbId]; return next; });
-            clearSessionHealth(dbId);
-            setStartupPrefs((prev) => sanitizeLastConnectedDb(prev, remaining));
-            if (activeDbId === dbId) setActiveDbId(remaining[0]?.id || '');
-          }}
-          onCreateFolder={(name, parentId, color) => {
-            handleCreateFolder(name, parentId, color);
-          }}
-          onRenameFolder={handleRenameFolder}
-          onChangeFolderColor={handleChangeFolderColor}
-          onDeleteFolder={handleDeleteFolder}
-          onMoveDbToFolder={handleMoveDbToFolder}
-          width={layoutPrefs.explorerWidth}
-          onExportConnections={handleExportConnections}
-          onImportConnections={() => importConnInputRef.current?.click()}
-          savedQueriesCount={savedQueries.length}
-          activeSidebarView={sidebarView}
-          onChangeSidebarView={setSidebarView}
-          favoritesContent={
-            <SavedQueriesPanel
-              queries={savedQueries}
-              onOpenQuery={handleOpenFavoriteQuery}
-              onCreateQuery={handleSaveFavoriteQuery}
-              onDeleteQuery={handleDeleteFavoriteQuery}
+        {/* Left Sidebar: Database Explorer (Hidden in Zen Mode) */}
+        {!zenMode && (
+          <>
+            <DatabaseExplorer
+              databases={databases}
+              folders={databaseFolders}
+              activeDbId={activeDb.id}
+              connectingDbId={connectingDbId}
+              refreshingDbId={refreshingDbId}
+              sessionHealthMap={sessionHealthMap}
+              onReconnectDb={(dbId) => {
+                void handleReconnectDb(dbId);
+              }}
+              onSelectDb={setActiveDbId}
+              onToggleConnect={(dbId) => {
+                void handleToggleConnect(dbId);
+              }}
+              onRefreshMetadata={(dbId) => {
+                void refreshMetadata(dbId, true);
+              }}
+              onDuplicateDb={handleDuplicateDb}
+              onRevealDbFolder={(dbId) => {
+                void handleRevealDbFolder(dbId);
+              }}
+              onDropObject={(dbId, category, objectName) => {
+                void handleRequestDropObject(dbId, category, objectName);
+              }}
+              onOpenObject={handleOpenObject}
+              onOpenSystemQuery={(dbId, sysTable) =>
+                openNewSqlTab(dbId, `SELECT * FROM ${sysTable};`, true)
+              }
+              onRunQuickSql={(dbId, sql, autoRun) => openNewSqlTab(dbId, sql, Boolean(autoRun))}
+              onOpenCrudGenerator={(dbId, tableName) => setCrudGeneratorTarget({ dbId, tableName })}
               onNotify={(msg) => setUpdateBannerMsg(msg)}
+              onCreateObject={(dbId, category) => setCreateObjModal({ dbId, category })}
+              onRegisterDb={(folderId) => {
+                setEditingDb(null);
+                setRegisterDbFolderId(folderId);
+                setShowRegisterDb(true);
+              }}
+              onEditDb={(dbId) => {
+                const db = databases.find((item) => item.id === dbId);
+                if (db) {
+                  setEditingDb(db);
+                  setRegisterDbFolderId(db.folderId);
+                  setShowRegisterDb(true);
+                }
+              }}
+              onDeleteDb={(dbId) => {
+                const target = databases.find((item) => item.id === dbId);
+                if (!target || !window.confirm(`Remover a conexão "${target.alias}" do IBForge? O arquivo do banco não será apagado.`)) return;
+                void desktopDisconnect(dbId);
+                const remaining = databases.filter((item) => item.id !== dbId);
+                setDatabases(remaining);
+                setTabs((prev) => {
+                  const next = prev.filter((tab) => !('dbId' in tab) || tab.dbId !== dbId);
+                  if (next.length > 0) return next;
+                  const emptyTab: WorkspaceTab = {
+                    id: 'tab-sql-empty',
+                    kind: 'SQL',
+                    title: 'SQL Editor',
+                    dbId: '',
+                    sql: '',
+                    result: null,
+                  };
+                  setActiveTabId(emptyTab.id);
+                  return [emptyTab];
+                });
+                setTxMap((prev) => { const next = { ...prev }; delete next[dbId]; return next; });
+                clearSessionHealth(dbId);
+                setStartupPrefs((prev) => sanitizeLastConnectedDb(prev, remaining));
+                if (activeDbId === dbId) setActiveDbId(remaining[0]?.id || '');
+              }}
+              onCreateFolder={(name, parentId, color) => {
+                handleCreateFolder(name, parentId, color);
+              }}
+              onRenameFolder={handleRenameFolder}
+              onChangeFolderColor={handleChangeFolderColor}
+              onDeleteFolder={handleDeleteFolder}
+              onMoveDbToFolder={handleMoveDbToFolder}
+              width={layoutPrefs.explorerWidth}
+              onExportConnections={handleExportConnections}
+              onImportConnections={() => importConnInputRef.current?.click()}
+              savedQueriesCount={savedQueries.length}
+              historyCount={sqlHistory.length}
+              activeSidebarView={sidebarView}
+              onChangeSidebarView={setSidebarView}
+              favoritesContent={
+                <SavedQueriesPanel
+                  queries={savedQueries}
+                  onOpenQuery={handleOpenFavoriteQuery}
+                  onCreateQuery={handleSaveFavoriteQuery}
+                  onDeleteQuery={handleDeleteFavoriteQuery}
+                  onNotify={(msg) => setUpdateBannerMsg(msg)}
+                />
+              }
+              historyContent={
+                <ExecutionHistoryPanel
+                  history={sqlHistory}
+                  onOpenSql={(sql, autoRun) => openNewSqlTab(activeDb.id, sql, Boolean(autoRun))}
+                  onSaveFavorite={handleSaveFavoriteQuery}
+                  onNotify={(msg) => setUpdateBannerMsg(msg)}
+                />
+              }
             />
-          }
-        />
 
-        {/* Resizable Vertical Splitter between Explorer and Main Workspace (#9) */}
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Redimensionar largura do painel lateral"
-          data-testid="explorer-splitter"
-          onMouseDown={handleExplorerSplitterMouseDown}
-          onDoubleClick={() =>
-            setLayoutPrefs((prev) => ({ ...prev, explorerWidth: DEFAULT_EXPLORER_WIDTH }))
-          }
-          title="Arraste para redimensionar o Database Explorer (duplo clique restaura padrão)"
-          className={`w-1.5 shrink-0 cursor-col-resize transition-colors select-none ${
-            isResizingExplorer
-              ? 'bg-blue-600/60'
-              : 'bg-transparent hover:bg-blue-500/35'
-          }`}
-        />
+            {/* Resizable Vertical Splitter between Explorer and Main Workspace (#9) */}
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Redimensionar largura do painel lateral"
+              data-testid="explorer-splitter"
+              onMouseDown={handleExplorerSplitterMouseDown}
+              onDoubleClick={() =>
+                setLayoutPrefs((prev) => ({ ...prev, explorerWidth: DEFAULT_EXPLORER_WIDTH }))
+              }
+              title="Arraste para redimensionar o Database Explorer (duplo clique restaura padrão)"
+              className={`w-1.5 shrink-0 cursor-col-resize transition-colors select-none ${
+                isResizingExplorer
+                  ? 'bg-blue-600/60'
+                  : 'bg-transparent hover:bg-blue-500/35'
+              }`}
+            />
+          </>
+        )}
 
         {/* Center MDI Tabbed Workspace */}
         <main className="flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-white dark:bg-slate-950">
@@ -3067,7 +3209,7 @@ export default function App() {
                     isDropTarget ? 'border-l-2 border-l-blue-600 bg-blue-50/70 dark:bg-blue-950/50' : ''
                   } ${
                     isSelected
-                      ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-semibold border-t-2 border-t-blue-700 dark:border-t-blue-400'
+                      ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-semibold border-t-2 ibf-accent-tab-active'
                       : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-slate-800/60'
                   }`}
                 >
@@ -3132,20 +3274,90 @@ export default function App() {
           {/* Active Workspace Tab Body */}
           <div className="flex-1 min-h-0 overflow-hidden">
             {!activeTab ? (
-              <div className="h-full flex flex-col items-center justify-center p-8 text-center space-y-3">
-                <h1 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100">
-                  IBForge Studio — Área de Trabalho Firebird
-                </h1>
-                <p className="text-xs text-slate-500 max-w-md">
-                  Selecione qualquer objeto no Database Explorer à esquerda ou abra uma ferramenta na barra superior (Editor SQL F12, Diagrama ER, Comparador, IBEBlock ou Serviços gbak/gstat).
-                </p>
+              <div className="h-full flex flex-col items-center justify-center p-8 text-center space-y-5 overflow-auto">
+                <div className="space-y-1.5">
+                  <h1 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100">
+                    IBForge Studio — Área de Trabalho Firebird
+                  </h1>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 max-w-lg mx-auto">
+                    Selecione qualquer objeto no Database Explorer à esquerda ou escolha um atalho abaixo para começar imediatamente.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 max-w-3xl w-full text-left">
+                  {[
+                    {
+                      title: 'Editor SQL',
+                      desc: 'Consultas com autocompletar, plano e grade editável',
+                      shortcut: 'F12',
+                      icon: <Terminal className="w-4 h-4 text-blue-600 dark:text-blue-400" />,
+                      onClick: () => openNewSqlTab(activeDb.id),
+                    },
+                    {
+                      title: 'Query Builder',
+                      desc: 'JOINs visuais, filtros AND/OR, agregações e GROUP BY',
+                      shortcut: 'Visual',
+                      icon: <LayoutGrid className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />,
+                      onClick: () => handleToolAction('query-builder'),
+                    },
+                    {
+                      title: 'Saúde Firebird',
+                      desc: 'Gap OIT/OAT, Sweep, latência ao vivo e diagnóstico',
+                      shortcut: 'DBA',
+                      icon: <HeartPulse className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />,
+                      onClick: () => handleToolAction('dba-health'),
+                    },
+                    {
+                      title: 'Diagrama ER',
+                      desc: 'Relações FK animadas, busca e inspetor de tabelas',
+                      shortcut: 'ERD',
+                      icon: <Network className="w-4 h-4 text-sky-600 dark:text-sky-400" />,
+                      onClick: () => handleToolAction('er-designer'),
+                    },
+                  ].map((card) => (
+                    <SpotlightCard
+                      key={card.title}
+                      onClick={card.onClick}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          card.onClick();
+                        }
+                      }}
+                      className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 hover:border-blue-400 dark:hover:border-blue-600 cursor-pointer transition-colors space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        {card.icon}
+                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+                          {card.shortcut}
+                        </span>
+                      </div>
+                      <div className="font-display font-semibold text-xs text-slate-900 dark:text-slate-100">
+                        {card.title}
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                        {card.desc}
+                      </p>
+                    </SpotlightCard>
+                  ))}
+                </div>
+
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
                     onClick={() => openNewSqlTab(activeDb.id)}
-                    className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded"
+                    className="px-4 py-2 text-xs font-semibold text-white ibf-accent-btn rounded"
                   >
                     Abrir Editor SQL (F12)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowSnippetsModal(true)}
+                    className="px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded flex items-center gap-1.5"
+                  >
+                    <Code2 className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" /> Snippets SQL
                   </button>
                   {closedTabsStack.length > 0 && (
                     <button
@@ -3221,6 +3433,8 @@ export default function App() {
                     onChangeEditorHeightPct={(pct) =>
                       setLayoutPrefs((prev) => ({ ...prev, sqlEditorHeightPct: pct }))
                     }
+                    onOpenSnippets={() => setShowSnippetsModal(true)}
+                    onCelebrate={triggerCelebration}
                   />
                 );
               })()
@@ -3277,6 +3491,8 @@ export default function App() {
                       )
                     }
                     onOpenTable={(tName) => handleOpenObject(tabDb.id, 'TABLE', tName)}
+                    onOpenCrudGenerator={(tName) => setCrudGeneratorTarget({ dbId: tabDb.id, tableName: tName })}
+                    onRunQuickSql={(sql) => openNewSqlTab(tabDb.id, sql, true)}
                   />
                 );
               })()
@@ -3311,6 +3527,7 @@ export default function App() {
                       await refreshMetadata(tabDb.id);
                     }}
                     onNavigateToDefinition={(def) => handleOpenObject(tabDb.id, def.category, def.name)}
+                    onCelebrate={triggerCelebration}
                   />
                 );
               })()
@@ -3393,6 +3610,8 @@ export default function App() {
                     initialSubTab={activeTab.initialSubTab}
                     onUpdateDb={(fn, msg) => updateDatabase(tabDb.id, fn, msg, false)}
                     onExecuteQuery={(sql) => runComponentSql(tabDb.id, sql)}
+                    onOpenSql={(sql, autoRun) => openNewSqlTab(tabDb.id, sql, Boolean(autoRun))}
+                    onCelebrate={triggerCelebration}
                   />
                 );
               })()
@@ -3455,24 +3674,39 @@ export default function App() {
         </main>
       </div>
 
-      {/* Minimal Actionable Footer (Real active DB & transaction controls only) */}
-      <footer className="h-7 px-3 bg-slate-50 dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400 shrink-0">
-        <div className="flex items-center gap-3 font-mono truncate">
-          <span className="font-semibold text-slate-800 dark:text-slate-200">{activeDb.alias}</span>
-          <span>[{activeDb.environment || 'DESENVOLVIMENTO'}]</span>
-          <span>Dialect {activeDb.dialect} · {activeDb.charset} · ODS {activeDb.odsVersion}</span>
-          <span className="hidden md:inline">Usuário: {activeDb.username}</span>
-        </div>
-        <div className="flex items-center gap-3 shrink-0">
-          {activeTx.pendingOps > 0 ? (
-            <span className="text-amber-700 dark:text-amber-400 font-medium">
-              {activeTx.pendingOps} alteração(ões) pendente(s) na transação #{activeTx.txId}
-            </span>
-          ) : (
-            <span className="font-mono">Tx #{activeTx.txId} · {activeTx.autoCommit ? 'Auto-Commit' : 'Transação Explícita'}</span>
-          )}
-        </div>
-      </footer>
+      {/* Minimal Actionable Footer (Hidden in Zen Mode) */}
+      {!zenMode ? (
+        <footer className="h-7 px-3 bg-slate-50 dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400 shrink-0">
+          <div className="flex items-center gap-3 font-mono truncate">
+            <span className="font-semibold text-slate-800 dark:text-slate-200">{activeDb.alias}</span>
+            <span>[{activeDb.environment || 'DESENVOLVIMENTO'}]</span>
+            <span>Dialect {activeDb.dialect} · {activeDb.charset} · ODS {activeDb.odsVersion}</span>
+            <span className="hidden md:inline">Usuário: {activeDb.username}</span>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            {activeTx.pendingOps > 0 ? (
+              <span className="text-amber-700 dark:text-amber-400 font-medium">
+                {activeTx.pendingOps} alteração(ões) pendente(s) na transação #{activeTx.txId}
+              </span>
+            ) : (
+              <span className="font-mono">Tx #{activeTx.txId} · {activeTx.autoCommit ? 'Auto-Commit' : 'Transação Explícita'}</span>
+            )}
+          </div>
+        </footer>
+      ) : (
+        <button
+          type="button"
+          data-testid="zen-exit-btn"
+          onClick={() => setZenMode(false)}
+          className="fixed bottom-4 right-4 z-50 px-3 py-1.5 rounded-lg ibf-glass-panel ibf-modal-enter border border-slate-300/80 dark:border-slate-700/80 shadow-xl text-xs font-semibold text-slate-800 dark:text-slate-100 hover:border-blue-500 flex items-center gap-1.5 transition-colors"
+        >
+          <Minimize2 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+          Sair do Modo Zen
+          <kbd className="ml-1 px-1 py-0.5 text-[10px] font-mono bg-slate-200/80 dark:bg-slate-800 rounded text-slate-600 dark:text-slate-300">
+            Ctrl+Shift+Z
+          </kbd>
+        </button>
+      )}
 
       {/* Modals */}
       {showRegisterDb && (
@@ -3589,7 +3823,31 @@ export default function App() {
           prefs={startupPrefs}
           databases={databases}
           onChangePrefs={setStartupPrefs}
+          visualPrefs={visualPrefs}
+          onChangeVisualPrefs={setVisualPrefs}
           onClose={() => setShowSystemPreferences(false)}
+        />
+      )}
+
+      {showSnippetsModal && (
+        <SnippetsModal
+          customSnippets={customSnippets}
+          onSaveCustomSnippets={setCustomSnippets}
+          onInsertSql={(snippetSql) => {
+            if (activeTab?.kind === 'SQL') {
+              setTabs((prev) =>
+                prev.map((t) => {
+                  if (t.id !== activeTab.id || t.kind !== 'SQL') return t;
+                  const nextSql = t.sql.trim() ? `${t.sql.trimEnd()}\n\n${snippetSql}` : snippetSql;
+                  return { ...t, sql: nextSql, dirty: Boolean(t.filePath || t.fileName) ? true : t.dirty };
+                })
+              );
+            } else {
+              openNewSqlTab(activeDb.id, snippetSql, false);
+            }
+          }}
+          onOpenInNewTab={(snippetSql) => openNewSqlTab(activeDb.id, snippetSql, false)}
+          onClose={() => setShowSnippetsModal(false)}
         />
       )}
 

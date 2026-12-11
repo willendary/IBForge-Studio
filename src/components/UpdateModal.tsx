@@ -191,7 +191,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 Atualização v{activeVersion} já baixada e pronta para aplicar!
               </div>
               <p className="text-emerald-800 dark:text-emerald-300 leading-relaxed">
-                O pacote <span className="font-mono font-semibold">{activeAssetName}</span> já foi baixado e verificado neste computador. Basta reiniciar para aplicar automaticamente.
+                O pacote <span className="font-mono font-semibold">{activeAssetName}</span> já foi baixado e verificado por SHA-256. A atualização será aplicada silenciosamente no local atual — sem assistente de instalação e preservando o ícone fixado na barra de tarefas.
               </p>
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <button
@@ -200,7 +200,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   className="px-3.5 py-2 font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded flex items-center gap-1.5"
                 >
                   <RotateCw className="w-3.5 h-3.5" />
-                  Reiniciar e Aplicar Atualização
+                  Reiniciar e Atualizar Agora
                 </button>
                 <button
                   type="button"
@@ -208,7 +208,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   className="px-3 py-2 font-medium text-slate-800 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded flex items-center gap-1.5"
                 >
                   <Power className="w-3.5 h-3.5" />
-                  Fechar e Instalar
+                  Atualizar ao Fechar
                 </button>
               </div>
             </div>

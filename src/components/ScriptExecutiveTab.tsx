@@ -45,6 +45,7 @@ interface ScriptExecutiveTabProps {
   onCancelCurrent?: () => Promise<void>;
   onAfterScriptComplete?: () => Promise<void>;
   onNavigateToDefinition?: (def: ResolvedSqlDefinition) => void;
+  onCelebrate?: (label: string) => void;
 }
 
 const DEFAULT_SCRIPT = `/* Script Executive — Suporta SET TERM ^ ; e múltiplos comandos DDL/DML */
@@ -86,6 +87,7 @@ export const ScriptExecutiveTab: React.FC<ScriptExecutiveTabProps> = ({
   onCancelCurrent,
   onAfterScriptComplete,
   onNavigateToDefinition,
+  onCelebrate,
 }) => {
   const [script, setScript] = useState(initialScript || DEFAULT_SCRIPT);
   const [encoding, setEncoding] = useState<SqlFileEncoding>('UTF-8');
@@ -324,6 +326,9 @@ export const ScriptExecutiveTab: React.FC<ScriptExecutiveTabProps> = ({
       setRunStatus('ERROR');
     } else {
       setRunStatus('SUCCESS');
+      if (anySucceeded) {
+        onCelebrate?.(`Script concluído: ${initial.length} instrução(ões) com 100% de sucesso!`);
+      }
     }
 
     if (anySucceeded && onAfterScriptComplete) {

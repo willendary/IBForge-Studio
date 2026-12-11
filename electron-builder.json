@@ -30,14 +30,41 @@
   "portable": {
     "artifactName": "IBForge-Studio-${version}-Portable.exe"
   },
+  "fileAssociations": [
+    {
+      "ext": "sql",
+      "name": "IBForge SQL Script",
+      "description": "Script SQL Firebird / InterBase (IBForge Studio)",
+      "icon": "electron/assets/icon.ico"
+    },
+    {
+      "ext": "fdb",
+      "name": "Firebird Database",
+      "description": "Banco de Dados Firebird (IBForge Studio)",
+      "icon": "electron/assets/icon.ico"
+    },
+    {
+      "ext": "gdb",
+      "name": "InterBase / Firebird Database",
+      "description": "Banco de Dados InterBase / Firebird (IBForge Studio)",
+      "icon": "electron/assets/icon.ico"
+    }
+  ],
   "nsis": {
     "artifactName": "IBForge-Studio-${version}-Setup.exe",
     "installerIcon": "electron/assets/icon.ico",
     "uninstallerIcon": "electron/assets/icon.ico",
     "installerHeaderIcon": "electron/assets/icon.ico",
+    "shortcutName": "IBForge Studio",
+    "uninstallDisplayName": "IBForge Studio",
     "oneClick": false,
+    "perMachine": false,
     "allowToChangeInstallationDirectory": true,
+    "deleteAppDataOnUninstall": false,
+    "differentialPackage": true,
+    "runAfterFinish": true,
     "createDesktopShortcut": true,
-    "createStartMenuShortcut": true
+    "createStartMenuShortcut": true,
+    "include": "electron/installer.nsh"
   }
 }
