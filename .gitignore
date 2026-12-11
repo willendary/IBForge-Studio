@@ -1,10 +1,10 @@
 node_modules/
-build/
-dist/
-release/
-coverage/
-data/
-.local/
+/build/
+/dist/
+/release/
+/coverage/
+/data/workspace.json
+/.local/
 .DS_Store
 *.log
 .env*

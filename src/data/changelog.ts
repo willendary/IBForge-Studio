@@ -1,0 +1,630 @@
+export type ChangeKind = 'feature' | 'improvement' | 'fix';
+
+export interface ChangelogItem {
+  kind: ChangeKind;
+  title: string;
+  description: string;
+}
+
+export interface ChangelogRelease {
+  version: string;
+  date: string;
+  headline: string;
+  items: ChangelogItem[];
+}
+
+export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
+
+export const CHANGELOG_RELEASES: ChangelogRelease[] = [
+  {
+    version: '1.12.0',
+    date: '2026-12-11',
+    headline: 'Reconexão segura de sessão Firebird, Gerador rápido de CRUD, Script Executive ao vivo, Editor de Tabela unificado, Acessibilidade por teclado e Conexão automática ao abrir',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Conexão automática no último banco ao abrir o sistema',
+        description:
+          'Nova opção em Sistema → Preferências e Inicialização para reconectar automaticamente no último banco utilizado (ou em um banco específico) ao iniciar o IBForge Studio, usando o cofre seguro do Windows quando a senha estiver salva.',
+      },
+      {
+        kind: 'feature',
+        title: 'Reconexão automática e recuperação segura de sessão Firebird (#48)',
+        description:
+          'Detecta quedas de rede/socket (ISC/SQLSTATE e verificação periódica opcional), exibe banner de recuperação com botão de reconexão em 1 clique e selo Reconectar no Explorer, sempre preservando segurança transacional sem reexecutar comandos DML/DDL silenciosamente.',
+      },
+      {
+        kind: 'feature',
+        title: 'Gerador rápido de CRUD a partir dos metadados da tabela (#33)',
+        description:
+          'Gere templates SELECT, INSERT, UPDATE, DELETE ou CRUD Completo diretamente do Explorer ou do Editor de Tabela, respeitando chaves PK/UNIQUE, bloqueando UPDATE/DELETE sem chave até confirmação explícita, omitindo colunas COMPUTED BY e protegendo palavras reservadas do Firebird.',
+      },
+      {
+        kind: 'feature',
+        title: 'Progresso em tempo real e cancelamento no Script Executive (#29)',
+        description:
+          'Acompanhe a execução passo a passo (X de N instruções) com barra de progresso ao vivo, status por comando (AGUARDANDO, EXECUTANDO, SUCESSO, ERRO, IGNORADA), detalhes expansíveis de SQLSTATE/ISC, cancelamento entre instruções, status explícito da transação e exportação do relatório.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Editor de Tabela aprimorado: edição em lote, filtro WHERE, paginação e preview DDL (#19)',
+        description:
+          'A aba Dados agora usa edição em lote com rascunho visual, duplicação e exclusão marcada, preview do SQL gerado, suporte seguro a tabelas sem PK, Commit/Rollback explícitos, filtro SQL WHERE e paginação FIRST/SKIP. Os formulários Nova Coluna e Novo Índice exibem preview DDL ao vivo.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Acessibilidade e navegação completa por teclado em menus e modais (#47)',
+        description:
+          'Modais padronizados com focus trap (Tab/Shift+Tab), fechamento com Escape e restauração de foco ao elemento anterior; navegação completa por setas, Home, End e Escape na barra de menus; e ajustes responsivos para telas de 1024px.',
+      },
+    ],
+  },
+  {
+    version: '1.11.0',
+    date: '2026-12-11',
+    headline: 'Updater verificado, CSP no build, servidor local protegido, credenciais com DPAPI, testes TS no CI e recuperação de erros',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Atualização automática só executa instalador verificado (#35)',
+        description:
+          'O download usa apenas o release oficial do GitHub, confere o SHA-256 publicado antes de marcar como pronto e recusa executar qualquer arquivo fora do diretório de atualizações. Redirecionamentos e origem http são bloqueados.',
+      },
+      {
+        kind: 'fix',
+        title: 'Credenciais salvas somente com a criptografia do Windows (#27)',
+        description:
+          'Senhas de conexão usam DPAPI via safeStorage. O fallback antigo em Base64 foi removido; credenciais legadas são descartadas e o usuário é avisado para digitar a senha novamente.',
+      },
+      {
+        kind: 'improvement',
+        title: 'CSP no build, fontes locais e navegação bloqueada (#36)',
+        description:
+          'A build de produção inclui Content-Security-Policy, as fontes passam a ser servidas pelo próprio app e links externos abrem no navegador do sistema em vez de navegar a janela.',
+      },
+      {
+        kind: 'fix',
+        title: 'Servidor local acessível apenas desta máquina (#37)',
+        description:
+          'O servidor Express escuta em 127.0.0.1, valida o header Host e exige um token local em cookie HttpOnly para acessar a API do workspace.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Testes TypeScript rodando no CI (#39, #41)',
+        description:
+          'Os 45 testes do motor TS agora rodam via npm run test:src no GitHub Actions, junto do type check, npm ci, cache e cancelamento de execuções antigas.',
+      },
+      {
+        kind: 'fix',
+        title: 'Tela de recuperação para erros de interface (#45)',
+        description:
+          'Error Boundary no renderer com opção de recarregar e copiar detalhes; o processo principal registra exceções em log local antes de encerrar.',
+      },
+      {
+        kind: 'fix',
+        title: 'Workspace fora do repositório (#46)',
+        description:
+          'O arquivo de workspace deixou de ser versionado; o servidor usa diretório local ignorado ou IBFORGE_DATA_DIR, evitando vazar caminhos e histórico em commits.',
+      },
+      {
+        kind: 'fix',
+        title: 'Agendador não reporta mais sucesso falso (#49)',
+        description:
+          'Enquanto a integração real com a CLI Firebird não existir, a execução é rotulada como simulação e nenhum resultado de sucesso é inventado.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Limpeza de resíduos do template e dependência não usada (#6)',
+        description:
+          'Removidos metadata.json do AI Studio, variável DISABLE_HMR, dependência @google/genai e o item de empacotamento desktop quando o app já roda no .exe.',
+      },
+    ],
+  },
+  {
+    version: '1.10.0',
+    date: '2026-12-10',
+    headline: 'Arquivos .SQL locais (UTF-8/WIN1252), Queries Favoritas, Histórico filtrável, Painéis redimensionáveis, Abas avançadas, Signature Help e Go-to-Definition',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Abrir, editar e salvar arquivos .SQL locais com detecção UTF-8 / Windows-1252 (#17)',
+        description:
+          'Abra arquivos .sql do disco com Ctrl+O ou arrastando diretamente para a janela (Drag & Drop), salve com Ctrl+S / Ctrl+Shift+S, alterne a codificação entre UTF-8 e WIN1252 (ANSI) preservando acentuação legada e conte com indicador visual de alterações não salvas e confirmação segura ao fechar.',
+      },
+      {
+        kind: 'feature',
+        title: 'Queries Favoritas, Histórico SQL pesquisável e Importar/Exportar conexões JSON (#7)',
+        description:
+          'Salve suas consultas frequentes organizadas por pastas na aba Favoritas do painel lateral; pesquise e filtre o Histórico SQL por texto, banco e status (Sucesso/Erro); e exporte/importe conexões e pastas em JSON sem incluir senhas.',
+      },
+      {
+        kind: 'feature',
+        title: 'Painéis redimensionáveis, Abas avançadas e Badges de ambiente (#8)',
+        description:
+          'Arraste as divisórias do Explorer lateral e do Editor SQL/Grade com proporções salvas automaticamente; reorganize abas por Drag & Drop, fixe abas, use o menu de contexto (Fechar outras / Fechar à direita), Ctrl+W e Ctrl+Shift+T; e identifique rapidamente o ambiente (PROD, HOM, DEV) direto em cada aba.',
+      },
+      {
+        kind: 'feature',
+        title: 'Parâmetros de Procedures/Funções (Signature Help) e Navegação para Definição (#22, #26)',
+        description:
+          'Visualize em tempo real os parâmetros esperados ao escrever chamadas de Stored Procedures e Funções (com destaque no parâmetro ativo) e use Ctrl+Clique ou F12 sobre nomes de procedures, tabelas, views, triggers, generators e packages para abrir sua definição sem interferir no duplo clique.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Atalho Shift+Alt+F para formatar SQL/PSQL (#3)',
+        description:
+          'Formate e indente rapidamente consultas SQL e blocos PSQL usando Shift+Alt+F diretamente no Editor SQL e no Script Executive, totalmente integrado ao histórico de desfazer (Ctrl+Z).',
+      },
+      {
+        kind: 'fix',
+        title: 'Correções críticas no Editor SQL, Grade e Identidade Visual (#21, #23, #24, #25)',
+        description:
+          'Restaurado Ctrl+Z / Ctrl+Y independente por aba nos editores SQL e Scripts; corrigido destaque visual das ocorrências na busca Ctrl+F (com contador preciso 0/0); ajustada formatação de literais DATE/TIME/TIMESTAMP Firebird ao copiar ou exportar INSERT SQL; e unificado o ícone oficial em toda a aplicação.',
+      },
+    ],
+  },
+  {
+    version: '1.9.0',
+    date: '2026-12-09',
+    headline: 'Autocomplete inteligente (ao digitar + Ctrl+Espaço), exclusão DROP pelo botão direito, Busca/Substituição (Ctrl+F/H) e ações rápidas no Explorer',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Autocomplete inteligente ao digitar, Ctrl+Espaço e colunas por alias (r.)',
+        description:
+          'Sugestões flutuantes em tempo real no Editor SQL, Script Executive e editores de Procedures, Triggers, Views, Functions e Packages: sugere tabelas/views após FROM/JOIN, colunas reais ao digitar <alias>. (ex.: WHERE r.) com tipo SQL e ícone de PK, NEW./OLD. em Triggers e :variáveis em PSQL — navegável por ↑/↓, Tab/Enter e Esc.',
+      },
+      {
+        kind: 'feature',
+        title: 'Excluir objetos (DROP) pelo botão direito no Database Explorer',
+        description:
+          'Clique com o botão direito em Tabelas, Views, Procedures, Triggers, Generators, Domínios, Exceptions, Funções/UDFs, Packages ou Roles para abrir a confirmação segura com pré-visualização do DDL, checagem ao vivo de dependências em RDB$DEPENDENCIES, trava extra de digitação em bancos de PRODUÇÃO e atualização automática do Explorer.',
+      },
+      {
+        kind: 'feature',
+        title: 'Localizar e Substituir no Editor SQL/PSQL (Ctrl+F e Ctrl+H)',
+        description:
+          'Barra compacta de busca e substituição dentro de qualquer editor de código com contador de ocorrências, opção Aa (diferenciar maiúsculas), navegação Enter/Shift+Enter, Trocar e Substituir Tudo.',
+      },
+      {
+        kind: 'feature',
+        title: 'Ações rápidas no Explorer (F5, Duplicar conexão, Abrir pasta no Windows e Testar conexão)',
+        description:
+          'Pressione F5 (ou clique no ícone girar do banco conectado) para recarregar os metadados sem reconectar; duplique conexões ou abra a pasta do .FDB/.GDB no Windows Explorer pelo botão direito; e teste conexões diretamente no modal de cadastro antes de salvar.',
+      },
+      {
+        kind: 'fix',
+        title: 'Preferência de Tema Claro/Escuro preservada ao reiniciar',
+        description:
+          'O tema selecionado (claro ou escuro) agora fica salvo localmente e é restaurado automaticamente a cada abertura do IBForge Studio.',
+      },
+    ],
+  },
+  {
+    version: '1.8.2',
+    date: '2026-12-09',
+    headline: 'Novo ícone oficial do IBForge Studio com transparência total em todo o aplicativo',
+    items: [
+      {
+        kind: 'improvement',
+        title: 'Identidade visual oficial sem fundo aplicada em todos os pontos',
+        description:
+          'Novo ícone oficial (fênix Firebird sobre bigorna forjada e banco de dados) com recorte transparente limpo aplicado no executável Windows (.ico multi-resolução 16–256px), instalador NSIS, barra de tarefas, Splash Screen, barra superior, "O que há de novo" e favicon.',
+      },
+    ],
+  },
+  {
+    version: '1.8.1',
+    date: '2026-12-09',
+    headline: 'Duplo clique para conectar no banco, indicador de carregamento e destaque visual entre bancos conectados e desconectados',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Duplo clique no banco desconectado ativa a conexão imediatamente',
+        description:
+          'No Database Explorer, dar duplo clique em qualquer banco desconectado inicia a conexão na hora (usando a senha salva automaticamente quando disponível) e expande os objetos assim que conectar.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Indicador animado "carregando" enquanto tenta conectar',
+        description:
+          'Durante a tentativa de conexão e carregamento de metadados, o banco exibe um ícone giratório de carregamento com rótulo "Conectando..." tanto na árvore do Explorer quanto no botão do modal.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Cor distinta para bancos conectados vs. desconectados',
+        description:
+          'Bancos conectados agora se destacam em verde esmeralda com ponto de status ativo e fonte reforçada, enquanto bancos desconectados ficam em tom neutro discreto para identificação imediata.',
+      },
+    ],
+  },
+  {
+    version: '1.8.0',
+    date: '2026-12-09',
+    headline: 'Telemetria anônima opcional via PostHog com controle completo de privacidade',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Métricas anônimas de uso (DAU/MAU, versões ativas e ferramentas usadas)',
+        description:
+          'Integração nativa e ultraleve com PostHog diretamente no processo principal do Electron usando apenas um ID aleatório anônimo (UUID) por instalação — nunca coleta nome de usuário, computador, bancos, senhas ou SQL.',
+      },
+      {
+        kind: 'feature',
+        title: 'Nova tela Sistema → Privacidade & Telemetria',
+        description:
+          'Permite visualizar exatamente o que é e o que nunca é enviado, gerar um novo ID anônimo ou desativar a telemetria a qualquer momento com um clique.',
+      },
+    ],
+  },
+  {
+    version: '1.7.4',
+    date: '2026-12-09',
+    headline: 'Senha padrão masterkey preenchida automaticamente nos modais de registro e conexão Firebird',
+    items: [
+      {
+        kind: 'improvement',
+        title: 'Senha padrão "masterkey" + botão para visualizar/ocultar senha',
+        description:
+          'Ao registrar uma nova conexão ou abrir o diálogo "Conectar ao Firebird", o campo Senha já vem preenchido com "masterkey" (junto do usuário padrão SYSDBA), com seleção automática ao focar e ícone de olho para exibir/ocultar. Ao editar uma conexão existente, o campo continua opcional para não sobrescrever senhas personalizadas.',
+      },
+    ],
+  },
+  {
+    version: '1.7.3',
+    date: '2026-12-09',
+    headline: 'Correção definitiva na persistência de Pastas (Database Folders), histórico SQL e abas entre reinicializações',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Pastas de bancos (Database Folders) e histórico SQL agora são salvos em workspace.json',
+        description:
+          'Corrigido o bug no servidor embarcado do Electron (e no server.ts) que descartava databaseFolders e sqlHistory ao gravar o workspace.json, fazendo as pastas sumirem ao reabrir o app. A gravação agora também é atômica (.tmp → workspace.json) e faz flush imediato ao fechar a janela.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Porta local estável no Electron preserva abas SQL, histórico e preferências',
+        description:
+          'O servidor interno do Desktop agora usa preferencialmente uma porta fixa em 127.0.0.1 (com fallback automático se ocupada), evitando troca de origem a cada abertura e mantendo intactos abas SQL salvas, "O que há de novo" visto e configurações locais.',
+      },
+      {
+        kind: 'fix',
+        title: 'Criação rápida de pasta no modal de conexão não exige mais clicar em "OK" antes de salvar',
+        description:
+          'Se você clicar em "+ Nova pasta", digitar o nome e clicar diretamente em "Registrar conexão", a pasta agora é criada e vinculada automaticamente ao banco.',
+      },
+    ],
+  },
+  {
+    version: '1.7.2',
+    date: '2026-12-08',
+    headline: 'Download de atualizações em segundo plano com progresso no topo e detecção automática de pacote já baixado',
+    items: [
+      {
+        kind: 'improvement',
+        title: 'Download de atualização continua em segundo plano ao fechar/ocultar a janela',
+        description:
+          'Fechar a Central de Atualização não perde mais o progresso: o download atômico (.part → .exe) continua normalmente em segundo plano enquanto a barra superior exibe "Baixando XX%".',
+      },
+      {
+        kind: 'feature',
+        title: 'Detecção automática de pacote já baixado — basta clicar para reiniciar',
+        description:
+          'Quando o download termina, o botão superior muda para "Reiniciar p/ vX.Y.Z" (com notificação discreta). Ao clicar novamente — mesmo após fechar a janela ou reabrir o app — o IBForge detecta o instalador já salvo em disco e oferece direto "Reiniciar e Aplicar" sem baixar tudo de novo.',
+      },
+    ],
+  },
+  {
+    version: '1.7.1',
+    date: '2026-12-08',
+    headline: 'Executar apenas a seleção ou a instrução sob o cursor com F9 quando há vários SQLs na mesma aba',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Executar seleção ou bloco sob o cursor (F9 / Ctrl+Enter)',
+        description:
+          'Quando há múltiplas consultas na mesma aba do Editor SQL, selecione um trecho (mesmo uma subquery) e pressione F9 — ou apenas posicione o cursor dentro da instrução desejada e pressione F9 — para executar somente aquele comando sem perder os demais SQLs da aba.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Indicação visual inteligente no botão Executar e suporte a blocos PSQL',
+        description:
+          'O botão alterna automaticamente para "Executar Seleção (F9)" quando há texto selecionado ou mostra o índice da instrução sob o cursor (ex.: 2/3), respeitando strings, comentários, SET TERM e blocos BEGIN...END / EXECUTE BLOCK.',
+      },
+    ],
+  },
+  {
+    version: '1.7.0',
+    date: '2026-12-08',
+    headline: 'Edição completa direto na Grade de Dados SQL com Aplicar na Transação, Commit, Commit Retaining e Rollback',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Edição inline completa na grade de resultados SQL (UPDATE, INSERT, DELETE e BLOB)',
+        description:
+          'Dê duplo clique ou F2 em qualquer célula de consultas de tabela única (com detecção automática de PK / UNIQUE) para editar valores, navegar com Tab/Shift+Tab/Setas, definir NULL (Ctrl+0), editar BLOBs, inserir novas linhas, duplicar ou marcar linhas para exclusão.',
+      },
+      {
+        kind: 'feature',
+        title: 'Controle completo de transação na grade: Preview SQL, Aplicar (Tx), Commit, Commit Ret. e Rollback',
+        description:
+          'Inspecione todos os comandos UPDATE/INSERT/DELETE gerados antes de aplicar, grave na transação explícita ativa (permitindo conferir triggers e decidir entre Commit, Commit Retaining ou Rollback com recarga automática da grade) ou use Aplicar & Commit direto (com proteção extra em Produção).',
+      },
+      {
+        kind: 'improvement',
+        title: 'Datas/Timestamps limpos, ordenação por coluna, menu de contexto e estatísticas numéricas',
+        description:
+          'Colunas DATE/TIMESTAMP agora exibem e aceitam datas limpas (AAAA-MM-DD ou DD/MM/AAAA) e números em formato pt-BR; clique na coluna para ordenar, use o botão direito para ações rápidas e veja Soma/Média/Mín/Máx no rodapé ao selecionar colunas numéricas.',
+      },
+    ],
+  },
+  {
+    version: '1.6.0',
+    date: '2026-12-08',
+    headline: 'Database Folders (Pastas de Bancos estilo IBExpert) com subpastas, cores e arrastar e soltar',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Pastas de Bancos (Database Folders) com suporte a subpastas no Database Explorer',
+        description:
+          'Organize suas conexões Firebird por cliente, projeto ou ambiente usando pastas e subpastas hierárquicas, com botão dedicado no topo do Explorer, cores personalizáveis e persistência automática.',
+      },
+      {
+        kind: 'feature',
+        title: 'Arrastar e soltar (Drag & Drop) e menu de contexto para mover bancos entre pastas',
+        description:
+          'Arraste qualquer banco diretamente para uma pasta (ou de volta para a raiz), ou clique com o botão direito para mover, renomear, criar subpastas e registrar bancos já dentro da pasta desejada.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Seleção de Pasta e Ambiente no cadastro/edição de conexões sem perder a conexão ativa',
+        description:
+          'O modal de registro/edição agora permite escolher ou criar uma pasta e definir o ambiente (Desenvolvimento, Homologação, Produção); alterar apenas alias, pasta ou ambiente preserva a conexão aberta.',
+      },
+    ],
+  },
+  {
+    version: '1.5.1',
+    date: '2026-12-08',
+    headline: 'Correção crítica no Depurador PSQL para SELECT com CASE...END, IN AUTONOMOUS TRANSACTION e WHEN ANY DO',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Depurador PSQL não interrompe mais em SELECT/IF com CASE ... END',
+        description:
+          'Corrigido o bug onde a palavra END de uma expressão CASE ... END dentro de um SELECT era confundida com o END da procedure, impedindo continuar com F8 após o SQL.',
+      },
+      {
+        kind: 'fix',
+        title: 'Parâmetros NULL tipados, colunas sem alias (MAX/COALESCE) e datas ISO no SELECT INTO ao vivo',
+        description:
+          'Parâmetros vazios (NULL) em expressões como CASE :TIPO agora recebem CAST(NULL AS <tipo>), múltiplas colunas sem alias (MAX(...), COALESCE(...)) não colidem mais na atribuição INTO, e datas DATE/TIMESTAMP são formatadas corretamente para o Firebird.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Suporte a IN AUTONOMOUS TRANSACTION DO, WHEN ANY DO e IF (EXISTS (SELECT ...)) ao vivo',
+        description:
+          'Blocos autônomos (mantendo DML simulado com segurança), tratadores de exceção WHEN ANY/SQLCODE/EXCEPTION e condições IF (EXISTS (SELECT ...)) agora são interpretados corretamente passo a passo.',
+      },
+    ],
+  },
+  {
+    version: '1.5.0',
+    date: '2026-12-08',
+    headline: 'Syntax Highlighting Firebird SQL/PSQL em toda a IDE e inspeção de variáveis ao passar o mouse no Debug',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Coloração de sintaxe (Syntax Highlighting) Firebird SQL e PSQL',
+        description:
+          'Palavras-chave (SELECT, JOIN, WHERE, BEGIN/END, FOR/WHILE), tipos de dados (VARCHAR, NUMERIC, INTEGER), funções nativas (COALESCE, COUNT, SUBSTRING, LEFT), parâmetros (:VAR), strings, números, objetos RDB$/MON$ e comentários agora são destacados em cores em todos os editores SQL, DDL e no Depurador PSQL (temas claro e escuro).',
+      },
+      {
+        kind: 'feature',
+        title: 'Inspeção em tempo real ao passar o mouse (Hover DataTips) no Depurador PSQL',
+        description:
+          'Durante a depuração de Stored Procedures, passe o mouse sobre qualquer variável ou parâmetro (:P_ID, V_TOTAL, etc.) direto no código para ver imediatamente seu valor atual, tipo de dado, direção (IN/OUT/VAR), destaque de alteração no passo e botão rápido de cópia — atualizando ao vivo conforme você avança com F8/F9.',
+      },
+    ],
+  },
+  {
+    version: '1.4.2',
+    date: '2026-12-08',
+    headline: 'Database Explorer em ordem alfabética, busca instantânea por digitação direta e Splash Screen calibrado',
+    items: [
+      {
+        kind: 'improvement',
+        title: 'Ordenação alfabética (A → Z) em todas as categorias do Database Explorer',
+        description:
+          'Tabelas, Views, Procedures, Triggers, Generators, Domínios, Exceptions, Funções, Packages, Roles, Usuários, índices e listas derivadas agora são exibidos em ordem alfabética natural.',
+      },
+      {
+        kind: 'feature',
+        title: 'Busca instantânea por digitação direta (sem precisar clicar no campo de busca)',
+        description:
+          'Basta começar a digitar na barra lateral (ou em qualquer área fora de editores/modais) para filtrar e destacar objetos automaticamente em todas as categorias, com navegação via ↑/↓, Enter para abrir, Esc para limpar e atalho Ctrl+E de qualquer lugar.',
+      },
+      {
+        kind: 'fix',
+        title: 'Tempo de exibição do Splash Screen corrigido na inicialização',
+        description:
+          'O contador mínimo de exibição (2,4s) e as animações da tela inicial agora iniciam exatamente quando o Splash aparece na tela, evitando que ele feche rápido demais antes de ser visualizado.',
+      },
+    ],
+  },
+  {
+    version: '1.4.1',
+    date: '2026-12-07',
+    headline: 'Depurador PSQL reformulado — atalhos F8/Shift+F8/F9 reais, SELECT ao vivo no Firebird e Watch/Saída/Trace',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Atalhos F8, Shift+F8, F9 e Ctrl+F2 funcionando no Depurador PSQL',
+        description:
+          'Corrigido o bug onde F8 (Step Over) e F9 (Continuar) não respondiam pelo teclado. Agora F8/F9 iniciam e avançam a depuração direto, Shift+F8 volta 1 passo e Ctrl+F2 para a sessão.',
+      },
+      {
+        kind: 'feature',
+        title: 'SELECT e FOR SELECT executados ao vivo no Firebird durante o debug',
+        description:
+          'Consultas de leitura dentro de Stored Procedures agora consultam os dados reais do banco conectado (mantendo INSERT/UPDATE/DELETE simulados com segurança para não alterar dados reais).',
+      },
+      {
+        kind: 'fix',
+        title: 'Novo parser PSQL com suporte a blocos IF/ELSE, WHILE, FOR SELECT e comentários',
+        description:
+          'Suporte completo a blocos BEGIN...END aninhados, IF/ELSE, WHILE, EXIT, LEAVE, DECLARE com valor inicial e comentários /* ... */ multilinha.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Visualizador de código com linha destacada, auto-scroll e painel Watch/Saída/Trace',
+        description:
+          'A linha em execução agora fica destacada por inteiro com seta ▶ e acompanha o scroll; clique no número da linha para breakpoint; variáveis alteradas ficam em destaque e a saída do SUSPEND aparece em tabela.',
+      },
+    ],
+  },
+  {
+    version: '1.4.0',
+    date: '2026-12-07',
+    headline: 'Sprint Produtividade IDE — Command Palette, botão direito no Explorer, seletor nativo e cancelamento SQL',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Paleta de Comandos e Busca Rápida (Ctrl+K / Ctrl+Shift+P)',
+        description:
+          'Pesquise instantaneamente tabelas, views, procedures, triggers, generators, conexões e comandos da IDE pelo teclado. Use Shift+Enter em tabelas/views para rodar SELECT FIRST 100 na hora.',
+      },
+      {
+        kind: 'feature',
+        title: 'Menu de contexto (botão direito) no Database Explorer',
+        description:
+          'Clique com o botão direito em qualquer objeto da árvore para abrir estrutura, executar SELECT FIRST 100, contar registros (COUNT *), consultar GEN_ID, copiar nome ou copiar o DDL completo.',
+      },
+      {
+        kind: 'feature',
+        title: 'Seletor nativo de arquivos .FDB / .GDB do Windows',
+        description:
+          'Botão "Procurar..." na janela de cadastro/edição de conexão para escolher o banco direto pelo Explorer do Windows, preenchendo automaticamente o alias.',
+      },
+      {
+        kind: 'feature',
+        title: 'Cancelamento real de consultas SQL em andamento',
+        description:
+          'Botão "Cancelar" visível durante a execução de queries lentas, enviando cancelamento nativo (op_cancel / fb_cancel_raise) ao servidor Firebird.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Persistência automática das abas SQL abertas',
+        description:
+          'Suas abas de consulta SQL e textos digitados agora são salvos automaticamente e restaurados ao reabrir o IBForge Studio.',
+      },
+    ],
+  },
+  {
+    version: '1.3.1',
+    date: '2026-12-07',
+    headline: 'Conexão automática em Firebird 4/5, limpeza de instaladores e aviso em segundo plano',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Conexão automática em Firebird 4.0 e 5.0 (Srp256 / Legacy_Auth / WireCrypt)',
+        description:
+          'Corrige o erro "Unavailable database" em servidores Firebird 4/5 com AuthServer=Srp256/Legacy_Auth ou WireCrypt=Disabled negociando automaticamente o plugin compatível.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Verificação periódica de atualizações com o app aberto',
+        description:
+          'A cada 30 minutos o IBForge Studio verifica silenciosamente novas versões e acende o botão "Atualizar" no topo sem interromper seu trabalho.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Limpeza automática de instaladores antigos',
+        description:
+          'Remove automaticamente arquivos .exe antigos de %TEMP%\\ibforge-updates ao iniciar o sistema e antes de novos downloads.',
+      },
+    ],
+  },
+  {
+    version: '1.3.0',
+    date: '2026-12-07',
+    headline: 'Execução SQL confiável, senhas salvas com segurança e O que há de novo',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Execução instantânea de SELECT em tabelas grandes e com BLOBs',
+        description:
+          'Consultas SELECT sem FIRST/ROWS agora aplicam limite automático seguro (500 registros) com timeout de 30s, evitando travamentos em tabelas extensas como RECIBOS.',
+      },
+      {
+        kind: 'feature',
+        title: 'Salvar senha do banco com criptografia nativa do Windows',
+        description:
+          'Marque "Salvar senha com segurança neste computador" ao registrar ou conectar um banco para reconectar com 1 clique sem redigitar a senha (armazenada com DPAPI/safeStorage).',
+      },
+      {
+        kind: 'feature',
+        title: 'Tela "O que há de novo" a cada atualização',
+        description:
+          'Sempre que você atualizar o IBForge Studio para uma nova versão, exibimos um resumo das novidades e correções — também acessível pelo menu Sistema.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Feedback visual ao executar SQL',
+        description:
+          'O botão Executar (F9) e a área de resultados agora exibem indicador de carregamento enquanto o Firebird processa a consulta.',
+      },
+    ],
+  },
+  {
+    version: '1.2.1',
+    date: '2026-12-07',
+    headline: 'Correção de colunas BLOB binárias e ícone nativo no Windows',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Serialização segura de BLOBs binários no IPC',
+        description:
+          'Corrige o erro "reply was never sent" ao consultar tabelas com colunas BLOB binárias (SUB_TYPE 0) no Firebird.',
+      },
+      {
+        kind: 'fix',
+        title: 'Ícone do IBForge Studio no executável e barra de tarefas',
+        description:
+          'Embute o ícone multi-resolução diretamente no .exe e no atalho do Windows.',
+      },
+    ],
+  },
+  {
+    version: '1.2.0',
+    date: '2026-12-07',
+    headline: 'Nova identidade visual e splash screen animado',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Nova logo Forged Firebird Core',
+        description:
+          'Ícone vetorial moderno integrado no cabeçalho, favicon, janelas e instalador.',
+      },
+      {
+        kind: 'feature',
+        title: 'Splash screen animado na abertura',
+        description:
+          'Janela inicial animada com carregamento progressivo antes de exibir a IDE principal.',
+      },
+    ],
+  },
+  {
+    version: '1.1.1',
+    date: '2026-12-04',
+    headline: 'Workspace limpo sem perfis fictícios legados',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Remoção de perfis simulados legados',
+        description:
+          'Remove automaticamente bancos de exemplo antigos do workspace, mantendo apenas suas conexões reais.',
+      },
+    ],
+  },
+];
