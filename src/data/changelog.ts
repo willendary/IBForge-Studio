@@ -17,6 +17,19 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.13.1',
+    date: '2026-12-11',
+    headline: 'Correção do divisor de scripts: EXECUTE BLOCK com declarações e laços volta a executar inteiro',
+    items: [
+      {
+        kind: 'fix',
+        title: 'EXECUTE BLOCK não é mais quebrado em comandos internos',
+        description:
+          'O divisor passou a acompanhar BEGIN/END, CASE/END e o corpo de EXECUTE BLOCK, evitando executar trechos como SELECT ... INTO isolados ("Token unknown - into").',
+      },
+    ],
+  },
+  {
     version: '1.13.0',
     date: '2026-12-11',
     headline: 'Atualização silenciosa sem perder o ícone fixado, associação de arquivos (.sql/.fdb/.gdb), Query Builder avançado, Saúde Firebird, Diagrama ER vivo, Snippets parametrizados e Temas + Modo Zen',
