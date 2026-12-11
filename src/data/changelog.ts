@@ -17,6 +17,67 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.11.0',
+    date: '2026-12-11',
+    headline: 'Updater verificado, CSP no build, servidor local protegido, credenciais com DPAPI, testes TS no CI e recuperação de erros',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Atualização automática só executa instalador verificado (#35)',
+        description:
+          'O download usa apenas o release oficial do GitHub, confere o SHA-256 publicado antes de marcar como pronto e recusa executar qualquer arquivo fora do diretório de atualizações. Redirecionamentos e origem http são bloqueados.',
+      },
+      {
+        kind: 'fix',
+        title: 'Credenciais salvas somente com a criptografia do Windows (#27)',
+        description:
+          'Senhas de conexão usam DPAPI via safeStorage. O fallback antigo em Base64 foi removido; credenciais legadas são descartadas e o usuário é avisado para digitar a senha novamente.',
+      },
+      {
+        kind: 'improvement',
+        title: 'CSP no build, fontes locais e navegação bloqueada (#36)',
+        description:
+          'A build de produção inclui Content-Security-Policy, as fontes passam a ser servidas pelo próprio app e links externos abrem no navegador do sistema em vez de navegar a janela.',
+      },
+      {
+        kind: 'fix',
+        title: 'Servidor local acessível apenas desta máquina (#37)',
+        description:
+          'O servidor Express escuta em 127.0.0.1, valida o header Host e exige um token local em cookie HttpOnly para acessar a API do workspace.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Testes TypeScript rodando no CI (#39, #41)',
+        description:
+          'Os 45 testes do motor TS agora rodam via npm run test:src no GitHub Actions, junto do type check, npm ci, cache e cancelamento de execuções antigas.',
+      },
+      {
+        kind: 'fix',
+        title: 'Tela de recuperação para erros de interface (#45)',
+        description:
+          'Error Boundary no renderer com opção de recarregar e copiar detalhes; o processo principal registra exceções em log local antes de encerrar.',
+      },
+      {
+        kind: 'fix',
+        title: 'Workspace fora do repositório (#46)',
+        description:
+          'O arquivo de workspace deixou de ser versionado; o servidor usa diretório local ignorado ou IBFORGE_DATA_DIR, evitando vazar caminhos e histórico em commits.',
+      },
+      {
+        kind: 'fix',
+        title: 'Agendador não reporta mais sucesso falso (#49)',
+        description:
+          'Enquanto a integração real com a CLI Firebird não existir, a execução é rotulada como simulação e nenhum resultado de sucesso é inventado.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Limpeza de resíduos do template e dependência não usada (#6)',
+        description:
+          'Removidos metadata.json do AI Studio, variável DISABLE_HMR, dependência @google/genai e o item de empacotamento desktop quando o app já roda no .exe.',
+      },
+    ],
+  },
+  {
     version: '1.10.0',
     date: '2026-12-10',
     headline: 'Arquivos .SQL locais (UTF-8/WIN1252), Queries Favoritas, Histórico filtrável, Painéis redimensionáveis, Abas avançadas, Signature Help e Go-to-Definition',
