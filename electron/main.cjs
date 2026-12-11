@@ -6,6 +6,15 @@ const path = require('path');
 const { spawn } = require('child_process');
 const firebirdEngine = require('./firebirdEngine.cjs');
 const { createCredentialsStore } = require('./credentials.cjs');
+const {
+  OFFICIAL_GITHUB_REPO,
+  isAllowedDownloadUrl,
+  isPathInside,
+  sha256File,
+  findReleaseAsset,
+  releaseMetadataUrl,
+  versionFromInstallerName,
+} = require('./updateSecurity.cjs');
 const { createTelemetryClient, loadBundledTelemetryConfig } = require('./telemetry.cjs');
 
 let mainWindow = null;
@@ -313,6 +322,10 @@ function downloadFileWithProgress(urlStr, destPath, onProgress, redirects = 0) {
       reject(new Error('Muitos redirecionamentos durante o download da atualização.'));
       return;
     }
+    if (!isAllowedDownloadUrl(urlStr)) {
+      reject(new Error('Origem de download não permitida.'));
+      return;
+    }
     const partPath = `${destPath}.part`;
     const cleanupPart = () => {
       try {
@@ -328,7 +341,8 @@ function downloadFileWithProgress(urlStr, destPath, onProgress, redirects = 0) {
       (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume();
-          downloadFileWithProgress(res.headers.location, destPath, onProgress, redirects + 1)
+          const nextUrl = new URL(res.headers.location, urlStr).toString();
+          downloadFileWithProgress(nextUrl, destPath, onProgress, redirects + 1)
             .then(resolve)
             .catch(reject);
           return;
@@ -484,6 +498,34 @@ function findCachedInstaller(fileName, expectedSize) {
   }
 }
 
+const verifiedUpdateFiles = new Map();
+
+async function resolveOfficialUpdateAsset(fileName, version) {
+  const cleanVersion = String(version || '').trim() || versionFromInstallerName(fileName);
+  const metadataUrl = cleanVersion
+    ? releaseMetadataUrl(OFFICIAL_GITHUB_REPO, cleanVersion)
+    : 'https://api.github.com/repos/' + OFFICIAL_GITHUB_REPO + '/releases/latest';
+  const release = await fetchJsonHttps(metadataUrl);
+  const asset = findReleaseAsset(release, fileName);
+  if (!asset) {
+    throw new Error(
+      'Instalador não encontrado no release oficial (ou release sem digest SHA-256 publicado).'
+    );
+  }
+  return asset;
+}
+
+async function verifyInstallerDigest(filePath, asset) {
+  const actual = await sha256File(filePath);
+  if (actual !== asset.digest) {
+    throw new Error(
+      'O instalador não confere com o release oficial. Arquivo descartado por segurança.'
+    );
+  }
+  verifiedUpdateFiles.set(path.resolve(filePath), asset.digest);
+  return actual;
+}
+
 function registerUpdaterIpc() {
   ipcMain.handle('ibforge:get-version', () => app.getVersion());
 
@@ -549,9 +591,12 @@ function registerUpdaterIpc() {
     };
   });
 
-  ipcMain.handle('ibforge:download-update', async (_event, { downloadUrl, fileName, version, expectedSize }) => {
+  ipcMain.handle('ibforge:download-update', async (_event, { downloadUrl, fileName, version }) => {
     const safeName = sanitizeInstallerName(fileName);
     const cleanVersion = String(version || '');
+    if (downloadUrl && !isAllowedDownloadUrl(downloadUrl)) {
+      return { ok: false, error: 'Origem de download não permitida.' };
+    }
     const targetDir = getUpdatesTempDir();
     if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
     const destPath = path.join(targetDir, safeName);
@@ -565,21 +610,40 @@ function registerUpdaterIpc() {
       return activeUpdateDownloadPromise;
     }
 
-    // If the complete installer already exists on disk, return READY immediately without re-downloading
-    const cached = findCachedInstaller(safeName, expectedSize);
-    if (cached) {
-      activeUpdateDownload = {
-        status: 'READY',
-        version: cleanVersion,
-        fileName: cached.safeName,
-        filePath: cached.destPath,
-        percent: 100,
-        transferredBytes: cached.size,
-        totalBytes: cached.size,
-        error: '',
+    let asset;
+    try {
+      asset = await resolveOfficialUpdateAsset(safeName, cleanVersion);
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Falha ao validar o release oficial.',
       };
-      broadcastUpdateDownloadState();
-      return { ok: true, filePath: cached.destPath, alreadyDownloaded: true };
+    }
+
+    // Reuse the cached installer only when its SHA-256 matches the official release digest
+    const cached = findCachedInstaller(safeName, asset.size);
+    if (cached) {
+      try {
+        await verifyInstallerDigest(cached.destPath, asset);
+        activeUpdateDownload = {
+          status: 'READY',
+          version: cleanVersion,
+          fileName: cached.safeName,
+          filePath: cached.destPath,
+          percent: 100,
+          transferredBytes: cached.size,
+          totalBytes: cached.size,
+          error: '',
+        };
+        broadcastUpdateDownloadState();
+        return { ok: true, filePath: cached.destPath, alreadyDownloaded: true };
+      } catch {
+        try {
+          fs.unlinkSync(cached.destPath);
+        } catch {
+          // ignore; a fresh download will overwrite it
+        }
+      }
     }
 
     cleanupOldUpdateInstallers(safeName);
@@ -591,14 +655,14 @@ function registerUpdaterIpc() {
       filePath: '',
       percent: 1,
       transferredBytes: 0,
-      totalBytes: Number(expectedSize) || 0,
+      totalBytes: asset.size || 0,
       error: '',
     };
     broadcastUpdateDownloadState();
 
     activeUpdateDownloadPromise = (async () => {
       try {
-        await downloadFileWithProgress(String(downloadUrl), destPath, (progress) => {
+        await downloadFileWithProgress(asset.url, destPath, (progress) => {
           activeUpdateDownload = {
             ...activeUpdateDownload,
             status: 'DOWNLOADING',
@@ -608,6 +672,8 @@ function registerUpdaterIpc() {
           };
           broadcastUpdateDownloadState();
         });
+
+        await verifyInstallerDigest(destPath, asset);
 
         const finalStat = fs.statSync(destPath);
         activeUpdateDownload = {
@@ -624,6 +690,11 @@ function registerUpdaterIpc() {
         return { ok: true, filePath: destPath };
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Erro ao baixar atualização.';
+        try {
+          if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+        } catch {
+          // ignore cleanup failure
+        }
         activeUpdateDownload = {
           ...activeUpdateDownload,
           status: 'ERROR',
@@ -641,10 +712,42 @@ function registerUpdaterIpc() {
 
   ipcMain.handle('ibforge:install-and-restart', async (_event, { filePath, mode }) => {
     try {
+      const updatesDir = getUpdatesTempDir();
       const resolved = path.resolve(String(filePath || ''));
-      if (!fs.existsSync(resolved)) {
-        return { ok: false, error: 'Arquivo de atualização não encontrado no diretório temporário.' };
+      if (!isPathInside(updatesDir, resolved)) {
+        return {
+          ok: false,
+          error: 'Instalador fora do diretório de atualizações. Operação recusada.',
+        };
       }
+      if (!fs.existsSync(resolved) || !/\.exe$/i.test(resolved)) {
+        return { ok: false, error: 'Instalador de atualização inválido.' };
+      }
+
+      // Re-verify the bytes right before execution: another local process (or the
+      // renderer through a file IPC) could have overwritten the cached installer.
+      const actualDigest = await sha256File(resolved);
+      const knownDigest = verifiedUpdateFiles.get(resolved);
+      if (knownDigest) {
+        if (actualDigest !== knownDigest) {
+          return {
+            ok: false,
+            error: 'O instalador foi alterado após o download. Operação recusada.',
+          };
+        }
+      } else {
+        const asset = await resolveOfficialUpdateAsset(
+          path.basename(resolved),
+          versionFromInstallerName(path.basename(resolved))
+        );
+        if (actualDigest !== asset.digest) {
+          return {
+            ok: false,
+            error: 'O instalador não confere com o release oficial. Operação recusada.',
+          };
+        }
+      }
+
       const child = spawn(resolved, [], { detached: true, stdio: 'ignore' });
       child.unref();
       setTimeout(() => {
@@ -927,6 +1030,26 @@ function createWindow(url) {
   });
 
   Menu.setApplicationMenu(null);
+
+  // Harden the renderer: never open new Electron windows and never navigate away
+  // from the local app origin; external http(s) links go to the system browser.
+  const appOrigin = new URL(url).origin;
+  mainWindow.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
+    if (/^https?:\/\//i.test(targetUrl)) shell.openExternal(targetUrl);
+    return { action: 'deny' };
+  });
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    let targetOrigin = '';
+    try {
+      targetOrigin = new URL(targetUrl).origin;
+    } catch {
+      // invalid URL: block below
+    }
+    if (targetOrigin === appOrigin) return;
+    event.preventDefault();
+    if (/^https?:\/\//i.test(targetUrl)) shell.openExternal(targetUrl);
+  });
+
   mainWindow.loadURL(url);
 
   let revealed = false;

@@ -440,7 +440,7 @@ export const DataEngineeringTab: React.FC<DataEngineeringTabProps> = ({
           <div className="space-y-4 max-w-4xl">
             <div>
               <h2 className="font-display font-bold text-sm">Agendador de Rotinas (gbak / nbackup / gfix / IBEBlock)</h2>
-              <p className="text-slate-500">Crie e execute tarefas automatizadas de manutenção e backup com registro de log.</p>
+              <p className="text-slate-500">Agende rotinas de manutenção e backup. A execução real depende da integração com a CLI Firebird (#5); por enquanto o botão apenas registra uma simulação.</p>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-4 gap-2 p-3 border border-slate-200 dark:border-slate-800 rounded bg-slate-50 dark:bg-slate-900">
               <input value={newTaskName} onChange={(e) => setNewTaskName(e.target.value)} placeholder="Nome da rotina" className="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950" />
@@ -480,7 +480,13 @@ export const DataEngineeringTab: React.FC<DataEngineeringTabProps> = ({
                       {task.name} <span className="font-mono text-[11px] text-slate-400">({task.taskType} · {task.cronLabel})</span>
                     </div>
                     {task.lastLog && (
-                      <div className="font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
+                      <div
+                        className={`font-mono text-[11px] ${
+                          task.lastStatus === 'SUCESSO'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-amber-700 dark:text-amber-400'
+                        }`}
+                      >
                         [{task.lastRunAt}] {task.lastLog}
                       </div>
                     )}
@@ -489,9 +495,10 @@ export const DataEngineeringTab: React.FC<DataEngineeringTabProps> = ({
                     <button
                       type="button"
                       onClick={() => onRunTask(task)}
+                      title="Registra apenas uma simulação até a integração real com a CLI Firebird (#5)"
                       className="px-2.5 py-1 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded flex items-center gap-1"
                     >
-                      <Play className="w-3 h-3 fill-current" /> Executar Agora
+                      <Play className="w-3 h-3 fill-current" /> Simular
                     </button>
                     <button
                       type="button"

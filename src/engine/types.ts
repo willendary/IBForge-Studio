@@ -187,7 +187,7 @@ export interface ScheduledTask {
   cronLabel: string;
   enabled: boolean;
   lastRunAt?: string;
-  lastStatus?: 'SUCESSO' | 'ERRO';
+  lastStatus?: 'SUCESSO' | 'ERRO' | 'SIMULADO';
   lastLog?: string;
   scriptBody?: string;
 }

@@ -2959,15 +2959,22 @@ export default function App() {
                     onUpdateTasks={setScheduledTasks}
                     onRunTask={(task) => {
                       const now = new Date().toLocaleTimeString('pt-BR');
-                      const msg = `${task.taskType} executado em ${tabDb.alias} com sucesso.`;
+                      const msg = `${task.taskType}: simulação registrada. Nenhum comando foi executado (integração real com a CLI pendente, ver #5).`;
                       setScheduledTasks((prev) =>
                         prev.map((t) =>
                           t.id === task.id
-                            ? { ...t, lastRunAt: now, lastStatus: 'SUCESSO', lastLog: msg }
+                            ? { ...t, lastRunAt: now, lastStatus: 'SIMULADO', lastLog: msg }
                             : t
                         )
                       );
-                      pushTrace(tabDb.alias, activeTx.txId, 'SERVICE_OP', `SCHEDULER: ${task.name}`, 2.1, 0);
+                      pushTrace(
+                        tabDb.alias,
+                        activeTx.txId,
+                        'SERVICE_OP',
+                        `SCHEDULER (simulação): ${task.name}`,
+                        2.1,
+                        0
+                      );
                     }}
                   />
                 );

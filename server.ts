@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -9,6 +10,27 @@ const __dirname = path.dirname(__filename);
 const DATA_DIR = path.resolve(__dirname, 'data');
 const WORKSPACE_FILE = path.join(DATA_DIR, 'workspace.json');
 
+const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const LOCAL_TOKEN_COOKIE = 'ibforge_local_token';
+const LOCAL_TOKEN = crypto.randomBytes(32).toString('hex');
+
+function hostnameFromHostHeader(hostHeader: string): string {
+  try {
+    return new URL(`http://${hostHeader}`).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function cookieValue(cookieHeader: string | undefined, name: string): string {
+  if (!cookieHeader) return '';
+  for (const part of cookieHeader.split(';')) {
+    const [key, ...rest] = part.trim().split('=');
+    if (key === name) return rest.join('=');
+  }
+  return '';
+}
+
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -18,8 +40,39 @@ function ensureDataDir() {
 async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
+  const HOST = process.env.HOST || '127.0.0.1';
 
-  app.use(express.json({ limit: '25mb' }));
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '10mb' }));
+
+  // Only answer requests addressed to this machine. This blocks DNS-rebinding
+  // and LAN access even if the server is accidentally bound to another interface.
+  app.use((req, res, next) => {
+    const hostname = hostnameFromHostHeader(String(req.headers.host || ''));
+    if (!LOCAL_HOSTS.has(hostname)) {
+      res.status(403).json({ error: 'Origem não permitida.' });
+      return;
+    }
+    if (!cookieValue(req.headers.cookie, LOCAL_TOKEN_COOKIE)) {
+      res.cookie(LOCAL_TOKEN_COOKIE, LOCAL_TOKEN, {
+        httpOnly: true,
+        sameSite: 'strict',
+        secure: false,
+        path: '/',
+      });
+    }
+    next();
+  });
+
+  // The API is only reachable by a browser that already holds the local token
+  // cookie set above; cross-site pages cannot read or send it (SameSite=Strict).
+  app.use('/api', (req, res, next) => {
+    if (cookieValue(req.headers.cookie, LOCAL_TOKEN_COOKIE) !== LOCAL_TOKEN) {
+      res.status(401).json({ error: 'Sessão local inválida. Recarregue a página.' });
+      return;
+    }
+    next();
+  });
 
   // Persistent Firebird workspace API (stores registered .fdb catalogs & SQL history on disk)
   app.get('/api/workspace', (_req, res) => {
@@ -104,8 +157,8 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`IBForge Studio server listening on http://localhost:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`IBForge Studio server listening on http://${HOST}:${PORT}`);
   });
 }
 

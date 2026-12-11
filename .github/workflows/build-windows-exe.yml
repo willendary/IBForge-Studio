@@ -12,6 +12,10 @@ permissions:
   actions: write
   contents: write
 
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -24,12 +28,19 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
 
       - name: Install project dependencies
-        run: npm install --legacy-peer-deps
+        run: npm ci
 
       - name: Run Firebird engine unit tests
         run: npm run test:engine
+
+      - name: Run TypeScript unit tests
+        run: npm run test:src
+
+      - name: Type check
+        run: npm run lint
 
       - name: Build frontend bundle
         run: npm run build
