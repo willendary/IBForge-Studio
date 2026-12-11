@@ -17,6 +17,19 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.13.2',
+    date: '2026-12-11',
+    headline: 'Correção na cópia de DDL: sem AS duplicado em triggers, procedures e functions',
+    items: [
+      {
+        kind: 'fix',
+        title: 'DDL de trigger, procedure e function sem AS duplicado',
+        description:
+          'O metadado do Firebird já inclui o AS no início do corpo do objeto; o gerador agora normaliza o corpo antes de montar o DDL, evitando a linha AS repetida.',
+      },
+    ],
+  },
+  {
     version: '1.13.1',
     date: '2026-12-11',
     headline: 'Correção do divisor de scripts: EXECUTE BLOCK com declarações e laços volta a executar inteiro',
