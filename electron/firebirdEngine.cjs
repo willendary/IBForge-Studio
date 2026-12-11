@@ -184,6 +184,10 @@ function splitFirebirdScript(script) {
   let index = 0;
   let terminator = ';';
   let state = 'normal';
+  let blockDepth = 0;
+  let caseDepth = 0;
+  let awaitingBlockBody = false;
+  let lastWord = '';
 
   const flush = () => {
     const sql = current.trim();
@@ -260,8 +264,42 @@ function splitFirebirdScript(script) {
       continue;
     }
 
+    // Track PSQL BEGIN/END and CASE/END depth, and the body of EXECUTE BLOCK,
+    // so internal semicolons (including declarations before BEGIN) never split
+    // a block that arrives without SET TERM markers.
+    if (/[A-Za-z_]/.test(char)) {
+      const prev = index > 0 ? script[index - 1] : ' ';
+      if (!/[A-Za-z0-9_$]/.test(prev)) {
+        let wordEnd = index + 1;
+        while (wordEnd < script.length && /[A-Za-z0-9_$]/.test(script[wordEnd])) wordEnd++;
+        const word = script.slice(index, wordEnd).toUpperCase();
+        current += script.slice(index, wordEnd);
+        if (word === 'EXECUTE') {
+          lastWord = 'EXECUTE';
+        } else if (word === 'BLOCK' && lastWord === 'EXECUTE') {
+          awaitingBlockBody = true;
+          lastWord = '';
+        } else {
+          lastWord = '';
+        }
+        if (word === 'BEGIN') {
+          blockDepth += 1;
+          awaitingBlockBody = false;
+        } else if (word === 'CASE') {
+          caseDepth += 1;
+        } else if (word === 'END') {
+          if (caseDepth > 0) caseDepth -= 1;
+          else if (blockDepth > 0) blockDepth -= 1;
+        }
+        index = wordEnd;
+        continue;
+      }
+    }
+
+    const canSplitHere = !awaitingBlockBody && blockDepth === 0 && caseDepth === 0;
     const isTerminator =
-      terminator === ';' ? char === ';' : script.startsWith(terminator, index);
+      canSplitHere &&
+      (terminator === ';' ? char === ';' : script.startsWith(terminator, index));
     if (isTerminator) {
       const setTermMatch = current.trim().match(/^SET\s+TERM\s+(\S+)$/i);
       if (setTermMatch) {

@@ -133,3 +133,36 @@ test('buildOptions enables dateStrings to prevent local/UTC timezone drift on DA
   assert.equal(opts.dateStrings, true);
 });
 
+test('splitFirebirdScript keeps EXECUTE BLOCK together without SET TERM', () => {
+  const script = `EXECUTE BLOCK AS
+DECLARE V_BASE INTEGER;
+DECLARE V_NUM INTEGER;
+BEGIN
+  SELECT COALESCE(MAX(NUMERO), 0) FROM ENCAMINHARECIBOS INTO :V_BASE;
+  WHILE (V_BASE > 0) DO
+  BEGIN
+    V_BASE = CASE WHEN V_BASE > 10 THEN V_BASE - 10 ELSE V_BASE - 1 END;
+  END
+END`;
+  const statements = engine.splitFirebirdScript(script);
+  assert.equal(statements.length, 1);
+  assert.match(statements[0], /INTO :V_BASE/);
+  assert.match(statements[0], /END$/);
+});
+
+test('splitFirebirdScript still separates statements after an EXECUTE BLOCK', () => {
+  const script = `EXECUTE BLOCK AS
+DECLARE V_X INTEGER;
+BEGIN
+  V_X = 1;
+END;
+SELECT 1 FROM RDB$DATABASE;
+COMMIT;`;
+  const statements = engine.splitFirebirdScript(script);
+  assert.equal(statements.length, 3);
+  assert.match(statements[0], /^EXECUTE BLOCK/);
+  assert.match(statements[1], /^SELECT 1/);
+  assert.equal(statements[2], 'COMMIT');
+});
+
+
