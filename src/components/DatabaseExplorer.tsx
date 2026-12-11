@@ -40,6 +40,7 @@ import {
   Star,
 } from 'lucide-react';
 import { DatabaseFolder, DatabaseFolderColor, FirebirdDatabase } from '../engine/types';
+import { SessionHealthEntry } from '../engine/sessionRecovery';
 import {
   compareObjectNames,
   formatFolderBreadcrumb,
@@ -89,6 +90,9 @@ interface DatabaseExplorerProps {
   onOpenObject: (dbId: string, category: ObjectCategory, objectName: string) => void;
   onOpenSystemQuery: (dbId: string, systemTableName: string) => void;
   onRunQuickSql?: (dbId: string, sql: string, autoRun?: boolean) => void;
+  onOpenCrudGenerator?: (dbId: string, tableName: string) => void;
+  sessionHealthMap?: Record<string, SessionHealthEntry>;
+  onReconnectDb?: (dbId: string) => void;
   onNotify?: (message: string) => void;
   onCreateObject: (dbId: string, category: ObjectCategory) => void;
   onRegisterDb: (folderId?: string) => void;
@@ -182,6 +186,9 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
   onOpenObject,
   onOpenSystemQuery,
   onRunQuickSql,
+  onOpenCrudGenerator,
+  sessionHealthMap,
+  onReconnectDb,
   onNotify,
   onCreateObject,
   onRegisterDb,
@@ -896,21 +903,27 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
             }}
             className="flex items-center gap-1.5 min-w-0 flex-1 text-left pl-0.5"
           >
-            {isConnecting ? (
+            {isConnecting || sessionHealthMap?.[db.id]?.status === 'RECONNECTING' ? (
               <Loader2 className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400 animate-spin" />
             ) : (
               <span className="relative shrink-0 flex items-center">
                 <Database
                   className={`w-3.5 h-3.5 shrink-0 ${
-                    db.connected
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-slate-400 dark:text-slate-500'
+                    sessionHealthMap?.[db.id]?.status === 'DEGRADED'
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : db.connected
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-slate-400 dark:text-slate-500'
                   }`}
                 />
                 {db.connected && (
                   <span
                     aria-hidden="true"
-                    className="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-emerald-500 ring-1 ring-white dark:ring-slate-900"
+                    className={`absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full ring-1 ring-white dark:ring-slate-900 ${
+                      sessionHealthMap?.[db.id]?.status === 'DEGRADED'
+                        ? 'bg-amber-500'
+                        : 'bg-emerald-500'
+                    }`}
                   />
                 )}
               </span>
@@ -918,12 +931,31 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
             <span className="truncate font-mono text-[12px]">
               {renderHighlightedName(db.alias, normFilter)}
             </span>
-            {isConnecting && (
+            {sessionHealthMap?.[db.id]?.status === 'RECONNECTING' ? (
+              <span className="text-[10px] font-sans font-medium text-amber-700 dark:text-amber-300 shrink-0">
+                Reconectando...
+              </span>
+            ) : isConnecting ? (
               <span className="text-[10px] font-sans font-medium text-blue-600 dark:text-blue-400 shrink-0">
                 Conectando...
               </span>
-            )}
+            ) : null}
           </button>
+          {sessionHealthMap?.[db.id]?.status === 'DEGRADED' && onReconnectDb && (
+            <button
+              type="button"
+              data-testid={`explorer-reconnect-${db.id}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onReconnectDb(db.id);
+              }}
+              title={sessionHealthMap[db.id]?.reason || 'Sessão interrompida — clique para reconectar'}
+              className="px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 hover:bg-amber-200 dark:hover:bg-amber-900/70 rounded shrink-0 flex items-center gap-1"
+            >
+              <AlertTriangle className="w-2.5 h-2.5" aria-hidden="true" />
+              Reconectar
+            </button>
+          )}
           {db.connected && onRefreshMetadata && (
             <button
               type="button"
@@ -1820,6 +1852,22 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                   Contar registros (COUNT *)
                 </button>
               </>
+            )}
+
+            {contextMenu.category === 'TABLE' && onOpenCrudGenerator && (
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="ctx-generate-crud"
+                onClick={() => {
+                  onOpenCrudGenerator(contextMenu.dbId, contextMenu.objectName);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 flex items-center gap-2"
+              >
+                <Code2 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                Gerar SQL CRUD...
+              </button>
             )}
 
             {contextMenu.category === 'PROCEDURE' && onRunQuickSql && (

@@ -18,12 +18,17 @@ import {
   Copy,
   Check,
   FileCode2,
+  Settings,
+  Database,
+  KeyRound,
 } from 'lucide-react';
 import { DatabaseFolder, DbEnvironment, FirebirdDatabase } from '../engine/types';
 import {
   formatFolderBreadcrumb,
   getObjectCategoryLabel,
+  isPlaceholderDatabase,
 } from '../engine/databaseProfile';
+import { StartupPrefs } from '../engine/startupPrefs';
 import {
   desktopTestConnection,
   getSavedDatabasePassword,
@@ -37,6 +42,7 @@ import {
 } from '../engine/telemetry';
 import { ObjectCategory } from './DatabaseExplorer';
 import { toHexDump } from '../utils/exportUtils';
+import { AccessibleDialog } from './AccessibleDialog';
 
 // --- 1. REGISTER / CREATE DATABASE MODAL ---
 export interface FirebirdCredentialsInput {
@@ -220,7 +226,7 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({
   };
 
   return (
-    <div role="dialog" aria-modal="true" aria-label="Registrar ou criar banco Firebird" className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+    <AccessibleDialog ariaLabel="Registrar ou criar banco Firebird" onClose={onClose}>
       <form onSubmit={handleSubmit} className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden text-xs">
         <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <h2 className="font-display font-bold text-sm">{initialDb ? 'Editar conexão Firebird' : 'Registrar conexão Firebird'}</h2>
@@ -472,7 +478,7 @@ export const RegisterDbModal: React.FC<RegisterDbModalProps> = ({
           </div>
         </div>
       </form>
-    </div>
+    </AccessibleDialog>
   );
 };
 
@@ -511,11 +517,10 @@ export const ConnectDbModal: React.FC<ConnectDbModalProps> = ({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Conectar ${db.alias}`}
-      className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4"
+    <AccessibleDialog
+      ariaLabel={`Conectar ${db.alias}`}
+      onClose={onClose}
+      disableEscape={Boolean(busy)}
     >
       <form
         onSubmit={handleSubmit}
@@ -613,7 +618,7 @@ export const ConnectDbModal: React.FC<ConnectDbModalProps> = ({
           </button>
         </div>
       </form>
-    </div>
+    </AccessibleDialog>
   );
 };
 
@@ -653,7 +658,7 @@ export const CreateObjectModal: React.FC<CreateObjectModalProps> = ({
   };
 
   return (
-    <div role="dialog" aria-modal="true" aria-label={labels[category] || 'Novo objeto'} className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+    <AccessibleDialog ariaLabel={labels[category] || 'Novo objeto'} onClose={onClose}>
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -704,7 +709,7 @@ export const CreateObjectModal: React.FC<CreateObjectModalProps> = ({
           </button>
         </div>
       </form>
-    </div>
+    </AccessibleDialog>
   );
 };
 
@@ -742,7 +747,7 @@ export const BlobViewerModal: React.FC<BlobViewerModalProps> = ({
   const isDataImage = /^data:image\/(png|jpeg|jpg|gif|webp|svg\+xml);base64,/i.test(text.trim());
 
   return (
-    <div role="dialog" aria-modal="true" aria-label={`Visualizador BLOB ${title}`} className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+    <AccessibleDialog ariaLabel={`Visualizador BLOB ${title}`} onClose={onClose}>
       <div className="w-full max-w-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden text-xs flex flex-col max-h-[82vh]">
         <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -824,14 +829,14 @@ export const BlobViewerModal: React.FC<BlobViewerModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </AccessibleDialog>
   );
 };
 
 // --- 4. DESKTOP PACKAGING (ELECTRON) MODAL ---
 export const DesktopInfoModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   return (
-    <div role="dialog" aria-modal="true" aria-label="Projeto Desktop Electron" className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+    <AccessibleDialog ariaLabel="Projeto Desktop Electron" onClose={onClose}>
       <div className="w-full max-w-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden text-xs">
         <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -869,7 +874,7 @@ export const DesktopInfoModal: React.FC<{ onClose: () => void }> = ({ onClose })
           </button>
         </div>
       </div>
-    </div>
+    </AccessibleDialog>
   );
 };
 
@@ -911,12 +916,7 @@ export const PrivacyTelemetryModal: React.FC<{ onClose: () => void }> = ({ onClo
   const isDesktop = typeof window !== 'undefined' && Boolean(window.ibforgeDesktop?.telemetry);
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Privacidade e Telemetria Anônima"
-      className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4"
-    >
+    <AccessibleDialog ariaLabel="Privacidade e Telemetria Anônima" onClose={onClose}>
       <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden text-xs">
         <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -1042,7 +1042,7 @@ export const PrivacyTelemetryModal: React.FC<{ onClose: () => void }> = ({ onClo
           </button>
         </div>
       </div>
-    </div>
+    </AccessibleDialog>
   );
 };
 
@@ -1098,11 +1098,11 @@ export const ConfirmDropObjectModal: React.FC<ConfirmDropObjectModalProps> = ({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Excluir ${label} ${objectName}`}
-      className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4"
+    <AccessibleDialog
+      ariaLabel={`Excluir ${label} ${objectName}`}
+      onClose={onClose}
+      disableEscape={busy}
+      overlayClassName="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4"
     >
       <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-2xl overflow-hidden text-xs">
         <div className="px-4 py-3 bg-red-50/80 dark:bg-red-950/40 border-b border-red-200 dark:border-red-900/70 flex items-center justify-between gap-2">
@@ -1253,6 +1253,233 @@ export const ConfirmDropObjectModal: React.FC<ConfirmDropObjectModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </AccessibleDialog>
   );
 };
+
+// --- 7. SYSTEM PREFERENCES & STARTUP MODAL ---
+interface SystemPreferencesModalProps {
+  prefs: StartupPrefs;
+  databases: FirebirdDatabase[];
+  onChangePrefs: (next: StartupPrefs) => void;
+  onClose: () => void;
+}
+
+export const SystemPreferencesModal: React.FC<SystemPreferencesModalProps> = ({
+  prefs,
+  databases,
+  onChangePrefs,
+  onClose,
+}) => {
+  const registeredDatabases = databases.filter((db) => !isPlaceholderDatabase(db));
+  const lastDb = prefs.lastConnectedDbId
+    ? registeredDatabases.find((db) => db.id === prefs.lastConnectedDbId) || null
+    : null;
+
+  const envBadge = (env?: DbEnvironment) => {
+    if (env === 'PRODUCAO') {
+      return {
+        label: 'PROD',
+        cls: 'bg-red-100 text-red-700 dark:bg-red-950/80 dark:text-red-300 border-red-200 dark:border-red-800',
+      };
+    }
+    if (env === 'HOMOLOGACAO') {
+      return {
+        label: 'HOM',
+        cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300 border-amber-200 dark:border-amber-800',
+      };
+    }
+    return {
+      label: 'DEV',
+      cls: 'bg-blue-100 text-blue-700 dark:bg-blue-950/80 dark:text-blue-300 border-blue-200 dark:border-blue-800',
+    };
+  };
+
+  return (
+    <AccessibleDialog ariaLabel="Preferências e Inicialização" onClose={onClose}>
+      <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden text-xs">
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Settings className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+            <h2 className="font-display font-bold text-sm text-slate-900 dark:text-slate-100">
+              Preferências e Inicialização
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Fechar preferências do sistema"
+            className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-4 space-y-4 text-slate-700 dark:text-slate-300 leading-relaxed">
+          <label
+            className={`flex items-start gap-3 p-3.5 rounded-md border transition-colors cursor-pointer ${
+              prefs.autoConnectLastDb
+                ? 'bg-blue-50/70 dark:bg-blue-950/30 border-blue-200 dark:border-blue-800'
+                : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+            }`}
+          >
+            <input
+              type="checkbox"
+              data-testid="toggle-auto-connect-last-db"
+              checked={prefs.autoConnectLastDb}
+              onChange={(e) =>
+                onChangePrefs({
+                  ...prefs,
+                  autoConnectLastDb: e.target.checked,
+                })
+              }
+              className="mt-0.5 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+            />
+            <div className="flex-1 min-w-0">
+              <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center justify-between gap-2">
+                <span>Conectar automaticamente no último banco conectado ao abrir o sistema</span>
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                    prefs.autoConnectLastDb
+                      ? 'bg-blue-100 text-blue-800 dark:bg-blue-900/60 dark:text-blue-300'
+                      : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                  }`}
+                >
+                  {prefs.autoConnectLastDb ? 'Ativado' : 'Desativado'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                Ao iniciar o IBForge Studio, a conexão com o último banco utilizado será aberta automaticamente.
+              </p>
+            </div>
+          </label>
+
+          <div className="p-3.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
+                <Database className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+                <span>Último banco conectado</span>
+              </div>
+              {lastDb && (
+                <button
+                  type="button"
+                  onClick={() => onChangePrefs({ ...prefs, lastConnectedDbId: null })}
+                  className="text-[11px] text-slate-500 hover:text-red-600 dark:text-slate-400 dark:hover:text-red-400 underline-offset-2 hover:underline"
+                >
+                  Limpar
+                </button>
+              )}
+            </div>
+
+            {lastDb ? (
+              <div
+                data-testid="last-connected-db-card"
+                className="p-2.5 rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {lastDb.alias}
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.5 text-[10px] font-semibold border rounded shrink-0 ${
+                        envBadge(lastDb.environment).cls
+                      }`}
+                    >
+                      {envBadge(lastDb.environment).label}
+                    </span>
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                    {lastDb.server}:{lastDb.port} · {lastDb.filePath}
+                  </div>
+                </div>
+                {lastDb.connected && (
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300 shrink-0">
+                    Conectado
+                  </span>
+                )}
+              </div>
+            ) : (
+              <div
+                data-testid="last-connected-db-empty"
+                className="p-2.5 rounded border border-dashed border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400"
+              >
+                Nenhum banco conectado ainda. Assim que você se conectar a um banco, ele será memorizado automaticamente.
+              </div>
+            )}
+
+            {registeredDatabases.length > 0 && (
+              <div className="pt-1">
+                <label
+                  htmlFor="startup-db-select"
+                  className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
+                >
+                  Ou selecione um banco registrado para usar na próxima abertura:
+                </label>
+                <select
+                  id="startup-db-select"
+                  value={lastDb?.id || ''}
+                  onChange={(e) =>
+                    onChangePrefs({
+                      ...prefs,
+                      lastConnectedDbId: e.target.value || null,
+                    })
+                  }
+                  className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                >
+                  <option value="">(Memorizar automaticamente o último banco conectado)</option>
+                  {registeredDatabases.map((db) => (
+                    <option key={db.id} value={db.id}>
+                      {db.alias} — {db.server}:{db.port} ({db.filePath})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+
+          <label className="flex items-start gap-3 p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 cursor-pointer hover:border-slate-300 dark:hover:border-slate-700 transition-colors">
+            <input
+              type="checkbox"
+              data-testid="toggle-health-check"
+              checked={prefs.enableHealthCheck}
+              onChange={(e) =>
+                onChangePrefs({
+                  ...prefs,
+                  enableHealthCheck: e.target.checked,
+                })
+              }
+              className="mt-0.5 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+            />
+            <div className="flex-1 min-w-0">
+              <div className="font-semibold text-slate-900 dark:text-slate-100">
+                Monitorar saúde das conexões ativas (detecção de queda)
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Verifica periodicamente se o servidor Firebird continua acessível e oferece reconexão segura sem reexecutar DML silenciosamente.
+              </p>
+            </div>
+          </label>
+
+          <div className="flex items-start gap-2.5 p-2.5 rounded border border-slate-200/80 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 text-[11px] text-slate-600 dark:text-slate-400">
+            <KeyRound className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
+            <span>
+              Se a senha do banco estiver salva no cofre seguro do Windows, a conexão será aberta silenciosamente. Caso contrário, a tela de senha será exibida automaticamente ao abrir o aplicativo.
+            </span>
+          </div>
+        </div>
+
+        <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex justify-end">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded"
+          >
+            Concluir
+          </button>
+        </div>
+      </div>
+    </AccessibleDialog>
+  );
+};
+

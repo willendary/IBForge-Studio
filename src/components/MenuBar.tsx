@@ -22,6 +22,7 @@ import {
   BookOpen,
   Loader2,
   RotateCw,
+  Settings,
 } from 'lucide-react';
 import { DbEnvironment } from '../engine/types';
 import { UpdateDownloadState } from '../engine/autoUpdater';
@@ -67,7 +68,8 @@ export type IdeToolAction =
   | 'save-sql-file'
   | 'save-sql-file-as'
   | 'export-connections'
-  | 'import-connections';
+  | 'import-connections'
+  | 'system-preferences';
 
 interface MenuBarProps {
   darkMode: boolean;
@@ -144,7 +146,8 @@ const MENUS: MenuGroup[] = [
     id: 'desktop',
     label: 'Sistema',
     items: [
-      { label: 'O que há de novo...', action: 'whats-new' },
+      { label: 'Preferências e Inicialização...', action: 'system-preferences' },
+      { label: 'O que há de novo...', action: 'whats-new', dividerBefore: true },
       { label: 'Verificar Atualizações Automáticas...', action: 'check-updates' },
       { label: 'Privacidade & Telemetria...', action: 'privacy-telemetry', dividerBefore: true },
       { label: 'Empacotamento Desktop (.EXE Electron)', action: 'desktop-export', dividerBefore: true },
@@ -163,18 +166,148 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   updateDownloadState,
 }) => {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const openMenuRef = useRef<string | null>(null);
+  openMenuRef.current = openMenu;
   const menuRef = useRef<HTMLDivElement>(null);
+  const triggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const dropdownRef = useRef<HTMLDivElement | null>(null);
+  const focusRafRef = useRef<number | null>(null);
   const isDesktopApp = typeof window !== 'undefined' && Boolean(window.ibforgeDesktop);
+
+  const cancelPendingFocus = () => {
+    if (focusRafRef.current !== null) {
+      window.cancelAnimationFrame(focusRafRef.current);
+      focusRafRef.current = null;
+    }
+  };
+
+  const closeMenuAndRestoreFocus = (menuId?: string | null) => {
+    const targetId = menuId ?? openMenuRef.current;
+    cancelPendingFocus();
+    openMenuRef.current = null;
+    setOpenMenu(null);
+    if (targetId) {
+      triggerRefs.current[targetId]?.focus();
+    }
+  };
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        cancelPendingFocus();
+        openMenuRef.current = null;
         setOpenMenu(null);
       }
     };
+    const onDocKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && openMenuRef.current) {
+        e.preventDefault();
+        closeMenuAndRestoreFocus(openMenuRef.current);
+      }
+    };
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onDocKey);
+    return () => {
+      cancelPendingFocus();
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onDocKey);
+    };
   }, []);
+
+  const focusMenuItem = (index: number, immediate = false) => {
+    cancelPendingFocus();
+    const applyFocus = () => {
+      const items = dropdownRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]');
+      if (!items || items.length === 0) return false;
+      const safeIdx = ((index % items.length) + items.length) % items.length;
+      items[safeIdx]?.focus();
+      return true;
+    };
+    if (immediate && applyFocus()) return;
+    focusRafRef.current = window.requestAnimationFrame(() => {
+      focusRafRef.current = null;
+      applyFocus();
+    });
+  };
+
+  const handleTriggerKeyDown = (menuIndex: number, menuId: string, e: React.KeyboardEvent) => {
+    if (e.key === 'Escape' && openMenuRef.current) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenuAndRestoreFocus(menuId);
+      return;
+    }
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      const next = MENUS[(menuIndex + 1) % MENUS.length];
+      if (openMenuRef.current) {
+        openMenuRef.current = next.id;
+        setOpenMenu(next.id);
+        focusMenuItem(0);
+      } else {
+        triggerRefs.current[next.id]?.focus();
+      }
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const prev = MENUS[(menuIndex - 1 + MENUS.length) % MENUS.length];
+      if (openMenuRef.current) {
+        openMenuRef.current = prev.id;
+        setOpenMenu(prev.id);
+        focusMenuItem(0);
+      } else {
+        triggerRefs.current[prev.id]?.focus();
+      }
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      openMenuRef.current = menuId;
+      setOpenMenu(menuId);
+      focusMenuItem(0);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      openMenuRef.current = menuId;
+      setOpenMenu(menuId);
+      focusMenuItem(-1);
+    }
+  };
+
+  const handleMenuDropdownKeyDown = (menuIndex: number, e: React.KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenuAndRestoreFocus(MENUS[menuIndex]?.id);
+      return;
+    }
+    const items = Array.from(
+      dropdownRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') || []
+    );
+    const activeIdx = items.findIndex((el) => el === document.activeElement);
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      focusMenuItem(activeIdx + 1, true);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      focusMenuItem(activeIdx <= 0 ? items.length - 1 : activeIdx - 1, true);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      focusMenuItem(0, true);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      focusMenuItem(items.length - 1, true);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      const next = MENUS[(menuIndex + 1) % MENUS.length];
+      openMenuRef.current = next.id;
+      setOpenMenu(next.id);
+      focusMenuItem(0);
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const prev = MENUS[(menuIndex - 1 + MENUS.length) % MENUS.length];
+      openMenuRef.current = prev.id;
+      setOpenMenu(prev.id);
+      focusMenuItem(0);
+    }
+  };
 
   const envBarClass =
     activeEnvironment === 'PRODUCAO'
@@ -203,25 +336,31 @@ export const MenuBar: React.FC<MenuBarProps> = ({
       <div className={`h-0.5 w-full ${envBarClass}`} aria-hidden="true" />
 
       {/* Row 1: Top Menu Bar */}
-      <header className="h-10 px-4 flex items-center justify-between gap-6 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
+      <header className="h-10 px-3 flex items-center justify-between gap-2 xl:gap-6 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
         {/* Zone 1: Brand wordmark */}
         <div className="flex items-center gap-2 whitespace-nowrap shrink-0">
           <IBForgeLogo size={26} className="shrink-0 drop-shadow-xs" />
           <span className="font-display font-bold text-sm tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0">
             IB<span className="text-orange-600 dark:text-orange-400">Forge</span> Studio
           </span>
-          <span className="font-mono text-[10px] text-slate-400 hidden sm:inline">v{currentVersion}</span>
+          <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400 hidden sm:inline">v{currentVersion}</span>
         </div>
 
         {/* Zone 2: Desktop Menus */}
-        <nav aria-label="Menu principal" className="flex items-center gap-1">
-          {MENUS.map((menu) => (
+        <nav aria-label="Menu principal" role="menubar" className="flex items-center gap-1">
+          {MENUS.map((menu, menuIdx) => (
             <div key={menu.id} className="relative">
               <button
+                ref={(el) => {
+                  triggerRefs.current[menu.id] = el;
+                }}
                 type="button"
+                role="menuitem"
+                aria-haspopup="menu"
                 aria-expanded={openMenu === menu.id}
                 onClick={() => setOpenMenu(openMenu === menu.id ? null : menu.id)}
-                className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                onKeyDown={(e) => handleTriggerKeyDown(menuIdx, menu.id, e)}
+                className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
                   openMenu === menu.id
                     ? 'bg-slate-200 dark:bg-slate-800 text-slate-900 dark:text-slate-100'
                     : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800/70'
@@ -231,7 +370,10 @@ export const MenuBar: React.FC<MenuBarProps> = ({
               </button>
               {openMenu === menu.id && (
                 <div
+                  ref={dropdownRef}
                   role="menu"
+                  aria-label={menu.label}
+                  onKeyDown={(e) => handleMenuDropdownKeyDown(menuIdx, e)}
                   className="absolute left-0 top-full mt-1 w-80 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md shadow-lg z-50"
                 >
                   {menu.items
@@ -248,11 +390,11 @@ export const MenuBar: React.FC<MenuBarProps> = ({
                           setOpenMenu(null);
                           onAction(item.action);
                         }}
-                        className="w-full px-3 py-1.5 text-left text-xs text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-800 dark:hover:text-blue-200 flex items-center justify-between gap-4 transition-colors"
+                        className="w-full px-3 py-1.5 text-left text-xs text-slate-800 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-800 dark:hover:text-blue-200 focus:bg-blue-50 dark:focus:bg-blue-950/60 focus:text-blue-800 dark:focus:text-blue-200 focus:outline-none flex items-center justify-between gap-4 transition-colors"
                       >
                         <span className="truncate">{item.label}</span>
                         {item.shortcut && (
-                          <span className="font-mono text-[11px] text-slate-400 shrink-0">
+                          <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
                             {item.shortcut}
                           </span>
                         )}
@@ -271,10 +413,10 @@ export const MenuBar: React.FC<MenuBarProps> = ({
             type="button"
             onClick={() => onAction('command-palette')}
             title="Paleta de Comandos e Busca Rápida (Ctrl+K)"
-            className="hidden sm:flex items-center gap-2 px-2.5 py-1 text-xs text-slate-500 dark:text-slate-400 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600 rounded-md transition-colors whitespace-nowrap shrink-0"
+            className="hidden sm:flex items-center gap-1.5 px-2 py-1 text-xs text-slate-500 dark:text-slate-400 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600 rounded-md transition-colors whitespace-nowrap shrink-0"
           >
             <Search className="w-3 h-3" aria-hidden="true" />
-            <span>Buscar objeto...</span>
+            <span className="hidden xl:inline">Buscar objeto...</span>
             <kbd className="px-1 py-0.5 text-[10px] font-mono bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 rounded">
               Ctrl+K
             </kbd>
@@ -320,7 +462,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
               className="px-2 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
             >
               <RefreshCw className="w-3 h-3" aria-hidden="true" />
-              <span className="hidden md:inline">Atualizações</span>
+              <span className="hidden xl:inline">Atualizações</span>
             </button>
           )}
 
@@ -395,6 +537,15 @@ export const MenuBar: React.FC<MenuBarProps> = ({
               <Laptop className="w-3.5 h-3.5" />
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => onAction('system-preferences')}
+            aria-label="Preferências e Inicialização"
+            title="Preferências e Inicialização"
+            className="p-1.5 rounded text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors"
+          >
+            <Settings className="w-3.5 h-3.5" />
+          </button>
           <button
             type="button"
             onClick={onToggleTheme}

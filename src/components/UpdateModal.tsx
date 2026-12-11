@@ -22,6 +22,7 @@ import {
   parseGitHubRelease,
   saveUpdaterConfig,
 } from '../engine/autoUpdater';
+import { AccessibleDialog } from './AccessibleDialog';
 
 interface UpdateModalProps {
   currentVersion: string;
@@ -150,11 +151,10 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Central de Atualização Automática"
-      className="fixed inset-0 z-50 bg-slate-950/55 flex items-center justify-center p-4"
+    <AccessibleDialog
+      ariaLabel="Central de Atualização Automática"
+      onClose={onClose}
+      overlayClassName="fixed inset-0 z-50 bg-slate-950/55 flex items-center justify-center p-4"
     >
       <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-2xl overflow-hidden text-xs">
         {/* Header */}
@@ -380,6 +380,6 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+    </AccessibleDialog>
   );
 };

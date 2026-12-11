@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { X, Sparkles, Wrench, CheckCircle2, ChevronDown, ChevronUp } from 'lucide-react';
 import { CHANGELOG_RELEASES, ChangeKind, ChangelogRelease } from '../data/changelog';
 import { IBForgeLogo } from './IBForgeLogo';
+import { AccessibleDialog } from './AccessibleDialog';
 
 interface WhatsNewModalProps {
   currentVersion: string;
@@ -37,11 +38,10 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({ currentVersion, on
   const older = CHANGELOG_RELEASES.filter((r) => r.version !== latest.version);
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={`O que há de novo na versão ${latest.version}`}
-      className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+    <AccessibleDialog
+      ariaLabel={`O que há de novo na versão ${latest.version}`}
+      onClose={onClose}
+      overlayClassName="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
     >
       <div className="w-full max-w-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
         {/* Header */}
@@ -152,6 +152,6 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({ currentVersion, on
           </button>
         </div>
       </div>
-    </div>
+    </AccessibleDialog>
   );
 };

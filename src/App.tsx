@@ -93,6 +93,15 @@ import { UpdateModal } from './components/UpdateModal';
 import { SplashScreen } from './components/SplashScreen';
 import { WhatsNewModal } from './components/WhatsNewModal';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
+import { AccessibleDialog } from './components/AccessibleDialog';
+import { CrudGeneratorModal } from './components/CrudGeneratorModal';
+import {
+  buildSessionLostSummary,
+  getReconnectDelayMs,
+  isConnectionLostError,
+  isWriteOrDmlStatement,
+  SessionHealthEntry,
+} from './engine/sessionRecovery';
 import {
   extractFirebirdMajorVersion,
   trackTelemetryEvent,
@@ -108,7 +117,15 @@ import {
   FirebirdCredentialsInput,
   PrivacyTelemetryModal,
   RegisterDbModal,
+  SystemPreferencesModal,
 } from './components/Modals';
+import {
+  loadStartupPrefs,
+  resolveAutoConnectTarget,
+  sanitizeLastConnectedDb,
+  saveStartupPrefs,
+  StartupPrefs,
+} from './engine/startupPrefs';
 import { SavedQueriesPanel } from './components/SavedQueriesPanel';
 import { base64ToBytes, decodeSqlBytes, SqlFileEncoding } from './engine/sqlFileEncoding';
 import { openLocalSqlFile, readDroppedSqlFile, saveLocalSqlFile } from './engine/desktopFiles';
@@ -328,9 +345,12 @@ export default function App() {
   const [dropError, setDropError] = useState<string | null>(null);
   const [showDesktopInfo, setShowDesktopInfo] = useState(false);
   const [showPrivacyTelemetry, setShowPrivacyTelemetry] = useState(false);
+  const [showSystemPreferences, setShowSystemPreferences] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [showWhatsNew, setShowWhatsNew] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
+  const [startupPrefs, setStartupPrefs] = useState<StartupPrefs>(() => loadStartupPrefs());
+  const [workspaceHydrated, setWorkspaceHydrated] = useState(false);
   const [executingTabs, setExecutingTabs] = useState<Record<string, boolean>>({});
   const [showWebSplash, setShowWebSplash] = useState(() => {
     if (typeof window === 'undefined') return false;
@@ -353,6 +373,8 @@ export default function App() {
   const [scheduledTasks, setScheduledTasks] = useState<ScheduledTask[]>([]);
 
   const [createObjModal, setCreateObjModal] = useState<{ dbId: string; category: ObjectCategory } | null>(null);
+  const [crudGeneratorTarget, setCrudGeneratorTarget] = useState<{ dbId: string; tableName: string } | null>(null);
+  const [sessionHealthMap, setSessionHealthMap] = useState<Record<string, SessionHealthEntry>>({});
   const [blobModal, setBlobModal] = useState<{
     title: string;
     value: string;
@@ -360,8 +382,21 @@ export default function App() {
   } | null>(null);
 
   const hydratedRef = useRef(false);
+  const autoConnectAttemptedRef = useRef(false);
+  const startupPrefsRef = useRef(startupPrefs);
+  startupPrefsRef.current = startupPrefs;
+  const databasesRef = useRef(databases);
+  databasesRef.current = databases;
+  const txMapRef = useRef(txMap);
+  txMapRef.current = txMap;
+  const sessionHealthRef = useRef(sessionHealthMap);
+  sessionHealthRef.current = sessionHealthMap;
   const latestWorkspacePayloadRef = useRef<string>('');
   const dirtyWorkspaceRef = useRef(false);
+
+  useEffect(() => {
+    saveStartupPrefs(startupPrefs);
+  }, [startupPrefs]);
 
   // Show "What's New" once whenever a newer version is opened
   useEffect(() => {
@@ -733,6 +768,7 @@ export default function App() {
       })
       .finally(() => {
         hydratedRef.current = true;
+        setWorkspaceHydrated(true);
       });
   }, []);
 
@@ -1076,6 +1112,45 @@ export default function App() {
     []
   );
 
+  const markSessionDegraded = useCallback(
+    (
+      dbId: string,
+      errorText?: string | null,
+      iscErrorCode?: string | null,
+      sqlState?: string | null,
+      sql?: string
+    ): boolean => {
+      if (!isConnectionLostError(errorText, iscErrorCode, sqlState)) return false;
+      const currentTx = txMapRef.current[dbId];
+      setSessionHealthMap((prev) => ({
+        ...prev,
+        [dbId]: {
+          status: 'DEGRADED',
+          reason: errorText || 'Sessão interrompida com o servidor Firebird.',
+          pendingOpsLost: currentTx?.pendingOps ?? prev[dbId]?.pendingOpsLost ?? 0,
+          wasDml: sql ? isWriteOrDmlStatement(sql) : Boolean(prev[dbId]?.wasDml),
+          lastCheckedAt: Date.now(),
+        },
+      }));
+      setUpdateBannerMsg((prev) =>
+        prev && /^(Conectado automaticamente|Conexão restaurada|Metadados de )/i.test(prev)
+          ? null
+          : prev
+      );
+      return true;
+    },
+    []
+  );
+
+  const clearSessionHealth = useCallback((dbId: string) => {
+    setSessionHealthMap((prev) => {
+      if (!prev[dbId]) return prev;
+      const next = { ...prev };
+      delete next[dbId];
+      return next;
+    });
+  }, []);
+
   const refreshMetadata = useCallback(
     async (dbId: string, notifyOnSuccess = false): Promise<boolean> => {
       setRefreshingDbId(dbId);
@@ -1083,19 +1158,23 @@ export default function App() {
         const response = await desktopLoadMetadata(dbId);
         if (response.ok && response.metadata) {
           applyMetadataSnapshot(dbId, response.metadata);
+          clearSessionHealth(dbId);
           if (notifyOnSuccess) {
             const dbAlias = databases.find((d) => d.id === dbId)?.alias || 'banco';
             setUpdateBannerMsg(`Metadados de ${dbAlias} atualizados com sucesso.`);
           }
           return true;
         }
-        if (response.error) setUpdateBannerMsg(response.error);
+        if (response.error) {
+          markSessionDegraded(dbId, response.error);
+          setUpdateBannerMsg(response.error);
+        }
         return false;
       } finally {
         setRefreshingDbId((cur) => (cur === dbId ? null : cur));
       }
     },
-    [applyMetadataSnapshot, databases]
+    [applyMetadataSnapshot, clearSessionHealth, databases, markSessionDegraded]
   );
 
   const handleDuplicateDb = useCallback(
@@ -1250,7 +1329,11 @@ export default function App() {
   }, [dropTarget, dropBusy, databases, getTxState, pushTrace, refreshMetadata]);
 
   const connectProfile = useCallback(
-    async (profile: FirebirdDatabase, credentials: FirebirdCredentialsInput): Promise<boolean> => {
+    async (
+      profile: FirebirdDatabase,
+      credentials: FirebirdCredentialsInput,
+      options?: { suppressModalOnFailure?: boolean }
+    ): Promise<boolean> => {
       setConnectingDbId(profile.id);
       setConnectBusy(true);
       setConnectError(null);
@@ -1261,15 +1344,21 @@ export default function App() {
           credentials
         );
         if (!response.ok) {
-          setConnectError(response.error || 'Não foi possível conectar ao Firebird.');
-          setConnectTarget(profile);
+          const errMsg = response.error || 'Não foi possível conectar ao Firebird.';
+          setConnectError(errMsg);
+          if (!options?.suppressModalOnFailure) {
+            setConnectTarget(profile);
+          }
           return false;
         }
         const metadata = await desktopLoadMetadata(profile.id);
         if (!metadata.ok || !metadata.metadata) {
           await desktopDisconnect(profile.id);
-          setConnectError(metadata.error || 'Conexão aberta, mas os metadados não puderam ser lidos.');
-          setConnectTarget(profile);
+          const errMsg = metadata.error || 'Conexão aberta, mas os metadados não puderam ser lidos.';
+          setConnectError(errMsg);
+          if (!options?.suppressModalOnFailure) {
+            setConnectTarget(profile);
+          }
           return false;
         }
         const baseProfile: FirebirdDatabase = {
@@ -1305,26 +1394,199 @@ export default function App() {
             : [...withoutPlaceholder, merged];
         });
         setActiveDbId(profile.id);
-        setTxMap((prev) => ({
-          ...prev,
-          [profile.id]: prev[profile.id] || {
-            active: true,
-            txId: 1,
-            isolation: 'READ COMMITTED',
-            autoCommit: false,
-            pendingOps: 0,
-          },
-        }));
+        const wasDegraded = Boolean(sessionHealthRef.current[profile.id]);
+        setTxMap((prev) => {
+          const existing = prev[profile.id];
+          if (!existing) {
+            return {
+              ...prev,
+              [profile.id]: {
+                active: true,
+                txId: 1,
+                isolation: 'READ COMMITTED',
+                autoCommit: false,
+                pendingOps: 0,
+              },
+            };
+          }
+          if (wasDegraded) {
+            return {
+              ...prev,
+              [profile.id]: {
+                ...existing,
+                active: true,
+                txId: existing.txId + 1,
+                pendingOps: 0,
+                snapshot: undefined,
+              },
+            };
+          }
+          return prev;
+        });
+        clearSessionHealth(profile.id);
         setConnectTarget(null);
         setConnectError(null);
+        setStartupPrefs((prev) =>
+          prev.lastConnectedDbId === profile.id
+            ? prev
+            : { ...prev, lastConnectedDbId: profile.id }
+        );
         return true;
       } finally {
         setConnectingDbId(null);
         setConnectBusy(false);
       }
     },
-    []
+    [clearSessionHealth]
   );
+
+  // Safe 1-click reconnect for degraded Firebird sessions (#48) — never retries DML automatically
+  const handleReconnectDb = useCallback(
+    async (dbId: string) => {
+      const db = databasesRef.current.find((item) => item.id === dbId);
+      if (!db) return;
+      if (!getDesktopFirebird()) {
+        setUpdateBannerMsg(
+          'O motor real Firebird está disponível apenas no aplicativo desktop (IBForge Studio .exe).'
+        );
+        return;
+      }
+      setSessionHealthMap((prev) => ({
+        ...prev,
+        [dbId]: {
+          ...(prev[dbId] || { status: 'RECONNECTING' }),
+          status: 'RECONNECTING',
+          lastCheckedAt: Date.now(),
+        },
+      }));
+      try {
+        await desktopDisconnect(dbId);
+      } catch {
+        // ignore stale socket disconnect failure
+      }
+
+      let saved: Awaited<ReturnType<typeof getSavedDatabasePassword>> = {
+        credentials: null,
+        discardedLegacy: false,
+      };
+      try {
+        saved = await getSavedDatabasePassword(db.id);
+      } catch {
+        saved = { credentials: null, discardedLegacy: false };
+      }
+
+      if (saved.credentials && saved.credentials.password) {
+        const creds: FirebirdCredentialsInput = {
+          username: saved.credentials.username || db.username || 'SYSDBA',
+          password: saved.credentials.password,
+          role: saved.credentials.role ?? db.role,
+          savePassword: true,
+        };
+        let ok = await connectProfile(db, creds, { suppressModalOnFailure: true });
+        if (!ok) {
+          await new Promise((r) => setTimeout(r, getReconnectDelayMs(0)));
+          ok = await connectProfile(db, creds, { suppressModalOnFailure: true });
+        }
+        if (ok) {
+          setUpdateBannerMsg(
+            `Conexão restaurada com "${db.alias}". Revise e execute novamente se necessário.`
+          );
+        } else {
+          setSessionHealthMap((prev) => ({
+            ...prev,
+            [dbId]: {
+              ...(prev[dbId] || { status: 'DEGRADED' }),
+              status: 'DEGRADED',
+              lastCheckedAt: Date.now(),
+            },
+          }));
+          setUpdateBannerMsg(
+            `Não foi possível reconectar a "${db.alias}". Verifique o servidor Firebird e tente novamente.`
+          );
+        }
+        return;
+      }
+
+      setSessionHealthMap((prev) => ({
+        ...prev,
+        [dbId]: {
+          ...(prev[dbId] || { status: 'DEGRADED' }),
+          status: 'DEGRADED',
+          lastCheckedAt: Date.now(),
+        },
+      }));
+      setConnectError(null);
+      setConnectTarget(db);
+    },
+    [connectProfile]
+  );
+
+  // Optional periodic Firebird session health check (SELECT 1 FROM RDB$DATABASE) (#48)
+  useEffect(() => {
+    if (!startupPrefs.enableHealthCheck) return;
+    if (!getDesktopFirebird()) return;
+
+    const timer = window.setInterval(() => {
+      const currentDbs = databasesRef.current.filter((d) => d.connected && !isPlaceholderDatabase(d));
+      for (const db of currentDbs) {
+        const health = sessionHealthRef.current[db.id];
+        if (health?.status === 'DEGRADED' || health?.status === 'RECONNECTING') continue;
+        // Never interfere with active explicit transactions
+        const pending = txMapRef.current[db.id]?.pendingOps ?? 0;
+        if (pending > 0) continue;
+
+        void desktopQuery(db.id, 'SELECT 1 FROM RDB$DATABASE', true).then((res) => {
+          if (!res.success) {
+            markSessionDegraded(db.id, res.error, res.iscErrorCode, res.sqlState, 'SELECT 1 FROM RDB$DATABASE');
+          }
+        });
+      }
+    }, 60_000);
+
+    return () => window.clearInterval(timer);
+  }, [startupPrefs.enableHealthCheck, markSessionDegraded]);
+
+  // Automatically connect to the last connected database once on app startup when enabled
+  useEffect(() => {
+    if (!workspaceHydrated || autoConnectAttemptedRef.current) return;
+    autoConnectAttemptedRef.current = true;
+
+    const target = resolveAutoConnectTarget(startupPrefsRef.current, databasesRef.current);
+    if (!target || !getDesktopFirebird()) return;
+
+    setConnectingDbId(target.id);
+    void (async () => {
+      let saved: Awaited<ReturnType<typeof getSavedDatabasePassword>> = {
+        credentials: null,
+        discardedLegacy: false,
+      };
+      try {
+        saved = await getSavedDatabasePassword(target.id);
+      } catch {
+        saved = { credentials: null, discardedLegacy: false };
+      }
+      if (saved.credentials && saved.credentials.password) {
+        const ok = await connectProfile(target, {
+          username: saved.credentials.username || target.username || 'SYSDBA',
+          password: saved.credentials.password,
+          role: saved.credentials.role ?? target.role,
+          savePassword: true,
+        });
+        if (ok) {
+          setUpdateBannerMsg(`Conectado automaticamente em "${target.alias}".`);
+        }
+        return;
+      }
+      setConnectingDbId(null);
+      setConnectError(null);
+      setConnectTarget(target);
+      setUpdateBannerMsg(
+        saved.discardedLegacy
+          ? `A senha antiga de "${target.alias}" foi descartada. Informe a senha para concluir a conexão automática.`
+          : `"${target.alias}" selecionado na inicialização — informe a senha para conectar.`
+      );
+    })();
+  }, [workspaceHydrated, connectProfile]);
 
   const handleConnectSubmit = async (credentials: FirebirdCredentialsInput) => {
     if (!connectTarget) return;
@@ -1337,6 +1599,7 @@ export default function App() {
     if (connectingDbId === dbId) return;
     if (db.connected) {
       await desktopDisconnect(dbId);
+      clearSessionHealth(dbId);
       setDatabases((prev) =>
         prev.map((item) => (item.id === dbId ? { ...item, connected: false } : item))
       );
@@ -1463,6 +1726,7 @@ export default function App() {
           res.rowsAffected
         );
         if (!res.success) {
+          markSessionDegraded(dbId, res.error, res.iscErrorCode, res.sqlState, stmt.sql);
           if (appliedCount > 0) {
             setTxMap((prev) => {
               const current = prev[dbId] || tx;
@@ -1525,7 +1789,93 @@ export default function App() {
 
       return { ok: true, appliedCount, committed: shouldCommit };
     },
-    [databases, getTxState, pushTrace]
+    [databases, getTxState, markSessionDegraded, pushTrace]
+  );
+
+  const handleApplyTableGridDml = useCallback(
+    async (
+      dbId: string,
+      statements: GridDmlStatement[],
+      commitAfter: boolean
+    ): Promise<GridApplyOutcome> => {
+      const db = databases.find((d) => d.id === dbId);
+      if (!db || !db.connected) {
+        return { ok: false, appliedCount: 0, committed: false, error: 'Banco desconectado.' };
+      }
+      const tx = getTxState(dbId);
+      let appliedCount = 0;
+
+      for (const stmt of statements) {
+        const res = await desktopQuery(dbId, stmt.sql, false);
+        setSqlHistory((prev) => [
+          {
+            id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            databaseAlias: db.alias,
+            sql: stmt.sql,
+            executedAt: nowClock(),
+            durationMs: res.durationMs,
+            rowsAffected: res.rowsAffected,
+            success: res.success,
+            error: res.error,
+          },
+          ...prev.slice(0, 59),
+        ]);
+        pushTrace(
+          db.alias,
+          tx.txId,
+          res.success ? 'STATEMENT_EXECUTE' : 'ERROR',
+          stmt.sql,
+          res.durationMs,
+          res.rowsAffected
+        );
+        if (!res.success) {
+          markSessionDegraded(dbId, res.error, res.iscErrorCode, res.sqlState, stmt.sql);
+          if (appliedCount > 0) {
+            setTxMap((prev) => {
+              const current = prev[dbId] || tx;
+              return { ...prev, [dbId]: { ...current, pendingOps: current.pendingOps + appliedCount } };
+            });
+          }
+          return {
+            ok: false,
+            appliedCount,
+            committed: false,
+            error: res.error || 'Erro ao aplicar alteração no Firebird.',
+            failedSql: stmt.sql,
+          };
+        }
+        appliedCount++;
+      }
+
+      const shouldCommit = commitAfter || tx.autoCommit;
+      if (shouldCommit) {
+        await desktopCommit(dbId);
+        setTxMap((prev) => {
+          const current = prev[dbId] || tx;
+          return {
+            ...prev,
+            [dbId]: { ...current, txId: current.txId + 1, pendingOps: 0, snapshot: undefined },
+          };
+        });
+        pushTrace(
+          db.alias,
+          tx.txId,
+          'TRANSACTION_COMMIT',
+          `COMMIT WORK (${appliedCount} alteração(ões) no Editor de Tabela)`
+        );
+      } else {
+        setTxMap((prev) => {
+          const current = prev[dbId] || tx;
+          return {
+            ...prev,
+            [dbId]: { ...current, pendingOps: current.pendingOps + appliedCount },
+          };
+        });
+      }
+
+      return { ok: true, appliedCount, committed: shouldCommit };
+    },
+    [databases, getTxState, markSessionDegraded, pushTrace]
   );
 
   const handleExecuteSqlInTab = useCallback(
@@ -1585,6 +1935,9 @@ export default function App() {
           res.rowsAffected
         );
 
+        if (db.connected && !res.success) {
+          markSessionDegraded(dbId, res.error, res.iscErrorCode, res.sqlState, sql);
+        }
         if (res.success && res.statementType === 'DDL') {
           await refreshMetadata(dbId);
         }
@@ -1599,7 +1952,7 @@ export default function App() {
         }
       }
     },
-    [databases, getTxState, pushTrace, refreshMetadata]
+    [databases, getTxState, markSessionDegraded, pushTrace, refreshMetadata]
   );
 
   const openNewSqlTab = useCallback(
@@ -1739,7 +2092,9 @@ export default function App() {
       }
       const tx = getTxState(dbId);
       const result = await desktopQuery(dbId, sql, tx.autoCommit);
-      if (result.success) {
+      if (!result.success) {
+        markSessionDegraded(dbId, result.error, result.iscErrorCode, result.sqlState, sql);
+      } else {
         if (result.statementType === 'DDL') await refreshMetadata(dbId);
         if (!tx.autoCommit && result.statementType !== 'SELECT') {
           setTxMap((prev) => {
@@ -1750,7 +2105,38 @@ export default function App() {
       }
       return result;
     },
-    [databases, getTxState, refreshMetadata]
+    [databases, getTxState, markSessionDegraded, refreshMetadata]
+  );
+
+  const runScriptStatement = useCallback(
+    async (dbId: string, sql: string): Promise<QueryResult> => {
+      const db = databases.find((item) => item.id === dbId);
+      if (!db?.connected) {
+        return emptyQueryResult(
+          'Conexão não está aberta. Use o botão Conectar no Database Explorer antes de executar scripts.'
+        );
+      }
+      const tx = getTxState(dbId);
+      const result = await desktopQuery(dbId, sql, tx.autoCommit);
+      pushTrace(
+        db.alias,
+        tx.txId,
+        result.success ? 'STATEMENT_EXECUTE' : 'ERROR',
+        sql,
+        result.durationMs,
+        result.rowsAffected
+      );
+      if (!result.success) {
+        markSessionDegraded(dbId, result.error, result.iscErrorCode, result.sqlState, sql);
+      } else if (!tx.autoCommit && result.statementType !== 'SELECT') {
+        setTxMap((prev) => {
+          const current = prev[dbId] || tx;
+          return { ...prev, [dbId]: { ...current, pendingOps: current.pendingOps + 1 } };
+        });
+      }
+      return result;
+    },
+    [databases, getTxState, markSessionDegraded, pushTrace]
   );
 
   // Local .SQL File I/O (#17)
@@ -2098,6 +2484,9 @@ export default function App() {
         case 'privacy-telemetry':
           setShowPrivacyTelemetry(true);
           break;
+        case 'system-preferences':
+          setShowSystemPreferences(true);
+          break;
         case 'check-updates':
           setShowUpdateModal(true);
           break;
@@ -2433,6 +2822,55 @@ export default function App() {
         updateDownloadState={updateDownload}
       />
 
+      {/* Session Recovery Banner (#48) */}
+      {Object.entries(sessionHealthMap)
+        .filter(([, entry]) => entry.status === 'DEGRADED' || entry.status === 'RECONNECTING')
+        .map(([dbId, entry]) => {
+          const targetDb = databases.find((d) => d.id === dbId);
+          if (!targetDb) return null;
+          const summary = buildSessionLostSummary(
+            targetDb.alias,
+            entry.pendingOpsLost || 0,
+            Boolean(entry.wasDml)
+          );
+          const isReconnecting = entry.status === 'RECONNECTING';
+          return (
+            <div
+              key={dbId}
+              role="alert"
+              data-testid="session-recovery-banner"
+              className="px-4 py-2 bg-amber-50 dark:bg-amber-950/60 border-b border-amber-300 dark:border-amber-800 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950 dark:text-amber-100 shrink-0"
+            >
+              <div className="flex items-start gap-2 min-w-0 flex-1">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="min-w-0">
+                  <span className="font-semibold">{summary.title}</span>{' '}
+                  <span className="text-amber-900/90 dark:text-amber-200/90">{summary.detail}</span>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  data-testid="session-recovery-reconnect-btn"
+                  disabled={isReconnecting}
+                  onClick={() => void handleReconnectDb(dbId)}
+                  className="px-3 py-1 font-semibold text-white bg-amber-700 hover:bg-amber-800 disabled:opacity-60 rounded flex items-center gap-1.5"
+                >
+                  <RotateCw className={`w-3.5 h-3.5 ${isReconnecting ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  {isReconnecting ? 'Reconectando...' : 'Reconectar agora'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => clearSessionHealth(dbId)}
+                  className="text-amber-800 dark:text-amber-300 underline"
+                >
+                  Dispensar
+                </button>
+              </div>
+            </div>
+          );
+        })}
+
       {updateBannerMsg && (
         <div className="px-4 py-1.5 bg-emerald-50 dark:bg-emerald-950/60 border-b border-emerald-200 dark:border-emerald-800 flex items-center justify-between text-xs text-emerald-900 dark:text-emerald-200 shrink-0">
           <span className="font-medium">{updateBannerMsg}</span>
@@ -2451,6 +2889,10 @@ export default function App() {
           activeDbId={activeDb.id}
           connectingDbId={connectingDbId}
           refreshingDbId={refreshingDbId}
+          sessionHealthMap={sessionHealthMap}
+          onReconnectDb={(dbId) => {
+            void handleReconnectDb(dbId);
+          }}
           onSelectDb={setActiveDbId}
           onToggleConnect={(dbId) => {
             void handleToggleConnect(dbId);
@@ -2470,6 +2912,7 @@ export default function App() {
             openNewSqlTab(dbId, `SELECT * FROM ${sysTable};`, true)
           }
           onRunQuickSql={(dbId, sql, autoRun) => openNewSqlTab(dbId, sql, Boolean(autoRun))}
+          onOpenCrudGenerator={(dbId, tableName) => setCrudGeneratorTarget({ dbId, tableName })}
           onNotify={(msg) => setUpdateBannerMsg(msg)}
           onCreateObject={(dbId, category) => setCreateObjModal({ dbId, category })}
           onRegisterDb={(folderId) => {
@@ -2506,6 +2949,8 @@ export default function App() {
               return [emptyTab];
             });
             setTxMap((prev) => { const next = { ...prev }; delete next[dbId]; return next; });
+            clearSessionHealth(dbId);
+            setStartupPrefs((prev) => sanitizeLastConnectedDb(prev, remaining));
             if (activeDbId === dbId) setActiveDbId(remaining[0]?.id || '');
           }}
           onCreateFolder={(name, parentId, color) => {
@@ -2788,10 +3233,19 @@ export default function App() {
                   <TableEditorTab
                     db={tabDb}
                     table={tbl}
+                    tx={getTxState(tabDb.id)}
                     onUpdateDb={(fn, msg) => updateDatabase(tabDb.id, fn, msg, true)}
-                    onOpenInSql={(sql) => openNewSqlTab(tabDb.id, sql, true)}
+                    onOpenInSql={(sql, autoRun) => openNewSqlTab(tabDb.id, sql, autoRun ?? true)}
+                    onOpenCrudGenerator={(tableName) =>
+                      setCrudGeneratorTarget({ dbId: tabDb.id, tableName })
+                    }
                     onOpenBlob={(title, value, onSave) => setBlobModal({ title, value, onSave })}
                     onRunSql={(sql) => runComponentSql(tabDb.id, sql)}
+                    onApplyGridDml={(statements, commitAfter) =>
+                      handleApplyTableGridDml(tabDb.id, statements, commitAfter)
+                    }
+                    onCommit={(ret) => handleCommit(tabDb.id, ret)}
+                    onRollback={(ret) => handleRollback(tabDb.id, ret)}
                   />
                 );
               })()
@@ -2845,10 +3299,17 @@ export default function App() {
                     key={`${activeTab.id}-${activeTab.initialScript?.length || 0}`}
                     tabId={activeTab.id}
                     db={tabDb}
+                    tx={getTxState(tabDb.id)}
                     initialScript={activeTab.initialScript}
-                    onRunScript={(script, stopOnError) =>
-                      handleRunScript(tabDb.id, script, stopOnError)
-                    }
+                    onExecuteStatement={(sql) => runScriptStatement(tabDb.id, sql)}
+                    onCommit={(ret) => handleCommit(tabDb.id, ret)}
+                    onRollback={(ret) => handleRollback(tabDb.id, ret)}
+                    onCancelCurrent={async () => {
+                      await desktopCancelQuery(tabDb.id);
+                    }}
+                    onAfterScriptComplete={async () => {
+                      await refreshMetadata(tabDb.id);
+                    }}
                     onNavigateToDefinition={(def) => handleOpenObject(tabDb.id, def.category, def.name)}
                   />
                 );
@@ -3123,6 +3584,27 @@ export default function App() {
       {showPrivacyTelemetry && (
         <PrivacyTelemetryModal onClose={() => setShowPrivacyTelemetry(false)} />
       )}
+      {showSystemPreferences && (
+        <SystemPreferencesModal
+          prefs={startupPrefs}
+          databases={databases}
+          onChangePrefs={setStartupPrefs}
+          onClose={() => setShowSystemPreferences(false)}
+        />
+      )}
+
+      {crudGeneratorTarget && (() => {
+        const targetDb = databases.find((d) => d.id === crudGeneratorTarget.dbId);
+        if (!targetDb) return null;
+        return (
+          <CrudGeneratorModal
+            db={targetDb}
+            initialTableName={crudGeneratorTarget.tableName}
+            onOpenInSql={(sql, autoRun) => openNewSqlTab(targetDb.id, sql, Boolean(autoRun))}
+            onClose={() => setCrudGeneratorTarget(null)}
+          />
+        );
+      })()}
       {dropTarget && (() => {
         const targetDb = databases.find((d) => d.id === dropTarget.dbId);
         if (!targetDb) return null;
@@ -3267,16 +3749,15 @@ export default function App() {
         );
       })()}
 
-      {/* Unsaved .SQL File Close Confirmation Modal (#17) */}
+      {/* Unsaved .SQL File Close Confirmation Modal (#17 & #47) */}
       {pendingCloseTabId && (() => {
         const pendingTab = tabs.find((t) => t.id === pendingCloseTabId);
         if (!pendingTab) return null;
         return (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="dirty-close-title"
-            className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          <AccessibleDialog
+            ariaLabelledBy="dirty-close-title"
+            onClose={() => setPendingCloseTabId(null)}
+            overlayClassName="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[1px] flex items-center justify-center p-4"
           >
             <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-2xl p-5 space-y-4">
               <div className="flex items-start gap-3">
@@ -3327,7 +3808,7 @@ export default function App() {
                 </button>
               </div>
             </div>
-          </div>
+          </AccessibleDialog>
         );
       })()}
 

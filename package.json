@@ -1,7 +1,7 @@
 {
   "name": "ibforge-studio",
   "private": true,
-  "version": "1.11.0",
+  "version": "1.12.0",
   "description": "IBForge Studio — IDE Desktop para Firebird & InterBase",
   "author": "IBForge Studio",
   "main": "electron/main.cjs",

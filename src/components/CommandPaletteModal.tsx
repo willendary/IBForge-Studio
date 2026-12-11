@@ -20,11 +20,13 @@ import {
   FileCode2,
   Plus,
   RefreshCw,
+  Settings,
 } from 'lucide-react';
 import { FirebirdDatabase } from '../engine/types';
 import { ObjectCategory } from './DatabaseExplorer';
 import { IdeToolAction } from './MenuBar';
 import { quoteSqlIdentifier } from '../engine/databaseProfile';
+import { AccessibleDialog } from './AccessibleDialog';
 
 interface CommandPaletteModalProps {
   databases: FirebirdDatabase[];
@@ -158,6 +160,15 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         searchKey: 'novidades changelog versao o que ha de novo',
         icon: <Sparkles className="w-4 h-4 text-orange-500" />,
         run: () => onAction('whats-new'),
+      },
+      {
+        id: 'cmd-system-preferences',
+        group: 'Ações',
+        label: 'Preferências e Inicialização',
+        detail: 'Configurar conexão automática no último banco ao abrir o sistema',
+        searchKey: 'preferencias configuracoes inicializacao conectar automaticamente ultimo banco startup',
+        icon: <Settings className="w-4 h-4 text-blue-600 dark:text-blue-400" />,
+        run: () => onAction('system-preferences'),
       },
       {
         id: 'cmd-check-updates',
@@ -393,16 +404,15 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Paleta de Comandos"
-      onClick={onClose}
-      onKeyDown={handleKeyDown}
-      className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-[2px] flex items-start justify-center pt-[10vh] px-4"
+    <AccessibleDialog
+      ariaLabel="Paleta de Comandos"
+      onClose={onClose}
+      closeOnBackdropClick
+      overlayClassName="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-[2px] flex items-start justify-center pt-[10vh] px-4"
     >
       <div
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={handleKeyDown}
         className="w-full max-w-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[70vh]"
       >
         {/* Search Input */}
@@ -474,6 +484,6 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
           <span className="font-mono">{filtered.length} resultados</span>
         </div>
       </div>
-    </div>
+    </AccessibleDialog>
   );
 };
