@@ -128,6 +128,12 @@ export function generateViewDDL(view: ViewDef): string {
   return lines.join('\n');
 }
 
+function normalizeBodySource(body: string | undefined): string {
+  return String(body || '')
+    .trim()
+    .replace(/^AS\b\s*/i, '');
+}
+
 export function generateProcedureDDL(proc: ProcedureDef, omitSetTerm = false): string {
   const inParams = proc.params.filter((p) => p.direction === 'IN');
   const outParams = proc.params.filter((p) => p.direction === 'OUT');
@@ -141,7 +147,7 @@ export function generateProcedureDDL(proc: ProcedureDef, omitSetTerm = false): s
   if (outParams.length > 0) {
     header += `\nRETURNS (\n${outParams.map((p) => `  ${p.name} ${p.dataType}`).join(',\n')}\n)`;
   }
-  const core = `${header}\nAS\n${proc.body.trim()}^`;
+  const core = `${header}\nAS\n${normalizeBodySource(proc.body)}^`;
   if (omitSetTerm) return core;
   return `SET TERM ^ ;\n\n${core}\n\nSET TERM ; ^`;
 }
@@ -153,7 +159,7 @@ export function generateTriggerDDL(trg: TriggerDef, omitSetTerm = false): string
     trg.timing === 'ON'
       ? `ON ${trg.events.join(' OR ')}`
       : `${trg.timing} ${trg.events.join(' OR ')}`;
-  const core = `CREATE OR ALTER TRIGGER ${trg.name}${target}\n${state} ${timingSpec} POSITION ${trg.position}\nAS\n${trg.body.trim()}^`;
+  const core = `CREATE OR ALTER TRIGGER ${trg.name}${target}\n${state} ${timingSpec} POSITION ${trg.position}\nAS\n${normalizeBodySource(trg.body)}^`;
   if (omitSetTerm) return core;
   return `SET TERM ^ ;\n\n${core}\n\nSET TERM ; ^`;
 }
@@ -164,7 +170,7 @@ export function generateFunctionDDL(fn: FunctionDef): string {
     return `DECLARE EXTERNAL FUNCTION ${fn.name}\n  ${paramTypes}\nRETURNS ${fn.returnType}\nENTRY_POINT '${fn.entryPoint || fn.name}' MODULE_NAME '${fn.moduleName || 'ib_udf'}';`;
   }
   const params = fn.params.map((p) => `  ${p.name} ${p.dataType}`).join(',\n');
-  return `SET TERM ^ ;\n\nCREATE OR ALTER FUNCTION ${fn.name} (\n${params}\n)\nRETURNS ${fn.returnType}\nAS\n${(fn.body || 'BEGIN\n  RETURN NULL;\nEND').trim()}^\n\nSET TERM ; ^`;
+  return `SET TERM ^ ;\n\nCREATE OR ALTER FUNCTION ${fn.name} (\n${params}\n)\nRETURNS ${fn.returnType}\nAS\n${normalizeBodySource(fn.body || 'BEGIN\n  RETURN NULL;\nEND')}^\n\nSET TERM ; ^`;
 }
 
 export function generatePackageDDL(pkg: PackageDef): string {
