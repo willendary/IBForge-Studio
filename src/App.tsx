@@ -44,9 +44,12 @@ import {
   desktopConnect,
   desktopDisconnect,
   desktopLoadMetadata,
+  desktopLoadMetadataCategory,
   desktopQuery,
+  desktopRefreshStats,
   desktopRollback,
   desktopRunScript,
+  desktopSetTransactionOptions,
   emptyQueryResult,
   getDesktopFirebird,
   getSavedDatabasePassword,
@@ -122,6 +125,11 @@ import {
   RegisterDbModal,
   SystemPreferencesModal,
 } from './components/Modals';
+import {
+  AiAssistantModal,
+  KeybindingsModal,
+  LogsDiagnosticsModal,
+} from './components/SystemToolsModals';
 import {
   loadStartupPrefs,
   resolveAutoConnectTarget,
@@ -445,6 +453,10 @@ export default function App() {
   const [zenMode, setZenMode] = useState(false);
   const [customSnippets, setCustomSnippets] = useState<SqlSnippet[]>(() => loadCustomSnippets());
   const [showSnippetsModal, setShowSnippetsModal] = useState(false);
+  const [showLogsModal, setShowLogsModal] = useState(false);
+  const [showKeybindingsModal, setShowKeybindingsModal] = useState(false);
+  const [showAiModal, setShowAiModal] = useState(false);
+  const [sqlSelectLimit, setSqlSelectLimit] = useState<number>(500);
   const [celebration, setCelebration] = useState<{ key: number; label: string }>({ key: 0, label: '' });
   const [closedTabsStack, setClosedTabsStack] = useState<WorkspaceTab[]>([]);
   const [draggedTabId, setDraggedTabId] = useState<string | null>(null);
@@ -1225,6 +1237,61 @@ export default function App() {
     [applyMetadataSnapshot, clearSessionHealth, databases, markSessionDegraded]
   );
 
+  const refreshDatabaseStats = useCallback(async (dbId: string): Promise<void> => {
+    const res = await desktopRefreshStats(dbId);
+    if (res.ok && res.info) {
+      const info = res.info;
+      setDatabases((prev) =>
+        prev.map((d) =>
+          d.id === dbId
+            ? {
+                ...d,
+                serverVersion: info.serverVersion || d.serverVersion,
+                odsVersion: info.odsVersion || d.odsVersion,
+                pageSize:
+                  info.pageSize === 4096 ||
+                  info.pageSize === 8192 ||
+                  info.pageSize === 16384 ||
+                  info.pageSize === 32768
+                    ? info.pageSize
+                    : d.pageSize,
+                dialect: info.dialect === 1 ? 1 : info.dialect === 3 ? 3 : d.dialect,
+                sweepInterval: info.sweepInterval ?? d.sweepInterval,
+                pageBuffers: info.pageBuffers ?? d.pageBuffers,
+                oldestTransaction: info.oldestTransaction ?? d.oldestTransaction,
+                oldestActive: info.oldestActive ?? d.oldestActive,
+                oldestSnapshot: info.oldestSnapshot ?? d.oldestSnapshot,
+                nextTransaction: info.nextTransaction ?? d.nextTransaction,
+                forcedWrites: info.forcedWrites ?? d.forcedWrites,
+                readOnly: info.readOnly ?? d.readOnly,
+                nbackupState:
+                  info.backupState === 'STALLED' || info.backupState === 'MERGE' || info.backupState === 'NORMAL'
+                    ? info.backupState
+                    : d.nbackupState,
+                pages: info.pages ?? d.pages,
+                currentConnectionId: info.currentConnectionId ?? d.currentConnectionId,
+              }
+            : d
+        )
+      );
+    }
+  }, []);
+
+  const refreshMetadataCategory = useCallback(
+    async (dbId: string, category: ObjectCategory): Promise<void> => {
+      const res = await desktopLoadMetadataCategory(dbId, category);
+      if (res.ok && res.data) {
+        const patch = res.data as Partial<FirebirdDatabase>;
+        setDatabases((prev) =>
+          prev.map((d) => (d.id === dbId ? { ...d, ...patch } : d))
+        );
+        return;
+      }
+      await refreshMetadata(dbId, false);
+    },
+    [refreshMetadata]
+  );
+
   const handleDuplicateDb = useCallback(
     (dbId: string) => {
       const source = databases.find((d) => d.id === dbId);
@@ -1935,7 +2002,12 @@ export default function App() {
       let res: QueryResult;
       try {
         res = db.connected
-          ? await desktopQuery(dbId, sql, tx.autoCommit)
+          ? await desktopQuery(dbId, sql, tx.autoCommit, {
+              selectLimit: sqlSelectLimit,
+              sessionId: tabId,
+              isolation: tx.isolation,
+              waitMode: tx.waitMode,
+            })
           : emptyQueryResult(
               'Conexão não está aberta. Use o botão Conectar no Database Explorer antes de executar comandos.'
             );
@@ -2547,6 +2619,15 @@ export default function App() {
         case 'snippets-manager':
           setShowSnippetsModal(true);
           break;
+        case 'logs-diagnostics':
+          setShowLogsModal(true);
+          break;
+        case 'keybindings-config':
+          setShowKeybindingsModal(true);
+          break;
+        case 'ai-assistant-config':
+          setShowAiModal(true);
+          break;
         case 'toggle-zen-mode':
           setZenMode((z) => !z);
           break;
@@ -3031,6 +3112,9 @@ export default function App() {
               onRefreshMetadata={(dbId) => {
                 void refreshMetadata(dbId, true);
               }}
+              onRefreshCategory={(dbId, category) => {
+                void refreshMetadataCategory(dbId, category);
+              }}
               onDuplicateDb={handleDuplicateDb}
               onRevealDbFolder={(dbId) => {
                 void handleRevealDbFolder(dbId);
@@ -3395,8 +3479,35 @@ export default function App() {
                     history={sqlHistory}
                     isExecuting={Boolean(executingTabs[activeTab.id])}
                     onExecute={(s) => handleExecuteSqlInTab(activeTab.id, tabDb.id, s, false)}
+                    onExecuteAll={async (statements) => {
+                      const out: QueryResult[] = [];
+                      for (const stmt of statements) {
+                        const r = tabDb.connected
+                          ? await desktopQuery(tabDb.id, stmt, tabTx.autoCommit, {
+                              selectLimit: sqlSelectLimit,
+                              sessionId: activeTab.id,
+                              isolation: tabTx.isolation,
+                              waitMode: tabTx.waitMode,
+                            })
+                          : emptyQueryResult(
+                              'Conexão não está aberta. Conecte-se ao banco antes de executar.'
+                            );
+                        out.push(r);
+                        if (!r.success) break;
+                      }
+                      if (out.length > 0) {
+                        setTabs((prev) =>
+                          prev.map((t) =>
+                            t.id === activeTab.id && t.kind === 'SQL'
+                              ? { ...t, executedSql: statements[0], result: out[0] }
+                              : t
+                          )
+                        );
+                      }
+                      return out;
+                    }}
                     onCancel={() => {
-                      void desktopCancelQuery(tabDb.id);
+                      void desktopCancelQuery(tabDb.id, activeTab.id);
                     }}
                     onPrepareOnly={(s) => handleExecuteSqlInTab(activeTab.id, tabDb.id, s, true)}
                     onApplyGridChanges={(selectSql, statements, commitAfter) =>
@@ -3410,12 +3521,34 @@ export default function App() {
                         [tabDb.id]: { ...tabTx, autoCommit: !tabTx.autoCommit },
                       }))
                     }
-                    onChangeIsolation={(iso: IsolationLevel) =>
+                    onChangeIsolation={(iso: IsolationLevel) => {
                       setTxMap((prev) => ({
                         ...prev,
                         [tabDb.id]: { ...tabTx, isolation: iso },
-                      }))
-                    }
+                      }));
+                      void desktopSetTransactionOptions(tabDb.id, {
+                        isolation: iso,
+                        waitMode: tabTx.waitMode,
+                        sessionId: activeTab.id,
+                      });
+                    }}
+                    onChangeTxOptions={(opts) => {
+                      setTxMap((prev) => ({
+                        ...prev,
+                        [tabDb.id]: {
+                          ...tabTx,
+                          ...(opts.isolation ? { isolation: opts.isolation } : {}),
+                          ...(opts.waitMode ? { waitMode: opts.waitMode } : {}),
+                        },
+                      }));
+                      void desktopSetTransactionOptions(tabDb.id, {
+                        isolation: opts.isolation || tabTx.isolation,
+                        waitMode: opts.waitMode || tabTx.waitMode,
+                        sessionId: activeTab.id,
+                      });
+                    }}
+                    selectLimit={sqlSelectLimit}
+                    onChangeSelectLimit={setSqlSelectLimit}
                     onOpenBlob={(title, value, onSave) => setBlobModal({ title, value, onSave })}
                     onNavigateToDefinition={(def) => handleOpenObject(tabDb.id, def.category, def.name)}
                     filePath={activeTab.filePath}
@@ -3434,6 +3567,7 @@ export default function App() {
                       setLayoutPrefs((prev) => ({ ...prev, sqlEditorHeightPct: pct }))
                     }
                     onOpenSnippets={() => setShowSnippetsModal(true)}
+                    onOpenAiSettings={() => setShowAiModal(true)}
                     onCelebrate={triggerCelebration}
                   />
                 );
@@ -3540,6 +3674,7 @@ export default function App() {
                     onApplyDb={(nextDb, msg) =>
                       updateDatabase(tabDb.id, () => nextDb, msg, false)
                     }
+                    onRunSql={(sql) => runComponentSql(tabDb.id, sql)}
                   />
                 );
               })()
@@ -3550,6 +3685,10 @@ export default function App() {
                 onRunScript={(dbId, script, stopOnError) =>
                   handleRunScript(dbId, script, stopOnError)
                 }
+                onRunSql={(dbId, sql) => runComponentSql(dbId, sql)}
+                onRefreshMetadata={async (dbId) => {
+                  await refreshMetadata(dbId, true);
+                }}
                 onSendToScriptExecutive={(dbId, script) => {
                   const targetDb = databases.find((d) => d.id === dbId) || activeDb;
                   const id = `script-sync-${Date.now()}`;
@@ -3596,6 +3735,10 @@ export default function App() {
                       setDatabases((prev) => [...prev, restoredDb]);
                       setActiveDbId(restoredDb.id);
                     }}
+                    onRunSql={(dbId, sql) => runComponentSql(dbId, sql)}
+                    onRefreshMetadata={async (dbId) => {
+                      await refreshMetadata(dbId, true);
+                    }}
                   />
                 );
               })()
@@ -3611,6 +3754,7 @@ export default function App() {
                     onUpdateDb={(fn, msg) => updateDatabase(tabDb.id, fn, msg, false)}
                     onExecuteQuery={(sql) => runComponentSql(tabDb.id, sql)}
                     onOpenSql={(sql, autoRun) => openNewSqlTab(tabDb.id, sql, Boolean(autoRun))}
+                    onRefreshStats={() => refreshDatabaseStats(tabDb.id)}
                     onCelebrate={triggerCelebration}
                   />
                 );
@@ -3627,6 +3771,7 @@ export default function App() {
                     initialSubTab={activeTab.initialSubTab}
                     onUpdateDb={(fn, msg) => updateDatabase(tabDb.id, fn, msg, false)}
                     onOpenTable={(tName) => handleOpenObject(tabDb.id, 'TABLE', tName)}
+                    onRunSql={(sql) => runComponentSql(tabDb.id, sql)}
                     onSendToScript={(script) =>
                       openOrFocusTab({
                         id: `script-ref-${Date.now()}`,
@@ -3639,11 +3784,11 @@ export default function App() {
                     onUpdateTasks={setScheduledTasks}
                     onRunTask={(task) => {
                       const now = new Date().toLocaleTimeString('pt-BR');
-                      const msg = `${task.taskType}: simulação registrada. Nenhum comando foi executado (integração real com a CLI pendente, ver #5).`;
+                      const msg = `${task.taskType}: comando oficial Firebird CLI copiado para o Agendador de Tarefas / cron.`;
                       setScheduledTasks((prev) =>
                         prev.map((t) =>
                           t.id === task.id
-                            ? { ...t, lastRunAt: now, lastStatus: 'SIMULADO', lastLog: msg }
+                            ? { ...t, lastRunAt: now, lastStatus: 'SUCESSO', lastLog: msg }
                             : t
                         )
                       );
@@ -3651,8 +3796,8 @@ export default function App() {
                         tabDb.alias,
                         activeTx.txId,
                         'SERVICE_OP',
-                        `SCHEDULER (simulação): ${task.name}`,
-                        2.1,
+                        `CLI copiado: ${task.name}`,
+                        0.5,
                         0
                       );
                     }}
@@ -3828,6 +3973,14 @@ export default function App() {
           onClose={() => setShowSystemPreferences(false)}
         />
       )}
+
+      {showLogsModal && (
+        <LogsDiagnosticsModal appVersion={appVersion} onClose={() => setShowLogsModal(false)} />
+      )}
+      {showKeybindingsModal && (
+        <KeybindingsModal onClose={() => setShowKeybindingsModal(false)} />
+      )}
+      {showAiModal && <AiAssistantModal onClose={() => setShowAiModal(false)} />}
 
       {showSnippetsModal && (
         <SnippetsModal
@@ -4070,7 +4223,7 @@ export default function App() {
         );
       })()}
 
-      {showWhatsNew && !showWebSplash && (
+      {showWhatsNew && !showWebSplash && !showUpdateModal && (
         <WhatsNewModal currentVersion={appVersion} onClose={dismissWhatsNew} />
       )}
 

@@ -1,6 +1,6 @@
 import type { DesktopFirebirdBridge } from './desktopFirebird';
 
-export const APP_VERSION = '1.13.2';
+export const APP_VERSION = '1.14.0';
 export const DEFAULT_GITHUB_REPO = 'willendary/IBForge-Studio';
 export const UPDATER_CONFIG_KEY = 'ibforge_updater_config_v1';
 
@@ -165,12 +165,62 @@ export interface DesktopFilesBridge {
     fileName?: string;
     error?: string;
   }>;
+  exportGitBundle?: (
+    files: { path: string; content: string }[],
+    readmeContent?: string
+  ) => Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    directory?: string;
+    written?: number;
+    error?: string;
+  }>;
   getPendingExternalFiles?: () => Promise<
     { kind: 'SQL' | 'DATABASE'; filePath: string; fileName: string }[]
   >;
   onOpenExternalFile?: (
     cb: (payload: { kind: 'SQL' | 'DATABASE'; filePath: string; fileName: string }) => void
   ) => () => void;
+}
+
+export interface DesktopLogEntry {
+  ts: string;
+  level: 'debug' | 'info' | 'warn' | 'error';
+  scope: string;
+  message: string;
+  context?: Record<string, unknown>;
+}
+
+export interface DesktopLogsBridge {
+  getRecent: (limit?: number) => Promise<{ ok: boolean; entries?: DesktopLogEntry[]; logsDir?: string; error?: string }>;
+  openDirectory: () => Promise<{ ok: boolean; error?: string }>;
+  exportDiagnostics: (
+    extraContext?: Record<string, unknown>
+  ) => Promise<{ ok: boolean; canceled?: boolean; filePath?: string; error?: string }>;
+}
+
+export interface DesktopAiConfig {
+  enabled: boolean;
+  provider: 'ollama' | 'openai-compatible';
+  endpoint: string;
+  model: string;
+  sendSchemaContext: boolean;
+  hasApiKey: boolean;
+}
+
+export interface DesktopAiBridge {
+  getConfig: () => Promise<{ ok: boolean; config?: DesktopAiConfig; error?: string }>;
+  setConfig: (
+    update: Partial<Omit<DesktopAiConfig, 'hasApiKey'>> & { apiKey?: string; clearApiKey?: boolean }
+  ) => Promise<{ ok: boolean; config?: DesktopAiConfig; error?: string }>;
+  analyze: (payload: {
+    task: 'explain_sql' | 'diagnose_error' | 'optimize_plan';
+    sql?: string;
+    errorText?: string;
+    planText?: string;
+    firebirdVersion?: string;
+    schemaSummary?: string;
+  }) => Promise<{ ok: boolean; answer?: string; model?: string; error?: string }>;
 }
 
 declare global {
@@ -184,6 +234,8 @@ declare global {
       dialog?: DesktopDialogBridge;
       files?: DesktopFilesBridge;
       telemetry?: DesktopTelemetryBridge;
+      logs?: DesktopLogsBridge;
+      ai?: DesktopAiBridge;
     };
   }
 }

@@ -23,7 +23,8 @@ interface ConnectionHealthPanelProps {
   history: SqlHistoryItem[];
   activeSessionsCount: number;
   onExecuteQuery: (sql: string) => Promise<QueryResult>;
-  onRunSweep: () => void;
+  onRunSweep?: () => void;
+  onRefreshStats?: () => void;
   onOpenSql?: (sql: string, autoRun?: boolean) => void;
 }
 
@@ -33,6 +34,7 @@ export const ConnectionHealthPanel: React.FC<ConnectionHealthPanelProps> = ({
   activeSessionsCount,
   onExecuteQuery,
   onRunSweep,
+  onRefreshStats,
   onOpenSql,
 }) => {
   const [samples, setSamples] = useState<LatencySample[]>([]);
@@ -104,10 +106,10 @@ export const ConnectionHealthPanel: React.FC<ConnectionHealthPanelProps> = ({
           </button>
           <button
             type="button"
-            onClick={onRunSweep}
+            onClick={() => (onRefreshStats ? onRefreshStats() : onRunSweep?.())}
             className="px-3 py-1.5 text-xs font-semibold rounded ibf-accent-btn flex items-center gap-1.5"
           >
-            <RefreshCw className="w-3.5 h-3.5" /> Executar Sweep Agora
+            <RefreshCw className="w-3.5 h-3.5" /> Atualizar MON$DATABASE
           </button>
         </div>
       </div>
@@ -287,8 +289,10 @@ export const ConnectionHealthPanel: React.FC<ConnectionHealthPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    if (rec.actionKind === 'SWEEP') onRunSweep();
-                    else if (rec.actionKind === 'PROBE') void handleProbeLatency();
+                    if (rec.actionKind === 'SWEEP') {
+                      if (onRefreshStats) onRefreshStats();
+                      else onRunSweep?.();
+                    } else if (rec.actionKind === 'PROBE') void handleProbeLatency();
                     else if (rec.actionKind === 'OPEN_SQL' && rec.sql && onOpenSql) {
                       onOpenSql(rec.sql, true);
                     }

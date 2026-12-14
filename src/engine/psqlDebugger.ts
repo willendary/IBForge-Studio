@@ -7,7 +7,7 @@ import {
   RowRecord,
   SqlValue,
 } from './types';
-import { evaluateCondition, evaluateExpression, executeSql } from './sqlEngine';
+import { evaluateCondition, evaluateExpression, evaluateOfflineSelect } from './psqlExprEval';
 
 export interface PsqlDebugOptions {
   /** Optional real Firebird query executor (used for read-only SELECT / FOR SELECT during debugging). */
@@ -810,19 +810,19 @@ function capCursorSql(sql: string, maxRows: number): string {
   return `${clean}\nROWS 1 TO ${maxRows}`;
 }
 
-function evalPsqlExpr(expr: string, vars: Record<string, SqlValue>, db: FirebirdDatabase): SqlValue {
+function evalPsqlExpr(expr: string, vars: Record<string, SqlValue>, _db: FirebirdDatabase): SqlValue {
   const cleaned = expr.trim().replace(/:([A-Za-z_][A-Za-z0-9_$]*)/g, '$1');
   try {
-    return evaluateExpression(cleaned, vars, db, vars);
+    return evaluateExpression(cleaned, vars);
   } catch {
     return null;
   }
 }
 
-function evalPsqlCond(cond: string, vars: Record<string, SqlValue>, db: FirebirdDatabase): boolean {
+function evalPsqlCond(cond: string, vars: Record<string, SqlValue>, _db: FirebirdDatabase): boolean {
   const cleaned = cond.trim().replace(/:([A-Za-z_][A-Za-z0-9_$]*)/g, '$1');
   try {
-    return evaluateCondition(cleaned, vars, db, vars);
+    return evaluateCondition(cleaned, vars);
   } catch {
     return false;
   }
@@ -846,7 +846,7 @@ async function evalPsqlCondAsync(
   if (!useLive) {
     const cleaned = cond.trim().replace(/:([A-Za-z_][A-Za-z0-9_$]*)/g, '$1');
     try {
-      return evaluateCondition(cleaned, vars, db, vars);
+      return evaluateCondition(cleaned, vars);
     } catch {
       // Fall through to live Firebird evaluation if available
     }
@@ -877,7 +877,7 @@ async function evalPsqlExprAsync(
   if (!useLive) {
     const cleaned = expr.trim().replace(/:([A-Za-z_][A-Za-z0-9_$]*)/g, '$1');
     try {
-      const localVal = evaluateExpression(cleaned, vars, db, vars);
+      const localVal = evaluateExpression(cleaned, vars);
       if (localVal !== undefined) return localVal;
     } catch {
       // Fall through to live Firebird evaluation if available
@@ -1043,7 +1043,7 @@ export async function createPsqlDebugSessionAsync(
       return { res, aliasKeys: aliased.aliasKeys };
     }
     const fallbackBound = bindPsqlVariablesInSql(rawSelectSql, vars, varTypes);
-    return { res: executeSql(db, fallbackBound), aliasKeys: null };
+    return { res: evaluateOfflineSelect(db, fallbackBound), aliasKeys: null };
   };
 
   pushFrame(
@@ -1240,19 +1240,12 @@ export async function createPsqlDebugSessionAsync(
 
       case 'DML': {
         const bound = bindPsqlVariablesInSql(node.raw, vars, varTypes);
-        if (!options.runQuery) {
-          const res = executeSql(db, bound);
-          if (!res.success) throw new Error(res.error);
-          if (res.mutatedDatabase) Object.assign(db, res.mutatedDatabase);
-          pushFrame(node.line, node.raw.slice(0, 84), `DML PSQL (simulado): ${res.message}`);
-        } else {
-          // Never mutate real Firebird tables during step-by-step debugging
-          pushFrame(
-            node.line,
-            node.raw.slice(0, 84),
-            `DML simulado com segurança (não grava no banco durante debug): ${bound.slice(0, 120)}`
-          );
-        }
+        // Never mutate real Firebird tables during step-by-step debugging
+        pushFrame(
+          node.line,
+          node.raw.slice(0, 84),
+          `DML ignorado com segurança durante depuração (somente leitura): ${bound.slice(0, 120)}`
+        );
         return;
       }
 
@@ -1391,7 +1384,7 @@ export function createPsqlDebugSession(
         return;
       }
       case 'FOR_SELECT': {
-        const res = executeSql(db, bindPsqlVariablesInSql(node.selectSql, vars, varTypes));
+        const res = evaluateOfflineSelect(db, bindPsqlVariablesInSql(node.selectSql, vars, varTypes));
         if (!res.success) throw new Error(res.error);
         for (let rIdx = 0; rIdx < res.rows.length; rIdx++) {
           if (exited) break;
@@ -1413,7 +1406,7 @@ export function createPsqlDebugSession(
         return;
       }
       case 'SELECT_INTO': {
-        const res = executeSql(db, bindPsqlVariablesInSql(node.selectSql, vars, varTypes));
+        const res = evaluateOfflineSelect(db, bindPsqlVariablesInSql(node.selectSql, vars, varTypes));
         if (!res.success) throw new Error(res.error);
         const firstRow = res.rows[0];
         node.intoVars.forEach((vn, idx) => {
@@ -1452,10 +1445,8 @@ export function createPsqlDebugSession(
         pushFrame(node.line, node.raw.slice(0, 84), `Variável ${node.target} = ${vars[node.target]}`);
         return;
       case 'DML': {
-        const res = executeSql(db, bindPsqlVariablesInSql(node.raw, vars, varTypes));
-        if (!res.success) throw new Error(res.error);
-        if (res.mutatedDatabase) Object.assign(db, res.mutatedDatabase);
-        pushFrame(node.line, node.raw.slice(0, 84), `DML PSQL (simulado no depurador): ${res.message}`);
+        const bound = bindPsqlVariablesInSql(node.raw, vars, varTypes);
+        pushFrame(node.line, node.raw.slice(0, 84), `DML ignorado com segurança durante depuração: ${bound.slice(0, 120)}`);
         return;
       }
       case 'STMT':

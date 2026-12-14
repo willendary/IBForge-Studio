@@ -167,23 +167,38 @@ export function splitSqlStatementsWithRanges(source: string): SqlStatementRange[
       continue;
     }
 
-    // SET TERM <newTerm> <oldTerm> at top level
+    // SET TERM <newTerm> <oldTerm> or glued SET TERM <newTerm><oldTerm> at top level
     if (beginDepth === 0 && caseDepth === 0 && (ch === 'S' || ch === 's')) {
       const prevCh = i > 0 ? source[i - 1] : ' ';
       if (!/[A-Za-z0-9_$]/.test(prevCh)) {
         const rest = source.slice(i);
-        const setTermMatch = rest.match(/^SET\s+TERM\s+(\S+)\s*(\S+)?/i);
+        const setTermMatch = rest.match(/^SET\s+TERM\s+(\S+)(?:[ \t]+(\S+))?/i);
         if (setTermMatch) {
           pushRange(stmtStart, i, i);
-          const newTerm = setTermMatch[1];
-          const rawLineEnd = rest.indexOf('\n');
-          const consumeLen =
-            setTermMatch[2] === terminator
-              ? setTermMatch[0].length
-              : rawLineEnd >= 0
-                ? rawLineEnd + 1
-                : setTermMatch[0].length;
-          terminator = newTerm;
+          let newTerm = setTermMatch[1];
+          const secondToken = setTermMatch[2];
+          let consumeLen = setTermMatch[0].length;
+
+          if (secondToken === terminator) {
+            // Standard form: SET TERM ^ ; or SET TERM ; ^
+            consumeLen = setTermMatch[0].length;
+          } else if (!secondToken && newTerm.length > terminator.length && newTerm.endsWith(terminator)) {
+            // Glued form: SET TERM ^; (current terminator=';') or SET TERM ;^ (current terminator='^')
+            newTerm = newTerm.slice(0, newTerm.length - terminator.length);
+            consumeLen = setTermMatch[0].length;
+          } else if (secondToken && secondToken.startsWith(terminator)) {
+            // e.g. SET TERM ^ ;--comment
+            const afterFirst = rest.indexOf(secondToken, setTermMatch[1].length + 4);
+            consumeLen = afterFirst >= 0 ? afterFirst + terminator.length : setTermMatch[0].length;
+          } else {
+            // Fallback: consume up to end of line
+            const rawLineEnd = rest.indexOf('\n');
+            consumeLen = rawLineEnd >= 0 ? rawLineEnd + 1 : setTermMatch[0].length;
+          }
+
+          if (newTerm) {
+            terminator = newTerm;
+          }
           i += consumeLen;
           stmtStart = i;
           continue;

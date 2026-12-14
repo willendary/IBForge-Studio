@@ -1,11 +1,11 @@
-import { FirebirdDatabase, IbeBlockOutput, SqlValue } from './types';
-import { evaluateExpression, executeSql, stripSqlComments } from './sqlEngine';
+import { FirebirdDatabase, IbeBlockOutput, QueryResult, SqlValue } from './types';
+import { evaluateExpression, evaluateOfflineSelect, stripSqlComments } from './psqlExprEval';
 
 export const IBEBLOCK_TEMPLATES: { id: string; name: string; description: string; code: string }[] = [
   {
     id: 'export-csv',
     name: 'Exportar Clientes Ativos para CSV',
-    description: 'Percorre SELECT via FOR EXECUTE STATEMENT e salva arquivo CSV com ibec_SaveToFile.',
+    description: 'Percorre SELECT via FOR SELECT e salva arquivo CSV com ibec_SaveToFile.',
     code: `EXECUTE IBEBLOCK
 AS
   DECLARE VARIABLE V_ID INTEGER;
@@ -38,7 +38,7 @@ END`,
   {
     id: 'recompute-stats',
     name: 'Recalcular Seletividade de Índices (SET STATISTICS)',
-    description: 'Varre RDB$INDICES e registra plano de manutenção de seletividade.',
+    description: 'Varre RDB$INDICES e executa SET STATISTICS INDEX no banco Firebird conectado.',
     code: `EXECUTE IBEBLOCK
 AS
   DECLARE VARIABLE V_IDX VARCHAR(64);
@@ -48,8 +48,9 @@ BEGIN
   V_TOTAL = 0;
   ibec_Progress('Consultando RDB$INDICES para otimização...');
 
-  FOR SELECT RDB$INDEX_NAME, RDB$RELATION_NAME
+  FOR SELECT TRIM(RDB$INDEX_NAME), TRIM(RDB$RELATION_NAME)
         FROM RDB$INDICES
+       WHERE COALESCE(RDB$SYSTEM_FLAG, 0) = 0
         INTO :V_IDX, :V_TAB
   DO
   BEGIN
@@ -63,7 +64,7 @@ END`,
   {
     id: 'audit-summary',
     name: 'Relatório Consolidado de Faturamento',
-    description: 'Calcula totais de vendas via SQL e gera arquivo TXT resumido.',
+    description: 'Calcula totais de vendas via SQL real e gera arquivo TXT resumido.',
     code: `EXECUTE IBEBLOCK
 AS
   DECLARE VARIABLE V_VENDEDOR VARCHAR(60);
@@ -93,14 +94,19 @@ function nowTime(): string {
   return new Date().toTimeString().slice(0, 8);
 }
 
-/** Execute an IBExpert IBEBlock automation script against the active database */
-export function runIbeBlock(dbInput: FirebirdDatabase, rawCode: string): IbeBlockOutput {
+/**
+ * Execute an IBEBlock automation script asynchronously against a live Firebird connection
+ * (when `runQuery` is provided) or read-only local metadata snapshot when offline (#67).
+ */
+export async function runIbeBlockAsync(
+  dbInput: FirebirdDatabase,
+  rawCode: string,
+  runQuery?: (sql: string) => Promise<QueryResult>
+): Promise<IbeBlockOutput> {
   const t0 = performance.now();
   const logs: IbeBlockOutput['logs'] = [];
   const exportedFiles: IbeBlockOutput['exportedFiles'] = [];
   const variables: Record<string, SqlValue> = {};
-  let currentDb: FirebirdDatabase = JSON.parse(JSON.stringify(dbInput));
-  let mutated = false;
 
   const log = (level: 'INFO' | 'PROGRESS' | 'OUTPUT' | 'ERROR', text: string) => {
     logs.push({ time: nowTime(), level, text });
@@ -112,8 +118,7 @@ export function runIbeBlock(dbInput: FirebirdDatabase, rawCode: string): IbeBloc
       throw new Error('Bloco inválido: todo script IBEBlock deve iniciar com "EXECUTE IBEBLOCK".');
     }
 
-    // Parse DECLARE VARIABLE declarations
-    const declMatches = code.matchAll(/DECLARE\s+VARIABLE\s+([A-Z0-9_$]+)/gi);
+    const declMatches = code.matchAll(/DECLARE\s+(?:VARIABLE\s+)?([A-Z0-9_$]+)/gi);
     for (const m of declMatches) {
       variables[m[1].toUpperCase()] = null;
     }
@@ -125,10 +130,14 @@ export function runIbeBlock(dbInput: FirebirdDatabase, rawCode: string): IbeBloc
     }
 
     const body = code.slice(beginIdx + 5, endIdx).trim();
-    log('INFO', `Conectado ao contexto ${currentDb.alias} (${currentDb.username})`);
+    log(
+      'INFO',
+      runQuery
+        ? `Conectado ao Firebird real: ${dbInput.alias} (${dbInput.username})`
+        : `Modo offline (somente leitura de snapshot local): ${dbInput.alias}`
+    );
 
-    const execStatementBlock = (blockText: string) => {
-      // Split sequentially, handling FOR SELECT ... INTO ... DO BEGIN ... END blocks
+    const execStatementBlock = async (blockText: string): Promise<void> => {
       let remaining = blockText.trim();
       while (remaining.length > 0) {
         const forMatch = remaining.match(
@@ -140,94 +149,89 @@ export function runIbeBlock(dbInput: FirebirdDatabase, rawCode: string): IbeBloc
             .split(',')
             .map((v) => v.trim().replace(/^:/, '').toUpperCase());
           const loopBody = forMatch[3].trim();
-          const qRes = executeSql(currentDb, selectSql);
+          const qRes = runQuery ? await runQuery(selectSql) : evaluateOfflineSelect(dbInput, selectSql);
           if (!qRes.success) throw new Error(qRes.error || 'Erro no FOR SELECT do IBEBlock');
           for (const row of qRes.rows) {
             const vals = Object.values(row);
             intoVars.forEach((vn, idx) => {
               variables[vn] = vals[idx] ?? null;
             });
-            execStatementBlock(loopBody);
+            await execStatementBlock(loopBody);
           }
           remaining = remaining.slice(forMatch[0].length).trim();
           continue;
         }
 
-        // Single statement ending in ;
         const semiIdx = findStatementSemicolon(remaining);
         const stmt = (semiIdx >= 0 ? remaining.slice(0, semiIdx) : remaining).trim();
         remaining = semiIdx >= 0 ? remaining.slice(semiIdx + 1).trim() : '';
         if (!stmt) continue;
 
-        // ibec_Progress(expr)
         const progMatch = stmt.match(/^ibec_Progress\s*\(([\s\S]+)\)$/i);
         if (progMatch) {
-          const val = evalIbeExpr(progMatch[1], variables, currentDb);
+          const val = evalIbeExpr(progMatch[1], variables);
           log('PROGRESS', String(val ?? ''));
           continue;
         }
 
-        // ibec_ShowMessage(expr)
         const msgMatch = stmt.match(/^ibec_ShowMessage\s*\(([\s\S]+)\)$/i);
         if (msgMatch) {
-          const val = evalIbeExpr(msgMatch[1], variables, currentDb);
+          const val = evalIbeExpr(msgMatch[1], variables);
           log('OUTPUT', String(val ?? ''));
           continue;
         }
 
-        // ibec_SaveToFile(filename, content)
         const saveMatch = stmt.match(/^ibec_SaveToFile\s*\(([^,]+),\s*([\s\S]+)\)$/i);
         if (saveMatch) {
-          const fname = String(evalIbeExpr(saveMatch[1], variables, currentDb) ?? 'output.txt');
-          const content = String(evalIbeExpr(saveMatch[2], variables, currentDb) ?? '').replace(/\\n/g, '\n');
+          const fname = String(evalIbeExpr(saveMatch[1], variables) ?? 'output.txt');
+          const content = String(evalIbeExpr(saveMatch[2], variables) ?? '').replace(/\\n/g, '\n');
           const mimeType = fname.endsWith('.csv') ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8';
           exportedFiles.push({ filename: fname, content, mimeType });
           log('INFO', `Arquivo gerado: ${fname} (${content.length} bytes)`);
           continue;
         }
 
-        // EXECUTE STATEMENT '...'
         const execStmtMatch = stmt.match(/^EXECUTE\s+STATEMENT\s+([\s\S]+)$/i);
         if (execStmtMatch) {
-          const dynSql = String(evalIbeExpr(execStmtMatch[1], variables, currentDb) ?? '');
-          const r = executeSql(currentDb, dynSql);
-          if (!r.success) throw new Error(r.error);
-          if (r.mutatedDatabase) {
-            currentDb = r.mutatedDatabase;
-            mutated = true;
+          const dynSql = String(evalIbeExpr(execStmtMatch[1], variables) ?? '');
+          if (!runQuery) {
+            throw new Error(
+              'EXECUTE STATEMENT exige conexão ativa com um banco Firebird real.'
+            );
           }
+          const r = await runQuery(dynSql);
+          if (!r.success) throw new Error(r.error || 'Erro em EXECUTE STATEMENT.');
           log('INFO', `EXECUTE STATEMENT: ${r.message}`);
           continue;
         }
 
-        // Direct DML inside block
-        if (/^(INSERT|UPDATE|DELETE)\b/i.test(stmt)) {
+        if (/^(INSERT|UPDATE|DELETE|MERGE|ALTER|CREATE|DROP|SET\s+STATISTICS)\b/i.test(stmt)) {
+          if (!runQuery) {
+            throw new Error(
+              'Instruções DML/DDL no IBEBlock exigem conexão ativa com um banco Firebird real.'
+            );
+          }
           const resolved = stmt.replace(/:([A-Z0-9_$]+)/gi, (_, vn: string) => {
             const v = variables[vn.toUpperCase()];
             if (v === null || v === undefined) return 'NULL';
             return typeof v === 'number' ? String(v) : `'${String(v).replace(/'/g, "''")}'`;
           });
-          const r = executeSql(currentDb, resolved);
-          if (!r.success) throw new Error(r.error);
-          if (r.mutatedDatabase) {
-            currentDb = r.mutatedDatabase;
-            mutated = true;
-          }
+          const r = await runQuery(resolved);
+          if (!r.success) throw new Error(r.error || 'Erro ao executar instrução SQL no IBEBlock.');
           log('INFO', r.message);
           continue;
         }
 
-        // Assignment: VAR = EXPR
         const assignMatch = stmt.match(/^([A-Z0-9_$]+)\s*=\s*([\s\S]+)$/i);
         if (assignMatch) {
           const varName = assignMatch[1].toUpperCase();
-          variables[varName] = evalIbeExpr(assignMatch[2], variables, currentDb);
+          variables[varName] = evalIbeExpr(assignMatch[2], variables);
           continue;
         }
       }
     };
 
-    execStatementBlock(body);
+    await execStatementBlock(body);
     log('INFO', 'IBEBlock finalizado sem erros.');
 
     return {
@@ -236,7 +240,6 @@ export function runIbeBlock(dbInput: FirebirdDatabase, rawCode: string): IbeBloc
       exportedFiles,
       variables,
       durationMs: Number(Math.max(1, performance.now() - t0).toFixed(2)),
-      mutatedDatabase: mutated ? currentDb : undefined,
     };
   } catch (err) {
     log('ERROR', err instanceof Error ? err.message : String(err));
@@ -250,8 +253,113 @@ export function runIbeBlock(dbInput: FirebirdDatabase, rawCode: string): IbeBloc
   }
 }
 
-function evalIbeExpr(expr: string, vars: Record<string, SqlValue>, db: FirebirdDatabase): SqlValue {
-  const val = evaluateExpression(expr, vars, db, vars);
+/** Synchronous offline IBEBlock runner (read-only over local metadata snapshot; decoupled from sqlEngine.ts). */
+export function runIbeBlock(dbInput: FirebirdDatabase, rawCode: string): IbeBlockOutput {
+  const t0 = performance.now();
+  const logs: IbeBlockOutput['logs'] = [];
+  const exportedFiles: IbeBlockOutput['exportedFiles'] = [];
+  const variables: Record<string, SqlValue> = {};
+
+  const log = (level: 'INFO' | 'PROGRESS' | 'OUTPUT' | 'ERROR', text: string) => {
+    logs.push({ time: nowTime(), level, text });
+  };
+
+  try {
+    const code = stripSqlComments(rawCode);
+    if (!/EXECUTE\s+IBEBLOCK/i.test(code)) {
+      throw new Error('Bloco inválido: todo script IBEBlock deve iniciar com "EXECUTE IBEBLOCK".');
+    }
+    const declMatches = code.matchAll(/DECLARE\s+(?:VARIABLE\s+)?([A-Z0-9_$]+)/gi);
+    for (const m of declMatches) variables[m[1].toUpperCase()] = null;
+
+    const beginIdx = code.search(/\bBEGIN\b/i);
+    const endIdx = code.toUpperCase().lastIndexOf('END');
+    if (beginIdx === -1 || endIdx <= beginIdx) {
+      throw new Error('Bloco BEGIN ... END não encontrado no IBEBlock.');
+    }
+
+    const body = code.slice(beginIdx + 5, endIdx).trim();
+    log('INFO', `Contexto offline: ${dbInput.alias} (${dbInput.username})`);
+
+    const execSync = (blockText: string) => {
+      let remaining = blockText.trim();
+      while (remaining.length > 0) {
+        const forMatch = remaining.match(
+          /^FOR\s+(SELECT[\s\S]+?)\s+INTO\s+([\s\S]+?)\s+DO\s+BEGIN([\s\S]+?)END\s*;?/i
+        );
+        if (forMatch) {
+          const qRes = evaluateOfflineSelect(dbInput, forMatch[1].trim());
+          if (!qRes.success) throw new Error(qRes.error || 'Erro no FOR SELECT do IBEBlock');
+          const intoVars = forMatch[2]
+            .split(',')
+            .map((v) => v.trim().replace(/^:/, '').toUpperCase());
+          for (const row of qRes.rows) {
+            const vals = Object.values(row);
+            intoVars.forEach((vn, idx) => {
+              variables[vn] = vals[idx] ?? null;
+            });
+            execSync(forMatch[3].trim());
+          }
+          remaining = remaining.slice(forMatch[0].length).trim();
+          continue;
+        }
+        const semiIdx = findStatementSemicolon(remaining);
+        const stmt = (semiIdx >= 0 ? remaining.slice(0, semiIdx) : remaining).trim();
+        remaining = semiIdx >= 0 ? remaining.slice(semiIdx + 1).trim() : '';
+        if (!stmt) continue;
+
+        const progMatch = stmt.match(/^ibec_Progress\s*\(([\s\S]+)\)$/i);
+        if (progMatch) {
+          log('PROGRESS', String(evalIbeExpr(progMatch[1], variables) ?? ''));
+          continue;
+        }
+        const msgMatch = stmt.match(/^ibec_ShowMessage\s*\(([\s\S]+)\)$/i);
+        if (msgMatch) {
+          log('OUTPUT', String(evalIbeExpr(msgMatch[1], variables) ?? ''));
+          continue;
+        }
+        const saveMatch = stmt.match(/^ibec_SaveToFile\s*\(([^,]+),\s*([\s\S]+)\)$/i);
+        if (saveMatch) {
+          const fname = String(evalIbeExpr(saveMatch[1], variables) ?? 'output.txt');
+          const content = String(evalIbeExpr(saveMatch[2], variables) ?? '').replace(/\\n/g, '\n');
+          const mimeType = fname.endsWith('.csv') ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8';
+          exportedFiles.push({ filename: fname, content, mimeType });
+          log('INFO', `Arquivo gerado: ${fname} (${content.length} bytes)`);
+          continue;
+        }
+        if (/^(EXECUTE\s+STATEMENT|INSERT|UPDATE|DELETE|MERGE|ALTER|CREATE|DROP)\b/i.test(stmt)) {
+          throw new Error('DML/DDL e EXECUTE STATEMENT exigem conexão ativa com um banco Firebird real.');
+        }
+        const assignMatch = stmt.match(/^([A-Z0-9_$]+)\s*=\s*([\s\S]+)$/i);
+        if (assignMatch) {
+          variables[assignMatch[1].toUpperCase()] = evalIbeExpr(assignMatch[2], variables);
+        }
+      }
+    };
+
+    execSync(body);
+    log('INFO', 'IBEBlock finalizado sem erros.');
+    return {
+      success: true,
+      logs,
+      exportedFiles,
+      variables,
+      durationMs: Number(Math.max(1, performance.now() - t0).toFixed(2)),
+    };
+  } catch (err) {
+    log('ERROR', err instanceof Error ? err.message : String(err));
+    return {
+      success: false,
+      logs,
+      exportedFiles,
+      variables,
+      durationMs: Number(Math.max(1, performance.now() - t0).toFixed(2)),
+    };
+  }
+}
+
+function evalIbeExpr(expr: string, vars: Record<string, SqlValue>): SqlValue {
+  const val = evaluateExpression(expr, vars);
   if (typeof val === 'string') return val.replace(/\\n/g, '\n');
   return val;
 }

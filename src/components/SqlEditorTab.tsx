@@ -43,6 +43,7 @@ import {
   RowRecord,
   SqlHistoryItem,
   SqlValue,
+  TransactionOptions,
   TransactionState,
 } from '../engine/types';
 import { SqlCodeEditor } from './SqlCodeEditor';
@@ -75,11 +76,13 @@ import {
   parseEditedCellInput,
   valuesAreEquivalent,
 } from '../engine/gridEditEngine';
-import { resolveSqlToExecute } from '../engine/sqlStatementSplitter';
+import { resolveSqlToExecute, splitSqlStatementsWithRanges } from '../engine/sqlStatementSplitter';
 import { ResolvedSqlDefinition } from '../engine/sqlGoToDefinition';
 import { SqlFileEncoding } from '../engine/sqlFileEncoding';
 import { DEFAULT_QUERY_FOLDER, filterSqlHistory } from '../engine/savedQueries';
 import { clampSqlEditorHeightPct, DEFAULT_SQL_EDITOR_HEIGHT_PCT } from '../engine/workspaceLayout';
+import { lintFirebirdSql } from '../engine/sqlDiagnostics';
+import { diagnoseFirebirdError } from '../engine/firebirdErrorCatalog';
 
 export interface GridApplyOutcome {
   ok: boolean;
@@ -100,6 +103,7 @@ interface SqlEditorTabProps {
   history: SqlHistoryItem[];
   isExecuting?: boolean;
   onExecute: (sql: string) => void;
+  onExecuteAll?: (statements: string[]) => Promise<QueryResult[]>;
   onCancel?: () => void;
   onPrepareOnly: (sql: string) => void;
   onApplyGridChanges?: (
@@ -111,6 +115,9 @@ interface SqlEditorTabProps {
   onRollback: (retaining?: boolean) => void | Promise<void>;
   onToggleAutoCommit: () => void;
   onChangeIsolation: (level: IsolationLevel) => void;
+  onChangeTxOptions?: (options: TransactionOptions) => void;
+  selectLimit?: number;
+  onChangeSelectLimit?: (limit: number) => void;
   onOpenBlob: (title: string, value: string, onSave?: (nextVal: string) => void) => void;
   onNavigateToDefinition?: (def: ResolvedSqlDefinition) => void;
   filePath?: string;
@@ -127,6 +134,7 @@ interface SqlEditorTabProps {
   editorHeightPct?: number;
   onChangeEditorHeightPct?: (pct: number) => void;
   onOpenSnippets?: () => void;
+  onOpenAiSettings?: () => void;
   onCelebrate?: (label: string) => void;
 }
 
@@ -217,6 +225,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   history,
   isExecuting = false,
   onExecute,
+  onExecuteAll,
   onCancel,
   onPrepareOnly,
   onApplyGridChanges,
@@ -224,6 +233,9 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   onRollback,
   onToggleAutoCommit,
   onChangeIsolation,
+  onChangeTxOptions,
+  selectLimit = 500,
+  onChangeSelectLimit,
   onOpenBlob,
   onNavigateToDefinition,
   filePath,
@@ -240,6 +252,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   editorHeightPct = DEFAULT_SQL_EDITOR_HEIGHT_PCT,
   onChangeEditorHeightPct,
   onOpenSnippets,
+  onOpenAiSettings,
   onCelebrate,
 }) => {
   const [subTab, setSubTab] = useState<SubTab>('DATA');
@@ -255,6 +268,37 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   const flashTimerRef = useRef<number | null>(null);
   const [execFeedback, setExecFeedback] = useState<'idle' | 'success' | 'error'>('idle');
   const lastResultRef = useRef<QueryResult | null>(result);
+  // Multi-statement Execute All results (#66)
+  const [batchResults, setBatchResults] = useState<QueryResult[]>([]);
+  const [activeBatchIdx, setActiveBatchIdx] = useState(0);
+  const [batchRunning, setBatchRunning] = useState(false);
+  // Open-transaction duration warning (#63)
+  const [txOpenSeconds, setTxOpenSeconds] = useState(0);
+  // Opt-in AI error explanation (#73)
+  const [aiExplainLoading, setAiExplainLoading] = useState(false);
+  const [aiExplainText, setAiExplainText] = useState<string | null>(null);
+  const [aiExplainError, setAiExplainError] = useState<string | null>(null);
+
+  const effectiveResult = batchResults.length > 0 ? (batchResults[activeBatchIdx] ?? result) : result;
+
+  useEffect(() => {
+    setBatchResults([]);
+    setActiveBatchIdx(0);
+    setAiExplainText(null);
+    setAiExplainError(null);
+  }, [result]);
+
+  useEffect(() => {
+    if (!txState.active || txState.pendingOps === 0) {
+      setTxOpenSeconds(0);
+      return;
+    }
+    const startMs = txState.startedAt ? Date.parse(txState.startedAt) || Date.now() : Date.now();
+    const tick = () => setTxOpenSeconds(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [txState.active, txState.pendingOps, txState.startedAt]);
 
   const cellKeyOf = (cell: CellRef) =>
     cell.kind === 'INSERTED' ? `ins:${cell.tempId}:${cell.colName}` : `ex:${cell.origIdx}:${cell.colName}`;
@@ -441,21 +485,77 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   );
   const detectedParams = useMemo(() => extractNamedParameters(executionTarget.sql || sql), [executionTarget.sql, sql]);
 
+  const sqlDiagnostics = useMemo(
+    () => lintFirebirdSql(sql, { environment: db.environment }),
+    [sql, db.environment]
+  );
+
+  const errorDiagnosis = useMemo(
+    () =>
+      effectiveResult && !effectiveResult.success && effectiveResult.error
+        ? diagnoseFirebirdError(effectiveResult.error, effectiveResult.iscErrorCode)
+        : null,
+    [effectiveResult]
+  );
+
+  const handleExplainErrorWithAi = async () => {
+    if (!effectiveResult?.error || aiExplainLoading) return;
+    const bridge = typeof window !== 'undefined' ? window.ibforgeDesktop?.ai : undefined;
+    if (!bridge) {
+      onOpenAiSettings?.();
+      return;
+    }
+    setAiExplainLoading(true);
+    setAiExplainError(null);
+    try {
+      const res = await bridge.analyze({
+        task: 'diagnose_error',
+        sql: effectiveSelectSql,
+        errorText: effectiveResult.error,
+        firebirdVersion: db.serverVersion,
+      });
+      if (res.ok && res.answer) {
+        setAiExplainText(res.answer);
+      } else {
+        setAiExplainError(res.error || 'Assistente IA desativado ou indisponível.');
+      }
+    } finally {
+      setAiExplainLoading(false);
+    }
+  };
+
   const resolveSqlWithParams = useCallback(
     (rawSql: string): string => {
       const localParams = extractNamedParameters(rawSql);
       if (localParams.length === 0) return rawSql;
-      const bound = bindNamedParameters(rawSql, paramValues);
-      if (/^\s*EXECUTE\s+BLOCK\b/i.test(bound)) {
-        const bodyMatch = bound.match(/\bBEGIN\b([\s\S]*)\bEND\b/i);
-        const inner = bodyMatch ? bodyMatch[1] : bound;
-        const stmtMatch = inner.match(/\b(SELECT|INSERT|UPDATE|DELETE)\b[\s\S]*?;/i);
-        if (stmtMatch) return stmtMatch[0];
-      }
-      return bound;
+      // Preserve EXECUTE BLOCK intact — never strip PSQL blocks down to their inner SELECT (#53)
+      return bindNamedParameters(rawSql, paramValues);
     },
     [paramValues]
   );
+
+  const handleRunAllStatements = useCallback(async () => {
+    if (!onExecuteAll || batchRunning || isExecuting) return;
+    const spans = splitSqlStatementsWithRanges(sql);
+    const statements = spans.map((s) => resolveSqlWithParams(s.sql)).filter(Boolean);
+    if (statements.length === 0) return;
+    if (statements.length === 1) {
+      onExecute(statements[0]);
+      setSubTab('DATA');
+      return;
+    }
+    setBatchRunning(true);
+    setBatchResults([]);
+    setActiveBatchIdx(0);
+    try {
+      const results = await onExecuteAll(statements);
+      setBatchResults(results);
+      setActiveBatchIdx(0);
+      setSubTab('DATA');
+    } finally {
+      setBatchRunning(false);
+    }
+  }, [batchRunning, isExecuting, onExecute, onExecuteAll, resolveSqlWithParams, sql]);
 
   const runWithSafetyCheck = useCallback(
     (rawSql: string, bypassGuard = false) => {
@@ -470,6 +570,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
       }
       setPendingDangerSql(null);
       setGridNotice(null);
+      setBatchResults([]);
       setLastQuerySql(finalSql);
       onExecute(finalSql);
       setSubTab('DATA');
@@ -486,25 +587,32 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
     [editorSelection, runWithSafetyCheck, sql]
   );
 
-  // Global F9 shortcut when SQL tab is visible (even if focus moved to grid/toolbar)
+  // Global F9 / Ctrl+Shift+F9 shortcut when SQL tab is visible
   useEffect(() => {
     const onWindowKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'F9' || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      if (e.key !== 'F9' || e.altKey) return;
       if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
-      if (isExecuting) return;
-      e.preventDefault();
-      runActiveSql();
+      if (isExecuting || batchRunning) return;
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && onExecuteAll) {
+        e.preventDefault();
+        void handleRunAllStatements();
+        return;
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        e.preventDefault();
+        runActiveSql();
+      }
     };
     window.addEventListener('keydown', onWindowKeyDown);
     return () => window.removeEventListener('keydown', onWindowKeyDown);
-  }, [isExecuting, runActiveSql]);
+  }, [batchRunning, handleRunAllStatements, isExecuting, onExecuteAll, runActiveSql]);
 
   // Preserve original index across filter + sort so edits always map to exact original rows
   const displayRows = useMemo(() => {
-    if (!result || !result.rows.length) return [] as { row: RowRecord; origIdx: number }[];
+    if (!effectiveResult || !effectiveResult.rows.length) return [] as { row: RowRecord; origIdx: number }[];
     const q = gridFilter.trim().toLowerCase();
-    const mapped = result.rows.map((row, origIdx) => {
-      const mods = stagedUpdates[origIdx];
+    const mapped = effectiveResult.rows.map((row, origIdx) => {
+      const mods = batchResults.length > 1 ? undefined : stagedUpdates[origIdx];
       const merged = mods ? { ...row, ...mods } : row;
       return { row: merged, origIdx };
     });
@@ -525,14 +633,14 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
       if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * factor;
       return String(va).localeCompare(String(vb), undefined, { numeric: true, sensitivity: 'base' }) * factor;
     });
-  }, [result, gridFilter, stagedUpdates, sortState]);
+  }, [effectiveResult, batchResults.length, gridFilter, stagedUpdates, sortState]);
 
   const colTypeOf = useCallback(
     (colName: string): string => {
       if (editableTarget?.columnTypes[colName]) return editableTarget.columnTypes[colName];
-      return result?.columns.find((c) => c.name === colName)?.dataType || 'VARCHAR';
+      return effectiveResult?.columns.find((c) => c.name === colName)?.dataType || 'VARCHAR';
     },
-    [editableTarget, result]
+    [editableTarget, effectiveResult]
   );
 
   const isColEditable = useCallback(
@@ -1056,6 +1164,19 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
             )}
           </button>
 
+          {onExecuteAll && executionTarget.totalStatements > 1 && (
+            <button
+              type="button"
+              disabled={isExecuting || batchRunning}
+              onClick={() => void handleRunAllStatements()}
+              title="Executar todas as instruções do editor em abas de resultado separadas (Ctrl+Shift+F9)"
+              className="px-2.5 py-1.5 text-xs font-semibold text-blue-800 dark:text-blue-200 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:opacity-50 rounded flex items-center gap-1 whitespace-nowrap"
+            >
+              {batchRunning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3 h-3" />}
+              Executar Tudo ({executionTarget.totalStatements})
+            </button>
+          )}
+
           {isExecuting && onCancel && (
             <button
               type="button"
@@ -1260,6 +1381,16 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
             Rollback
           </button>
 
+          <button
+            type="button"
+            onClick={() => void onRollback(true)}
+            disabled={txState.pendingOps === 0}
+            title="Rollback Retaining — desfaz alterações mantendo o contexto da transação aberto"
+            className="px-2 py-1.5 text-xs font-medium rounded flex items-center gap-1 transition-colors whitespace-nowrap disabled:opacity-40 text-rose-800 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 hover:bg-rose-100 dark:hover:bg-rose-900/50"
+          >
+            Rollback Ret.
+          </button>
+
           <label className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400 ml-1 cursor-pointer whitespace-nowrap">
             <input
               type="checkbox"
@@ -1272,6 +1403,21 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          {onChangeSelectLimit && (
+            <select
+              aria-label="Limite de linhas por SELECT"
+              title="Limite máximo de linhas retornadas em SELECT sem FIRST/ROWS"
+              value={selectLimit}
+              onChange={(e) => onChangeSelectLimit(Number(e.target.value))}
+              className="px-2 py-1 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-700 dark:text-slate-300"
+            >
+              <option value={500}>Limite: 500</option>
+              <option value={2000}>Limite: 2.000</option>
+              <option value={10000}>Limite: 10.000</option>
+              <option value={0}>Sem limite</option>
+            </select>
+          )}
+
           {onChangeEncoding && (
             <select
               aria-label="Codificação do arquivo SQL"
@@ -1292,9 +1438,27 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
             className="px-2 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-700 dark:text-slate-300"
           >
             <option value="READ COMMITTED">READ COMMITTED</option>
+            <option value="READ COMMITTED READ ONLY">READ COMMITTED (RO)</option>
             <option value="SNAPSHOT (CONCURRENCY)">SNAPSHOT</option>
             <option value="CONSISTENCY (TABLE STABILITY)">CONSISTENCY</option>
           </select>
+
+          {onChangeTxOptions && (
+            <select
+              aria-label="Modo de espera de lock (WAIT / NO WAIT)"
+              value={txState.waitMode || 'WAIT'}
+              onChange={(e) =>
+                onChangeTxOptions({
+                  isolation: txState.isolation,
+                  waitMode: e.target.value as 'WAIT' | 'NO WAIT',
+                })
+              }
+              className="px-2 py-1 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-700 dark:text-slate-300"
+            >
+              <option value="WAIT">WAIT</option>
+              <option value="NO WAIT">NO WAIT</option>
+            </select>
+          )}
 
           <select
             aria-label="Exemplos rápidos de consulta SQL"
@@ -1313,6 +1477,44 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
           </select>
         </div>
       </div>
+
+      {/* Open-transaction long duration warning (#63) */}
+      {txOpenSeconds >= 120 && txState.pendingOps > 0 && (
+        <div className="px-3 py-1.5 bg-amber-50 dark:bg-amber-950/50 border-b border-amber-200 dark:border-amber-900 text-[11px] text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2">
+          <span>
+            Transação aberta há <strong>{Math.floor(txOpenSeconds / 60)}m {txOpenSeconds % 60}s</strong> ({txState.pendingOps} operação(ões) pendente(s)) — transações longas seguram o OAT e degradam o garbage collection do Firebird.
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleCommitClick(false)}
+            className="px-2 py-0.5 rounded bg-emerald-700 text-white font-semibold"
+          >
+            Commit Agora
+          </button>
+        </div>
+      )}
+
+      {/* Pre-execution SQL Diagnostics strip (#66) */}
+      {sqlDiagnostics.length > 0 && (
+        <div
+          data-testid="sql-lint-bar"
+          className="px-3 py-1 bg-amber-50/70 dark:bg-amber-950/30 border-b border-amber-200/80 dark:border-amber-900/60 flex items-center gap-2 overflow-x-auto text-[11px]"
+        >
+          <ShieldAlert className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+          {sqlDiagnostics.slice(0, 3).map((d, idx) => (
+            <span
+              key={`${d.code}-${idx}`}
+              className={`shrink-0 ${
+                d.severity === 'ERROR'
+                  ? 'text-red-700 dark:text-red-300 font-semibold'
+                  : 'text-amber-900 dark:text-amber-200'
+              }`}
+            >
+              [L{d.line}] {d.message}
+            </span>
+          ))}
+        </div>
+      )}
 
       {/* Active local .SQL file strip */}
       {(filePath || fileName) && (
@@ -1806,18 +2008,89 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
             </div>
           )}
 
-          {/* Error Banner */}
-          {result && !result.success && subTab !== 'HISTORY' && (
+          {/* Multi-statement Result Set Tabs (#66) */}
+          {batchResults.length > 1 && (
+            <div className="px-2 py-1 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1 overflow-x-auto text-[11px]">
+              {batchResults.map((br, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => setActiveBatchIdx(idx)}
+                  className={`px-2 py-0.5 rounded font-mono ${
+                    activeBatchIdx === idx
+                      ? 'bg-blue-700 text-white font-semibold'
+                      : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  Resultado {idx + 1} ({br.success ? `${br.rows.length} lin.` : 'ERRO'})
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Error Banner + Offline Firebird ISC/GDS Diagnosis + Optional Opt-In AI Explain (#73) */}
+          {effectiveResult && !effectiveResult.success && subTab !== 'HISTORY' && (
             <div
               role="alert"
-              className={`p-4 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200 border-b border-red-200 dark:border-red-900 text-xs space-y-1 ${
+              className={`p-4 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200 border-b border-red-200 dark:border-red-900 text-xs space-y-2 ${
                 execFeedback === 'error' ? 'ibf-shake-error' : ''
               }`}
             >
-              <div className="font-semibold">
-                Erro de Execução Firebird {result.iscErrorCode ? `(ISC ${result.iscErrorCode} / SQLSTATE ${result.sqlState})` : ''}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold">
+                  Erro de Execução Firebird{' '}
+                  {effectiveResult.iscErrorCode
+                    ? `(ISC ${effectiveResult.iscErrorCode}${effectiveResult.sqlState ? ` / SQLSTATE ${effectiveResult.sqlState}` : ''})`
+                    : ''}
+                </div>
+                <button
+                  type="button"
+                  disabled={aiExplainLoading}
+                  onClick={() => void handleExplainErrorWithAi()}
+                  className="px-2.5 py-1 text-[11px] font-medium rounded border border-red-300 dark:border-red-800 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-red-100/50 dark:hover:bg-red-950/70 inline-flex items-center gap-1"
+                >
+                  <Sparkles className="w-3 h-3 text-violet-600 dark:text-violet-400" />
+                  {aiExplainLoading ? 'Analisando...' : 'Explicar com IA (Opt-In)'}
+                </button>
               </div>
-              <div className="font-mono">{result.error}</div>
+              <div className="font-mono">{effectiveResult.error}</div>
+
+              {errorDiagnosis && (
+                <div className="p-2.5 rounded bg-white/80 dark:bg-slate-900/80 border border-red-200/80 dark:border-red-900/70 space-y-1 text-slate-800 dark:text-slate-200">
+                  <div className="font-semibold text-[11px] text-red-800 dark:text-red-300">
+                    Diagnóstico Offline ({errorDiagnosis.title})
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300">{errorDiagnosis.cause}</p>
+                  <ul className="list-disc pl-4 text-[11px] space-y-0.5 text-slate-700 dark:text-slate-300">
+                    {errorDiagnosis.suggestions.map((s, idx) => (
+                      <li key={idx}>{s}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {aiExplainText && (
+                <div className="p-2.5 rounded bg-violet-50/80 dark:bg-violet-950/40 border border-violet-200 dark:border-violet-800 text-slate-800 dark:text-slate-200 whitespace-pre-wrap text-[11px]">
+                  <div className="font-semibold text-violet-800 dark:text-violet-300 mb-1">
+                    Análise do Assistente IA
+                  </div>
+                  {aiExplainText}
+                </div>
+              )}
+              {aiExplainError && (
+                <div className="text-[11px] text-amber-800 dark:text-amber-300 flex items-center gap-2">
+                  <span>{aiExplainError}</span>
+                  {onOpenAiSettings && (
+                    <button
+                      type="button"
+                      onClick={onOpenAiSettings}
+                      className="underline font-semibold"
+                    >
+                      Configurar IA
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -1843,7 +2116,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
                     </button>
                   )}
                 </div>
-              ) : !result ? (
+              ) : !effectiveResult ? (
                 <div className="h-full flex flex-col items-center justify-center p-8 text-center text-slate-500 dark:text-slate-400">
                   <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
                     Pronto para executar consultas em {db.alias}
@@ -1852,21 +2125,21 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
                     Pressione <span className="font-mono font-semibold">F9</span> ou clique em Executar para visualizar e editar dados, plano de execução e estatísticas.
                   </p>
                 </div>
-              ) : result.success && result.columns.length === 0 ? (
+              ) : effectiveResult.success && effectiveResult.columns.length === 0 ? (
                 <div className="p-6 text-xs text-emerald-800 dark:text-emerald-300 space-y-1">
-                  <div className="font-semibold text-sm">{result.message}</div>
+                  <div className="font-semibold text-sm">{effectiveResult.message}</div>
                   <div className="font-mono text-slate-500 dark:text-slate-400">
-                    Tempo de execução: {result.durationMs} ms · Prepare: {result.prepareMs} ms · Transação #{txState.txId}
+                    Tempo de execução: {effectiveResult.durationMs} ms · Prepare: {effectiveResult.prepareMs} ms · Transação #{txState.txId}
                   </div>
                 </div>
-              ) : result.success ? (
+              ) : effectiveResult.success ? (
                 <table className="w-full text-left border-collapse text-xs">
                   <thead className="sticky top-0 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 z-10">
                     <tr>
                       <th className="px-2.5 py-2 font-mono text-[11px] font-medium text-slate-400 border-r border-slate-200 dark:border-slate-800 w-12 text-right select-none">
                         #
                       </th>
-                      {result.columns.map((col) => {
+                      {effectiveResult.columns.map((col) => {
                         const isPk =
                           editableTarget?.keyMode === 'PRIMARY_KEY' &&
                           editableTarget.keyColumns.includes(col.name);
@@ -1924,7 +2197,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
                         <td className="px-2 py-1.5 font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-400 border-r border-emerald-200/70 dark:border-emerald-900/60 text-right select-none">
                           +{iIdx + 1}
                         </td>
-                        {result.columns.map((col) => {
+                        {effectiveResult.columns.map((col) => {
                           const cellRef: CellRef = { kind: 'INSERTED', tempId: draft.tempId, colName: col.name };
                           const isSelected =
                             selectedCell?.kind === 'INSERTED' &&
@@ -1999,7 +2272,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
                           >
                             {isDeleted ? `-${origIdx + 1}` : hasRowMods ? `*${origIdx + 1}` : origIdx + 1}
                           </td>
-                          {result.columns.map((col) => {
+                          {effectiveResult.columns.map((col) => {
                             const cellRef: CellRef = { kind: 'EXISTING', origIdx, colName: col.name };
                             const isSelected =
                               selectedCell?.kind === 'EXISTING' &&
@@ -2012,7 +2285,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
                             const isModified = Boolean(!isDeleted && rowMods && col.name in rowMods);
                             const editable = isColEditable(col.name) && !isDeleted;
                             const dt = colTypeOf(col.name);
-                            const origVal = result.rows[origIdx]?.[col.name];
+                            const origVal = effectiveResult.rows[origIdx]?.[col.name];
 
                             return (
                               <td
@@ -2066,7 +2339,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
                     {displayRows.length === 0 && insertedRows.length === 0 && (
                       <tr>
                         <td
-                          colSpan={result.columns.length + 1}
+                          colSpan={effectiveResult.columns.length + 1}
                           className="px-4 py-8 text-center text-xs text-slate-400"
                         >
                           {gridFilter
@@ -2085,35 +2358,35 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
 
           {subTab === 'PLAN' && (
             <div className="p-4 space-y-4 text-xs">
-              {result?.plan ? (
+              {effectiveResult?.plan ? (
                 <>
                   <div>
                     <h4 className="font-display font-semibold text-slate-900 dark:text-slate-100 mb-1.5">
                       Plano Gerado pelo Otimizador Firebird
                     </h4>
                     <pre className="p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded font-mono text-[12px] text-blue-800 dark:text-blue-300 overflow-x-auto">
-                      {result.plan.planText}
+                      {effectiveResult.plan.planText}
                     </pre>
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-1">
                     <div className="p-3 border border-slate-200 dark:border-slate-800 rounded">
                       <div className="text-slate-500 dark:text-slate-400">Custo Estimado</div>
                       <div className="font-mono text-lg font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
-                        {result.plan.estimatedCost}
+                        {effectiveResult.plan.estimatedCost}
                       </div>
                     </div>
                     <div className="p-3 border border-slate-200 dark:border-slate-800 rounded">
                       <div className="text-slate-500 dark:text-slate-400">Leituras Indexadas</div>
                       <div className="font-mono text-sm font-medium text-emerald-700 dark:text-emerald-400 mt-1">
-                        {result.plan.indexedScans.length > 0
-                          ? result.plan.indexedScans.map((s) => `${s.table} (${s.index})`).join(', ')
+                        {effectiveResult.plan.indexedScans.length > 0
+                          ? effectiveResult.plan.indexedScans.map((s) => `${s.table} (${s.index})`).join(', ')
                           : 'Nenhuma'}
                       </div>
                     </div>
                     <div className="p-3 border border-slate-200 dark:border-slate-800 rounded">
                       <div className="text-slate-500 dark:text-slate-400">Leituras NATURAL</div>
                       <div className="font-mono text-sm font-medium text-amber-700 dark:text-amber-400 mt-1">
-                        {result.plan.naturalScans.length > 0 ? result.plan.naturalScans.join(', ') : 'Nenhuma'}
+                        {effectiveResult.plan.naturalScans.length > 0 ? effectiveResult.plan.naturalScans.join(', ') : 'Nenhuma'}
                       </div>
                     </div>
                   </div>
@@ -2123,7 +2396,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
                       Recomendações do Plan Analyzer
                     </h4>
                     <ul className="space-y-1 text-slate-700 dark:text-slate-300 list-disc pl-5">
-                      {result.plan.hints.map((h, i) => (
+                      {effectiveResult.plan.hints.map((h, i) => (
                         <li key={i}>{h}</li>
                       ))}
                     </ul>
@@ -2139,17 +2412,17 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
 
           {subTab === 'PERF' && (
             <div className="p-4 space-y-4 text-xs">
-              {result ? (
+              {effectiveResult ? (
                 <>
                   <div className="flex flex-wrap items-center gap-6 text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800 pb-3">
                     <span>
-                      Prepare: <strong className="font-mono text-slate-900 dark:text-slate-100">{result.prepareMs} ms</strong>
+                      Prepare: <strong className="font-mono text-slate-900 dark:text-slate-100">{effectiveResult.prepareMs} ms</strong>
                     </span>
                     <span>
-                      Execução: <strong className="font-mono text-slate-900 dark:text-slate-100">{result.durationMs} ms</strong>
+                      Execução: <strong className="font-mono text-slate-900 dark:text-slate-100">{effectiveResult.durationMs} ms</strong>
                     </span>
                     <span>
-                      Registros afetados/lidos: <strong className="font-mono text-slate-900 dark:text-slate-100">{result.rowsAffected}</strong>
+                      Registros afetados/lidos: <strong className="font-mono text-slate-900 dark:text-slate-100">{effectiveResult.rowsAffected}</strong>
                     </span>
                     <span>
                       Page Size: <strong className="font-mono text-slate-900 dark:text-slate-100">{db.pageSize} bytes</strong>
@@ -2167,14 +2440,14 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
-                      {result.perfStats.length === 0 ? (
+                      {effectiveResult.perfStats.length === 0 ? (
                         <tr>
                           <td colSpan={6} className="px-3 py-4 text-center text-slate-400 font-sans">
                             Sem leituras físicas de tabela nesta instrução.
                           </td>
                         </tr>
                       ) : (
-                        result.perfStats.map((st, idx) => (
+                        effectiveResult.perfStats.map((st, idx) => (
                           <tr key={idx}>
                             <td className="px-3 py-2 font-semibold text-slate-900 dark:text-slate-100">{st.tableName}</td>
                             <td className="px-3 py-2 text-right text-emerald-700 dark:text-emerald-400">{st.indexedReads}</td>
@@ -2196,13 +2469,13 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
 
           {subTab === 'MSG' && (
             <div className="p-4 font-mono text-xs space-y-1.5 text-slate-700 dark:text-slate-300">
-              {result ? (
+              {effectiveResult ? (
                 <>
                   <div>Banco: {db.alias} ({db.server}:{db.port})</div>
                   <div>Transação: #{txState.txId} · Isolamento: {txState.isolation}</div>
-                  <div>Status: {result.success ? 'SUCESSO' : 'ERRO'}</div>
-                  <div>Mensagem: {result.success ? result.message : result.error}</div>
-                  <div>Tempo Total: {result.durationMs} ms (Prepare {result.prepareMs} ms)</div>
+                  <div>Status: {effectiveResult.success ? 'SUCESSO' : 'ERRO'}</div>
+                  <div>Mensagem: {effectiveResult.success ? effectiveResult.message : effectiveResult.error}</div>
+                  <div>Tempo Total: {effectiveResult.durationMs} ms (Prepare {effectiveResult.prepareMs} ms)</div>
                 </>
               ) : (
                 <div className="text-slate-400 font-sans">Nenhuma mensagem registrada.</div>
@@ -2330,11 +2603,11 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
         </div>
 
         {/* Compact Data Grid Footer (Row Count + Numeric Stats + Shortcuts) */}
-        {subTab === 'DATA' && result && result.success && result.columns.length > 0 && (
+        {subTab === 'DATA' && effectiveResult && effectiveResult.success && effectiveResult.columns.length > 0 && (
           <div className="mt-1 px-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
             <div className="flex items-center gap-3 font-mono">
               <span>
-                {displayRows.length} de {result.rows.length} reg.
+                {displayRows.length} de {effectiveResult.rows.length} reg.
                 {insertedRows.length > 0 ? ` (+${insertedRows.length} nova)` : ''}
               </span>
               {selectedColumnStats && (

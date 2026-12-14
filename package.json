@@ -1,7 +1,7 @@
 {
   "name": "ibforge-studio",
   "private": true,
-  "version": "1.13.2",
+  "version": "1.14.0",
   "description": "IBForge Studio — IDE Desktop para Firebird & InterBase",
   "author": "IBForge Studio",
   "main": "electron/main.cjs",
@@ -15,8 +15,9 @@
     "build:exe": "npm run build && node scripts/write-telemetry-config.mjs && npx electron-builder --win --config electron-builder.json --publish never",
     "clean": "rm -rf dist release server.js",
     "lint": "tsc --noEmit",
-    "test:engine": "node --test electron/firebirdEngine.test.cjs electron/telemetry.test.cjs electron/credentials.test.cjs electron/updateSecurity.test.cjs electron/fileAssociation.test.cjs",
-    "test:src": "node --import tsx --test \"src/engine/*.test.ts\""
+    "test:engine": "node --test electron/firebirdEngine.test.cjs electron/telemetry.test.cjs electron/credentials.test.cjs electron/updateSecurity.test.cjs electron/fileAssociation.test.cjs electron/logger.test.cjs electron/aiProvider.test.cjs",
+    "test:src": "node --import tsx --test \"src/engine/*.test.ts\"",
+    "test:integration": "node --test electron/firebirdEngine.integration.test.cjs"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",

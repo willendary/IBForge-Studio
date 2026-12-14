@@ -1,22 +1,27 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Code2,
   Copy,
+  Download,
   Plus,
   Search,
   Sparkles,
   Terminal,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import {
   BUILTIN_SNIPPETS,
   createCustomSnippet,
+  exportSnippetsJson,
   extractSnippetPlaceholders,
   filterSnippets,
+  importSnippetsJson,
   renderSnippetBody,
   SqlSnippet,
 } from '../engine/snippets';
+import { downloadTextFile } from '../utils/exportUtils';
 import { AccessibleDialog } from './AccessibleDialog';
 
 interface SnippetsModalProps {
@@ -59,6 +64,30 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
   const [newTitle, setNewTitle] = useState('');
   const [newDescription, setNewDescription] = useState('');
   const [newBody, setNewBody] = useState('');
+  const [importFeedback, setImportFeedback] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleExportJson = () => {
+    const json = exportSnippetsJson(customSnippets);
+    downloadTextFile('ibforge-snippets.json', json, 'application/json;charset=utf-8');
+    setImportFeedback(`Exportados ${customSnippets.length} snippet(s) personalizado(s).`);
+    setTimeout(() => setImportFeedback(null), 3500);
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    const res = importSnippetsJson(text, customSnippets);
+    if (res.error) {
+      setImportFeedback(res.error);
+    } else {
+      onSaveCustomSnippets(res.snippets);
+      setImportFeedback(`Importação concluída: ${res.added} novo(s), ${res.updated} atualizado(s).`);
+    }
+    e.target.value = '';
+    setTimeout(() => setImportFeedback(null), 4000);
+  };
 
   const filtered = useMemo(
     () => filterSnippets(allSnippets, search, category),
@@ -132,7 +161,30 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => void handleImportFile(e)}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              title="Importar snippets de arquivo JSON"
+              className="px-2 py-1.5 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1"
+            >
+              <Upload className="w-3.5 h-3.5" /> Importar JSON
+            </button>
+            <button
+              type="button"
+              onClick={handleExportJson}
+              title="Exportar snippets personalizados para JSON"
+              className="px-2 py-1.5 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1"
+            >
+              <Download className="w-3.5 h-3.5" /> Exportar JSON
+            </button>
             <button
               type="button"
               onClick={() => setCreating((v) => !v)}
@@ -150,6 +202,11 @@ export const SnippetsModal: React.FC<SnippetsModalProps> = ({
             </button>
           </div>
         </div>
+        {importFeedback && (
+          <div className="px-4 py-1.5 bg-blue-50 dark:bg-blue-950/50 border-b border-blue-200 dark:border-blue-900 text-blue-800 dark:text-blue-200 text-[11px]">
+            {importFeedback}
+          </div>
+        )}
 
         {/* Body */}
         <div className="flex-1 min-h-0 flex overflow-hidden">

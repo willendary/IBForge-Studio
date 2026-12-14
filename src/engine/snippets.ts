@@ -240,3 +240,104 @@ export function filterSnippets(
     );
   });
 }
+
+export function exportSnippetsJson(customSnippets: SqlSnippet[]): string {
+  const payload = {
+    schema: 'ibforge-snippets-v1',
+    exportedAt: new Date().toISOString(),
+    snippets: customSnippets
+      .filter((s) => !s.builtIn)
+      .map(({ id, trigger, title, category, description, body }) => ({
+        id,
+        trigger,
+        title,
+        category,
+        description,
+        body,
+      })),
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+const VALID_CATEGORIES = new Set<SqlSnippet['category']>([
+  'Consultas',
+  'DML',
+  'PSQL',
+  'Monitoramento',
+  'Personalizados',
+]);
+
+export function importSnippetsJson(
+  rawJson: string,
+  existing: SqlSnippet[]
+): { snippets: SqlSnippet[]; added: number; updated: number; error?: string } {
+  try {
+    const parsed = JSON.parse(rawJson);
+    const list: unknown[] = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.snippets)
+        ? parsed.snippets
+        : [];
+    if (list.length === 0) {
+      return { snippets: existing, added: 0, updated: 0, error: 'Nenhum snippet válido encontrado no JSON.' };
+    }
+
+    const next = [...existing];
+    let added = 0;
+    let updated = 0;
+
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object') continue;
+      const obj = raw as Record<string, unknown>;
+      const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+      const body = typeof obj.body === 'string' ? obj.body : '';
+      if (!title || !body.trim()) continue;
+      const trigger = String(obj.trigger || title.slice(0, 10))
+        .trim()
+        .toLowerCase()
+        .replace(/\s+/g, '_');
+      const category: SqlSnippet['category'] =
+        typeof obj.category === 'string' && VALID_CATEGORIES.has(obj.category as SqlSnippet['category'])
+          ? (obj.category as SqlSnippet['category'])
+          : 'Personalizados';
+      const description = typeof obj.description === 'string' ? obj.description.trim() : '';
+
+      const existingIdx = next.findIndex(
+        (s) => s.trigger.toLowerCase() === trigger || s.title.toLowerCase() === title.toLowerCase()
+      );
+      if (existingIdx >= 0) {
+        next[existingIdx] = {
+          ...next[existingIdx],
+          trigger,
+          title,
+          category,
+          description,
+          body,
+          builtIn: false,
+        };
+        updated++;
+      } else {
+        next.unshift(
+          createCustomSnippet({
+            trigger,
+            title,
+            category,
+            description,
+            body,
+          })
+        );
+        added++;
+      }
+    }
+
+    return { snippets: next, added, updated };
+  } catch (err) {
+    return {
+      snippets: existing,
+      added: 0,
+      updated: 0,
+      error: `JSON inválido: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+

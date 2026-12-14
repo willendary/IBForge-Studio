@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { IBForgeLogo } from './IBForgeLogo';
 
@@ -22,6 +22,8 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ version, onComplete 
   const [visible, setVisible] = useState(true);
   const [progress, setProgress] = useState(10);
   const [statusLabel, setStatusLabel] = useState('Inicializando motor Firebird...');
+  const onCompleteRef = useRef(onComplete);
+  onCompleteRef.current = onComplete;
 
   useEffect(() => {
     const timers: number[] = [];
@@ -43,14 +45,14 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ version, onComplete 
 
     timers.push(
       window.setTimeout(() => {
-        onComplete();
+        onCompleteRef.current();
       }, 2740)
     );
 
     return () => {
       timers.forEach((id) => window.clearTimeout(id));
     };
-  }, [onComplete]);
+  }, []);
 
   return (
     <AnimatePresence>

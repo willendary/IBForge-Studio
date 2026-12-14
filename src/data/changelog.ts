@@ -17,6 +17,56 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.14.0',
+    date: '2026-12-14',
+    headline:
+      'Parser nativo SET TERM / EXECUTE BLOCK, Monitoramento MON$ real (FB 2.5–5.0), Comparador Profissional de Estrutura & Dados, Lint SQL em tempo real, Grade de Dados avançada, Logs Diagnósticos, Atalhos Customizáveis e Assistente IA Opt-In',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Correção definitiva de SET TERM colado (^;) e EXECUTE BLOCK no Editor SQL (#53)',
+        description:
+          'Novo divisor léxico de instruções e extrator de parâmetros: blocos EXECUTE BLOCK com SET TERM ^; colado ou sem SET TERM, BEGIN...END aninhados e variáveis PSQL (:var) executam sem truncamento e sem abrir prompt falso de parâmetros.',
+      },
+      {
+        kind: 'feature',
+        title: 'Monitoramento MON$ ao vivo e zero ações DBA fictícias (#56, #57)',
+        description:
+          'Consultas reais adaptadas por versão do Firebird (2.5 a 5.0) para sessões, transações abertas, consultas em execução, I/O e memória com polling inteligente que pausa em segundo plano, Cache Hit Ratio, alertas OIT/OAT/Sweep e ações reais (DELETE MON$ATTACHMENTS/MON$STATEMENTS, GRANT/REVOKE, CREATE INDEX e comandos oficiais gbak/nbackup/gfix/gstat).',
+      },
+      {
+        kind: 'feature',
+        title: 'Comparador Profissional de Estrutura e Dados (#59)',
+        description:
+          'Comparação completa de tabelas, colunas, índices, constraints, triggers, views, procedures, domains, generators e exceções com diff lado a lado, filtro por categoria, seleção granular de alterações e comparação paginada de dados com geração de script de sincronização.',
+      },
+      {
+        kind: 'feature',
+        title: 'Editor SQL profissional: Executar Tudo, Lint em tempo real e controle transacional (#60, #62, #66)',
+        description:
+          'Novo modo Executar Tudo com múltiplos conjuntos de resultado, lint pré-execução (aspas/parênteses/BEGIN..END abertos, dialetos incompatíveis e UPDATE/DELETE sem WHERE), READ COMMITTED READ ONLY, WAIT/NO WAIT, Rollback Retaining, limite de linhas configurável e alerta de transação aberta longa.',
+      },
+      {
+        kind: 'feature',
+        title: 'Grade de Dados avançada, BLOB Inspector e Dependências reais (#58, #61, #65)',
+        description:
+          'Ordenação determinística no servidor, construtor visual de filtros WHERE, salto direto para tabela pai em FKs, inspetor binário/hexadecimal de BLOBs, aba RDB$DEPENDENCIES em tabelas/views/procedures e sub-nós expansíveis no Database Explorer com atualização seletiva por categoria.',
+      },
+      {
+        kind: 'feature',
+        title: 'Logs estruturados, Atalhos customizáveis e Diagnóstico de erros + IA Opt-In (#68, #69, #73)',
+        description:
+          'Logs JSONL rotativos em disco com redação automática de senhas e exportação de pacote de diagnóstico, editor interativo de atalhos com detecção de conflitos, catálogo offline de erros Firebird (ISC/SQLCODE) e assistente IA opcional (Ollama local ou HTTPS) desativado por padrão.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Segurança reforçada do Electron, avaliador seguro de PSQL e polimento de inicialização (#54, #55, #63, #64, #70, #72)',
+        description:
+          'Blindagem de IPC e CSP, avaliador seguro de expressões no IBEBlock/Depurador, remoção do motor simulado legado do bundle de produção, correção de empilhamento de modais na abertura e testes automatizados + CI no GitHub Actions.',
+      },
+    ],
+  },
+  {
     version: '1.13.2',
     date: '2026-12-11',
     headline: 'Correção na cópia de DDL: sem AS duplicado em triggers, procedures e functions',

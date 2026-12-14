@@ -22,6 +22,9 @@ import {
   Undo2,
   Loader2,
   ShieldAlert,
+  ArrowUp,
+  ArrowDown,
+  ExternalLink,
 } from 'lucide-react';
 import {
   ColumnDef,
@@ -53,6 +56,12 @@ import {
 import { GridApplyOutcome } from './SqlEditorTab';
 import { SqlCodeEditor } from './SqlCodeEditor';
 import { downloadTextFile, rowsToCsv, rowsToSqlInserts } from '../utils/exportUtils';
+import {
+  desktopLoadDependencies,
+  desktopReadBlob,
+  DesktopBlobReadResponse,
+} from '../engine/desktopFirebird';
+import { sqlLiteral } from '../engine/sqlUtils';
 
 interface TableEditorTabProps {
   db: FirebirdDatabase;
@@ -120,14 +129,33 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
   const [newIdxUnique, setNewIdxUnique] = useState(false);
   const [newIdxDesc, setNewIdxDesc] = useState(false);
 
-  // Data tab pagination & SQL WHERE filter
+  // Data tab pagination, deterministic ORDER BY, & visual SQL WHERE filter (#64)
   const [whereInput, setWhereInput] = useState('');
   const [appliedWhere, setAppliedWhere] = useState('');
+  const [sortCol, setSortCol] = useState<string>('');
+  const [sortDir, setSortDir] = useState<'ASC' | 'DESC'>('ASC');
+  const [filterCol, setFilterCol] = useState(table.columns[0]?.name || '');
+  const [filterOp, setFilterOp] = useState<'=' | '<>' | '>' | '<' | 'CONTAINING' | 'STARTING WITH' | 'IS NULL' | 'IS NOT NULL'>('CONTAINING');
+  const [filterVal, setFilterVal] = useState('');
   const [pageSize, setPageSize] = useState(100);
   const [pageIndex, setPageIndex] = useState(0);
   const [loadedRows, setLoadedRows] = useState<RowRecord[]>(table.rows);
   const [hasCustomQuery, setHasCustomQuery] = useState(false);
   const [loadingData, setLoadingData] = useState(false);
+
+  // Live binary BLOB inspector modal (#58, #64)
+  const [binaryBlobModal, setBinaryBlobModal] = useState<{
+    title: string;
+    data: DesktopBlobReadResponse;
+  } | null>(null);
+  const [loadingBlobCell, setLoadingBlobCell] = useState<string | null>(null);
+
+  // Live RDB$DEPENDENCIES (#65)
+  const [liveDeps, setLiveDeps] = useState<{
+    dependsOn: { objectName: string; objectType: string; fieldName?: string }[];
+    usedBy: { objectName: string; objectType: string; fieldName?: string }[];
+  } | null>(null);
+  const [loadingLiveDeps, setLoadingLiveDeps] = useState(false);
 
   // Unified Grid Staging state (gridEditEngine)
   const [stagedUpdates, setStagedUpdates] = useState<Record<number, Record<string, SqlValue>>>({});
@@ -136,6 +164,19 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
   const [activeCell, setActiveCell] = useState<ActiveCellEdit | null>(null);
   const [showDmlPreview, setShowDmlPreview] = useState(false);
   const [applyingDml, setApplyingDml] = useState(false);
+
+  const fkByColumn = useMemo(() => {
+    const map = new Map<string, { refTable: string; refColumn: string }>();
+    for (const c of table.constraints) {
+      if (c.type === 'FOREIGN KEY' && c.refTable && c.columns.length > 0) {
+        c.columns.forEach((col, i) => {
+          const refCol = c.refColumns?.[i] || c.refColumns?.[0] || col;
+          map.set(col, { refTable: c.refTable!, refColumn: refCol });
+        });
+      }
+    }
+    return map;
+  }, [table.constraints]);
 
   // Keep loadedRows synced with table.rows when user hasn't run a custom WHERE/page query
   useEffect(() => {
@@ -147,8 +188,12 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
   // Reset per-table state when switching tables
   useEffect(() => {
     setNewIdxCol(table.columns[0]?.name || '');
+    setFilterCol(table.columns[0]?.name || '');
+    setFilterVal('');
     setWhereInput('');
     setAppliedWhere('');
+    setSortCol('');
+    setSortDir('ASC');
     setPageIndex(0);
     setHasCustomQuery(false);
     setLoadedRows(table.rows);
@@ -159,8 +204,29 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
     setShowDmlPreview(false);
     setActionError(null);
     setActionInfo(null);
+    setLiveDeps(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [table.name, db.id]);
+
+  // Auto-load real RDB$DEPENDENCIES when opening DEPS tab on a connected database (#65)
+  useEffect(() => {
+    if (activeTab !== 'DEPS' || !db.connected) return;
+    let cancelled = false;
+    setLoadingLiveDeps(true);
+    void desktopLoadDependencies(db.id, table.name).then((res) => {
+      if (cancelled) return;
+      if (res.ok) {
+        setLiveDeps({
+          dependsOn: res.dependsOn || [],
+          usedBy: res.usedBy || [],
+        });
+      }
+      setLoadingLiveDeps(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, db.connected, db.id, table.name]);
 
   const runSqlOrReport = async (sql: string): Promise<boolean> => {
     const result = await onRunSql(sql);
@@ -172,21 +238,39 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
     return true;
   };
 
-  const buildSelectSql = (whereClause: string, limit: number, page: number) => {
+  const buildSelectSql = (
+    whereClause: string,
+    limit: number,
+    page: number,
+    orderCol = sortCol,
+    orderDir = sortDir
+  ) => {
     const skip = Math.max(0, page * limit);
     const trimmedWhere = whereClause.trim();
     const skipPart = skip > 0 ? ` SKIP ${skip}` : '';
     const wherePart = trimmedWhere ? ` WHERE ${trimmedWhere}` : '';
-    return `SELECT FIRST ${limit}${skipPart} * FROM ${quoteSqlIdentifier(table.name)}${wherePart}`;
+    const pkCols = table.columns.filter((c) => c.primaryKey).map((c) => quoteSqlIdentifier(c.name));
+    const orderPart = orderCol
+      ? ` ORDER BY ${quoteSqlIdentifier(orderCol)} ${orderDir}`
+      : pkCols.length > 0
+      ? ` ORDER BY ${pkCols.join(', ')}`
+      : '';
+    return `SELECT FIRST ${limit}${skipPart} * FROM ${quoteSqlIdentifier(table.name)}${wherePart}${orderPart}`;
   };
 
   const currentSelectSql = useMemo(
-    () => buildSelectSql(appliedWhere, pageSize, pageIndex),
+    () => buildSelectSql(appliedWhere, pageSize, pageIndex, sortCol, sortDir),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [table.name, appliedWhere, pageSize, pageIndex]
+    [table.name, appliedWhere, pageSize, pageIndex, sortCol, sortDir]
   );
 
-  const loadDataPage = async (whereClause: string, limit: number, page: number) => {
+  const loadDataPage = async (
+    whereClause: string,
+    limit: number,
+    page: number,
+    orderCol = sortCol,
+    orderDir = sortDir
+  ) => {
     if (!db.connected) {
       setActionError('Conecte-se ao banco de dados para carregar registros.');
       return;
@@ -194,7 +278,7 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
     setLoadingData(true);
     setActionError(null);
     try {
-      const sql = buildSelectSql(whereClause, limit, page);
+      const sql = buildSelectSql(whereClause, limit, page, orderCol, orderDir);
       const res = await onRunSql(sql);
       if (!res.success) {
         setActionError(res.error || 'Erro ao carregar dados da tabela.');
@@ -203,6 +287,8 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
       setAppliedWhere(whereClause);
       setPageSize(limit);
       setPageIndex(page);
+      setSortCol(orderCol);
+      setSortDir(orderDir);
       setHasCustomQuery(true);
       setLoadedRows(res.rows);
       setStagedUpdates({});
@@ -212,6 +298,74 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
     } finally {
       setLoadingData(false);
     }
+  };
+
+  const handleApplyVisualFilter = () => {
+    if (!filterCol) return;
+    const colRef = quoteSqlIdentifier(filterCol);
+    let expr = '';
+    if (filterOp === 'IS NULL' || filterOp === 'IS NOT NULL') {
+      expr = `${colRef} ${filterOp}`;
+    } else {
+      const colMeta = table.columns.find((c) => c.name === filterCol);
+      const isNum = colMeta && isNumericType(colMeta.dataType) && filterOp !== 'CONTAINING' && filterOp !== 'STARTING WITH';
+      const valTrim = filterVal.trim();
+      if (!valTrim) return;
+      const lit = isNum && !Number.isNaN(Number(valTrim.replace(',', '.')))
+        ? String(Number(valTrim.replace(',', '.')))
+        : sqlLiteral(valTrim);
+      expr = `${colRef} ${filterOp} ${lit}`;
+    }
+    const combined = whereInput.trim() ? `(${whereInput.trim()}) AND ${expr}` : expr;
+    setWhereInput(combined);
+    void loadDataPage(combined, pageSize, 0);
+  };
+
+  const handleInspectBlobCell = async (rowIdx: number, colName: string, fallbackVal: SqlValue) => {
+    const keyCols = editableTarget?.keyColumns || [];
+    const row = loadedRows[rowIdx];
+    const cellKey = `${rowIdx}:${colName}`;
+    if (db.connected && row && keyCols.length > 0 && window.ibforgeDesktop?.firebird?.readBlob) {
+      const whereParts = keyCols.map((kc) => {
+        const v = row[kc];
+        return v === null || v === undefined
+          ? `${quoteSqlIdentifier(kc)} IS NULL`
+          : `${quoteSqlIdentifier(kc)} = ${sqlLiteral(v)}`;
+      });
+      setLoadingBlobCell(cellKey);
+      try {
+        const res = await desktopReadBlob(db.id, {
+          tableName: table.name,
+          columnName: colName,
+          whereSql: whereParts.join(' AND '),
+        });
+        if (res.ok && res.isBinary) {
+          setBinaryBlobModal({ title: `${table.name}.${colName} [Linha ${rowIdx + 1}]`, data: res });
+          return;
+        }
+        if (res.ok && !res.isBinary && typeof res.text === 'string') {
+          onOpenBlob(`${table.name}.${colName} [Linha ${rowIdx + 1}]`, res.text, (updatedText) => {
+            setStagedUpdates((prev) => ({
+              ...prev,
+              [rowIdx]: { ...(prev[rowIdx] || {}), [colName]: updatedText },
+            }));
+          });
+          return;
+        }
+      } finally {
+        setLoadingBlobCell(null);
+      }
+    }
+    onOpenBlob(
+      `${table.name}.${colName} [Linha ${rowIdx + 1}]`,
+      String(fallbackVal ?? ''),
+      (updatedText) => {
+        setStagedUpdates((prev) => ({
+          ...prev,
+          [rowIdx]: { ...(prev[rowIdx] || {}), [colName]: updatedText },
+        }));
+      }
+    );
   };
 
   // Live DDL previews for Add Column and Add Index
@@ -1234,6 +1388,69 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
 
         {activeTab === 'DATA' && (
           <div className="space-y-3">
+            {/* Visual Filter Builder (#64) */}
+            <div className="p-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-[11px] font-semibold text-slate-500">Filtro Rápido:</span>
+              <select
+                aria-label="Coluna do filtro rápido"
+                value={filterCol}
+                onChange={(e) => setFilterCol(e.target.value)}
+                className="px-2 py-1 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+              >
+                {table.columns.map((c) => (
+                  <option key={c.name} value={c.name}>{c.name}</option>
+                ))}
+              </select>
+              <select
+                aria-label="Operador do filtro rápido"
+                value={filterOp}
+                onChange={(e) => setFilterOp(e.target.value as typeof filterOp)}
+                className="px-2 py-1 font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+              >
+                <option value="CONTAINING">CONTAINING</option>
+                <option value="STARTING WITH">STARTING WITH</option>
+                <option value="=">=</option>
+                <option value="<>">&lt;&gt;</option>
+                <option value=">">&gt;</option>
+                <option value="<">&lt;</option>
+                <option value="IS NULL">IS NULL</option>
+                <option value="IS NOT NULL">IS NOT NULL</option>
+              </select>
+              {filterOp !== 'IS NULL' && filterOp !== 'IS NOT NULL' && (
+                <input
+                  value={filterVal}
+                  onChange={(e) => setFilterVal(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleApplyVisualFilter();
+                    }
+                  }}
+                  placeholder="Valor..."
+                  className="px-2 py-1 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded font-mono w-40"
+                />
+              )}
+              <button
+                type="button"
+                onClick={handleApplyVisualFilter}
+                className="px-2.5 py-1 border border-blue-300 dark:border-blue-800 text-blue-700 dark:text-blue-300 rounded hover:bg-blue-50 dark:hover:bg-blue-950/50 font-medium"
+              >
+                + Adicionar ao WHERE
+              </button>
+              {whereInput.trim() && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWhereInput('');
+                    void loadDataPage('', pageSize, 0);
+                  }}
+                  className="px-2 py-1 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                >
+                  Limpar WHERE
+                </button>
+              )}
+            </div>
+
             {/* SQL WHERE Filter + FIRST/SKIP Pagination Bar */}
             <form
               onSubmit={(e) => {
@@ -1538,22 +1755,37 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
                     <th className="px-2 py-2 font-mono text-[11px] text-slate-400 w-10 text-right border-r border-slate-200 dark:border-slate-800">
                       #
                     </th>
-                    {table.columns.map((c) => (
-                      <th
-                        key={c.name}
-                        className="px-3 py-2 font-mono font-semibold whitespace-nowrap border-r border-slate-200 dark:border-slate-800"
-                      >
-                        <span className="inline-flex items-center gap-1">
-                          {c.primaryKey && (
-                            <KeyRound
-                              className="w-3 h-3 text-amber-500"
-                              aria-label="Chave primária"
-                            />
-                          )}
-                          {c.name}
-                        </span>
-                      </th>
-                    ))}
+                    {table.columns.map((c) => {
+                      const isSorted = sortCol === c.name;
+                      return (
+                        <th
+                          key={c.name}
+                          onClick={() => {
+                            const nextDir: 'ASC' | 'DESC' =
+                              isSorted && sortDir === 'ASC' ? 'DESC' : 'ASC';
+                            void loadDataPage(appliedWhere, pageSize, 0, c.name, nextDir);
+                          }}
+                          title={`Clique para ordenar no servidor por ${c.name}`}
+                          className="px-3 py-2 font-mono font-semibold whitespace-nowrap border-r border-slate-200 dark:border-slate-800 cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800 select-none"
+                        >
+                          <span className="inline-flex items-center gap-1">
+                            {c.primaryKey && (
+                              <KeyRound
+                                className="w-3 h-3 text-amber-500"
+                                aria-label="Chave primária"
+                              />
+                            )}
+                            {c.name}
+                            {isSorted &&
+                              (sortDir === 'ASC' ? (
+                                <ArrowUp className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                              ) : (
+                                <ArrowDown className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                              ))}
+                          </span>
+                        </th>
+                      );
+                    })}
                     <th className="px-2 py-2 text-right w-20">Ações</th>
                   </tr>
                 </thead>
@@ -1747,27 +1979,40 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
                                 ) : isBlob ? (
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      onOpenBlob(
-                                        `${table.name}.${col.name} [Linha ${idx + 1}]`,
-                                        String(val ?? ''),
-                                        (updatedText) => {
-                                          setStagedUpdates((prev) => ({
-                                            ...prev,
-                                            [idx]: { ...(prev[idx] || {}), [col.name]: updatedText },
-                                          }));
-                                        }
-                                      )
-                                    }
+                                    disabled={loadingBlobCell === `${idx}:${col.name}`}
+                                    onClick={() => void handleInspectBlobCell(idx, col.name, val)}
                                     className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline font-mono text-xs"
                                   >
-                                    <FileText className="w-3 h-3" />
+                                    {loadingBlobCell === `${idx}:${col.name}` ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <FileText className="w-3 h-3" />
+                                    )}
                                     <span className="truncate max-w-[180px]">
-                                      {val ? String(val).replace(/\n/g, ' ') : '(BLOB vazio)'}
+                                      {val ? String(val).replace(/\n/g, ' ') : '(BLOB)'}
                                     </span>
                                   </button>
                                 ) : (
-                                  renderCellDisplayValue(val, col.dataType)
+                                  <div className="inline-flex items-center gap-1.5">
+                                    {renderCellDisplayValue(val, col.dataType)}
+                                    {val !== null && val !== undefined && fkByColumn.has(col.name) && (
+                                      <button
+                                        type="button"
+                                        title={`Ir para ${fkByColumn.get(col.name)!.refTable} onde ${fkByColumn.get(col.name)!.refColumn} = ${String(val)}`}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          const fk = fkByColumn.get(col.name)!;
+                                          onOpenInSql(
+                                            `SELECT FIRST 100 * FROM ${quoteSqlIdentifier(fk.refTable)} WHERE ${quoteSqlIdentifier(fk.refColumn)} = ${sqlLiteral(val)};`,
+                                            true
+                                          );
+                                        }}
+                                        className="p-0.5 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 rounded"
+                                      >
+                                        <ExternalLink className="w-3 h-3" />
+                                      </button>
+                                    )}
+                                  </div>
                                 )}
                               </td>
                             );
@@ -1824,43 +2069,102 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
         )}
 
         {activeTab === 'DEPS' && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-xs">
-            <div>
-              <h3 className="font-display font-semibold text-slate-900 dark:text-slate-100 mb-2">
-                {table.name} depende de ({deps.dependsOn.length})
-              </h3>
-              <div className="border border-slate-200 dark:border-slate-800 rounded-md divide-y divide-slate-100 dark:divide-slate-800">
-                {deps.dependsOn.length === 0 ? (
-                  <div className="p-4 text-slate-400">Sem dependências externas.</div>
-                ) : (
-                  deps.dependsOn.map((d, i) => (
-                    <div key={i} className="px-3 py-2 flex items-center justify-between">
-                      <span className="font-mono font-semibold">{d.name}</span>
-                      <span className="text-slate-500">
-                        {d.type} · {d.relation}
-                      </span>
-                    </div>
-                  ))
-                )}
-              </div>
+          <div className="space-y-3 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="text-slate-500">
+                {liveDeps
+                  ? 'Dependências reais consultadas via RDB$DEPENDENCIES.'
+                  : 'Dependências inferidas dos metadados carregados.'}
+              </span>
+              {db.connected && (
+                <button
+                  type="button"
+                  disabled={loadingLiveDeps}
+                  onClick={() => {
+                    setLoadingLiveDeps(true);
+                    void desktopLoadDependencies(db.id, table.name).then((res) => {
+                      if (res.ok) {
+                        setLiveDeps({
+                          dependsOn: res.dependsOn || [],
+                          usedBy: res.usedBy || [],
+                        });
+                      }
+                      setLoadingLiveDeps(false);
+                    });
+                  }}
+                  className="px-2.5 py-1 border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1"
+                >
+                  <RefreshCw className={`w-3 h-3 ${loadingLiveDeps ? 'animate-spin' : ''}`} />
+                  Consultar RDB$DEPENDENCIES
+                </button>
+              )}
             </div>
-            <div>
-              <h3 className="font-display font-semibold text-slate-900 dark:text-slate-100 mb-2">
-                Objetos que dependem de {table.name} ({deps.dependedBy.length})
-              </h3>
-              <div className="border border-slate-200 dark:border-slate-800 rounded-md divide-y divide-slate-100 dark:divide-slate-800">
-                {deps.dependedBy.length === 0 ? (
-                  <div className="p-4 text-slate-400">Nenhum objeto dependente encontrado.</div>
-                ) : (
-                  deps.dependedBy.map((d, i) => (
-                    <div key={i} className="px-3 py-2 flex items-center justify-between">
-                      <span className="font-mono font-semibold">{d.name}</span>
-                      <span className="text-slate-500">
-                        {d.type} · {d.relation}
-                      </span>
-                    </div>
-                  ))
-                )}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div>
+                <h3 className="font-display font-semibold text-slate-900 dark:text-slate-100 mb-2">
+                  {table.name} depende de ({liveDeps ? liveDeps.dependsOn.length : deps.dependsOn.length})
+                </h3>
+                <div className="border border-slate-200 dark:border-slate-800 rounded-md divide-y divide-slate-100 dark:divide-slate-800">
+                  {liveDeps ? (
+                    liveDeps.dependsOn.length === 0 ? (
+                      <div className="p-4 text-slate-400">Sem dependências em RDB$DEPENDENCIES.</div>
+                    ) : (
+                      liveDeps.dependsOn.map((d, i) => (
+                        <div key={i} className="px-3 py-2 flex items-center justify-between">
+                          <span className="font-mono font-semibold">{d.objectName}</span>
+                          <span className="text-slate-500">
+                            {d.objectType}
+                            {d.fieldName ? ` · ${d.fieldName}` : ''}
+                          </span>
+                        </div>
+                      ))
+                    )
+                  ) : deps.dependsOn.length === 0 ? (
+                    <div className="p-4 text-slate-400">Sem dependências externas.</div>
+                  ) : (
+                    deps.dependsOn.map((d, i) => (
+                      <div key={i} className="px-3 py-2 flex items-center justify-between">
+                        <span className="font-mono font-semibold">{d.name}</span>
+                        <span className="text-slate-500">
+                          {d.type} · {d.relation}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+              <div>
+                <h3 className="font-display font-semibold text-slate-900 dark:text-slate-100 mb-2">
+                  Objetos que dependem de {table.name} ({liveDeps ? liveDeps.usedBy.length : deps.dependedBy.length})
+                </h3>
+                <div className="border border-slate-200 dark:border-slate-800 rounded-md divide-y divide-slate-100 dark:divide-slate-800">
+                  {liveDeps ? (
+                    liveDeps.usedBy.length === 0 ? (
+                      <div className="p-4 text-slate-400">Nenhum objeto dependente em RDB$DEPENDENCIES.</div>
+                    ) : (
+                      liveDeps.usedBy.map((d, i) => (
+                        <div key={i} className="px-3 py-2 flex items-center justify-between">
+                          <span className="font-mono font-semibold">{d.objectName}</span>
+                          <span className="text-slate-500">
+                            {d.objectType}
+                            {d.fieldName ? ` · ${d.fieldName}` : ''}
+                          </span>
+                        </div>
+                      ))
+                    )
+                  ) : deps.dependedBy.length === 0 ? (
+                    <div className="p-4 text-slate-400">Nenhum objeto dependente encontrado.</div>
+                  ) : (
+                    deps.dependedBy.map((d, i) => (
+                      <div key={i} className="px-3 py-2 flex items-center justify-between">
+                        <span className="font-mono font-semibold">{d.name}</span>
+                        <span className="text-slate-500">
+                          {d.type} · {d.relation}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -1954,6 +2258,64 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
           </div>
         )}
       </div>
+
+      {/* Binary BLOB Inspector Modal (#58, #64) */}
+      {binaryBlobModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={binaryBlobModal.title}
+          className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4"
+        >
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden text-xs">
+            <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                  {binaryBlobModal.title}
+                </div>
+                <div className="text-[11px] text-slate-500 font-mono">
+                  MIME: {binaryBlobModal.data.mimeType || 'application/octet-stream'} ·{' '}
+                  {binaryBlobModal.data.byteLength ?? 0} bytes
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                {binaryBlobModal.data.base64 && (
+                  <a
+                    href={`data:${binaryBlobModal.data.mimeType || 'application/octet-stream'};base64,${binaryBlobModal.data.base64}`}
+                    download={`${table.name.toLowerCase()}_blob.bin`}
+                    className="px-2.5 py-1 bg-blue-700 text-white rounded font-medium inline-flex items-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Baixar Binário
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setBinaryBlobModal(null)}
+                  className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="p-4 overflow-auto flex-1 space-y-3">
+              {binaryBlobModal.data.base64 &&
+              binaryBlobModal.data.mimeType?.startsWith('image/') ? (
+                <img
+                  src={`data:${binaryBlobModal.data.mimeType};base64,${binaryBlobModal.data.base64}`}
+                  alt={binaryBlobModal.title}
+                  className="max-w-full max-h-[55vh] mx-auto rounded border border-slate-200 dark:border-slate-800"
+                />
+              ) : (
+                <pre className="p-3 bg-slate-950 text-slate-200 rounded font-mono text-[11px] whitespace-pre-wrap break-all max-h-[55vh] overflow-auto">
+                  {binaryBlobModal.data.base64
+                    ? `Base64 (primeiros 4000 chars):\n${binaryBlobModal.data.base64.slice(0, 4000)}`
+                    : '(BLOB vazio)'}
+                </pre>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

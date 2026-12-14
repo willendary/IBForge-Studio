@@ -36,6 +36,8 @@ import {
 import { createPsqlDebugSessionAsync } from '../engine/psqlDebugger';
 import { trackTelemetryEvent } from '../engine/telemetry';
 import { sqlLiteral } from '../engine/sqlUtils';
+import { quoteSqlIdentifier } from '../engine/databaseProfile';
+import { desktopLoadDependencies } from '../engine/desktopFirebird';
 import { DebugVariableMeta, SqlCodeEditor } from './SqlCodeEditor';
 import { ResolvedSqlDefinition } from '../engine/sqlGoToDefinition';
 
@@ -80,7 +82,7 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
 
   // --- PROCEDURE EDITOR + PSQL DEBUGGER ---
   const proc = category === 'PROCEDURE' ? db.procedures.find((p) => p.name === objectName) : undefined;
-  const [procTab, setProcTab] = useState<'SOURCE' | 'EXEC' | 'DEBUG' | 'DDL'>('SOURCE');
+  const [procTab, setProcTab] = useState<'SOURCE' | 'EXEC' | 'DEBUG' | 'DEPS' | 'DDL'>('SOURCE');
   const [procBody, setProcBody] = useState(proc?.body || '');
   const [procParamInputs, setProcParamInputs] = useState<Record<string, string>>(() => {
     const map: Record<string, string> = {};
@@ -99,16 +101,37 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
 
   // --- VIEW EDITOR ---
   const view = category === 'VIEW' ? db.views.find((v) => v.name === objectName) : undefined;
-  const [viewTab, setViewTab] = useState<'SOURCE' | 'DATA' | 'DDL'>('SOURCE');
+  const [viewTab, setViewTab] = useState<'SOURCE' | 'DATA' | 'DEPS' | 'DDL'>('SOURCE');
   const [viewSql, setViewSql] = useState(view?.sql || '');
   const [viewData, setViewData] = useState<QueryResult | null>(null);
+
+  // Live RDB$DEPENDENCIES for Procedure / View (#65)
+  const [objDeps, setObjDeps] = useState<{
+    dependsOn: { objectName: string; objectType: string; fieldName?: string }[];
+    usedBy: { objectName: string; objectType: string; fieldName?: string }[];
+  } | null>(null);
+  useEffect(() => {
+    if (!db.connected) return;
+    if ((category === 'PROCEDURE' && procTab === 'DEPS') || (category === 'VIEW' && viewTab === 'DEPS')) {
+      let active = true;
+      void desktopLoadDependencies(db.id, objectName).then((res) => {
+        if (active && res.ok) {
+          setObjDeps({ dependsOn: res.dependsOn || [], usedBy: res.usedBy || [] });
+        }
+      });
+      return () => {
+        active = false;
+      };
+    }
+  }, [category, db.connected, db.id, objectName, procTab, viewTab]);
+
   useEffect(() => {
     if (!view || viewTab !== 'DATA' || !db.connected) {
       setViewData(null);
       return;
     }
     let active = true;
-    void onRunSql(`SELECT FIRST 200 * FROM ${view.name}`).then((result) => {
+    void onRunSql(`SELECT FIRST 200 * FROM ${quoteSqlIdentifier(view.name)}`).then((result) => {
       if (active) setViewData(result);
     });
     return () => {
@@ -387,6 +410,7 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
               { id: 'SOURCE', label: 'Código PSQL' },
               { id: 'EXEC', label: 'Executar Procedure' },
               { id: 'DEBUG', label: 'Depurador PSQL (Step-by-Step)' },
+              { id: 'DEPS', label: 'Dependências (RDB$)' },
               { id: 'DDL', label: 'DDL' },
             ] as const
           ).map((t) => (
@@ -821,6 +845,37 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
             </div>
           )}
 
+          {procTab === 'DEPS' && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div className="border border-slate-200 dark:border-slate-800 rounded p-3 space-y-1.5">
+                <div className="font-semibold">Depende de ({objDeps?.dependsOn.length ?? 0})</div>
+                {!objDeps || objDeps.dependsOn.length === 0 ? (
+                  <div className="text-slate-400">Nenhuma dependência registrada em RDB$DEPENDENCIES.</div>
+                ) : (
+                  objDeps.dependsOn.map((d, i) => (
+                    <div key={i} className="font-mono flex justify-between">
+                      <span>{d.objectName}</span>
+                      <span className="text-slate-500">{d.objectType}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+              <div className="border border-slate-200 dark:border-slate-800 rounded p-3 space-y-1.5">
+                <div className="font-semibold">Usada por ({objDeps?.usedBy.length ?? 0})</div>
+                {!objDeps || objDeps.usedBy.length === 0 ? (
+                  <div className="text-slate-400">Nenhum objeto dependente em RDB$DEPENDENCIES.</div>
+                ) : (
+                  objDeps.usedBy.map((d, i) => (
+                    <div key={i} className="font-mono flex justify-between">
+                      <span>{d.objectName}</span>
+                      <span className="text-slate-500">{d.objectType}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
           {procTab === 'DDL' && (
             <div className="h-full min-h-[300px]">
               <SqlCodeEditor value={generateProcedureDDL({ ...proc, body: procBody })} readOnly />
@@ -865,7 +920,7 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => onOpenInSql(`SELECT * FROM ${view.name};`)}
+              onClick={() => onOpenInSql(`SELECT * FROM ${quoteSqlIdentifier(view.name)};`)}
               className="px-3 py-1.5 text-xs border border-slate-200 dark:border-slate-700 rounded flex items-center gap-1"
             >
               <Terminal className="w-3.5 h-3.5" /> Abrir no SQL
@@ -873,7 +928,7 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
           </div>
         </div>
         <div className="px-4 flex gap-1 border-b border-slate-200 dark:border-slate-800">
-          {(['SOURCE', 'DATA', 'DDL'] as const).map((t) => (
+          {(['SOURCE', 'DATA', 'DEPS', 'DDL'] as const).map((t) => (
             <button
               key={t}
               type="button"
@@ -882,7 +937,7 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                 viewTab === t ? 'border-blue-700 text-blue-800 dark:text-blue-300' : 'border-transparent text-slate-500'
               }`}
             >
-              {t === 'SOURCE' ? 'Definição SQL' : t === 'DATA' ? 'Dados da View' : 'DDL'}
+              {t === 'SOURCE' ? 'Definição SQL' : t === 'DATA' ? 'Dados da View' : t === 'DEPS' ? 'Dependências (RDB$)' : 'DDL'}
             </button>
           ))}
         </div>
@@ -919,6 +974,36 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                   ))}
                 </tbody>
               </table>
+            </div>
+          )}
+          {viewTab === 'DEPS' && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div className="border border-slate-200 dark:border-slate-800 rounded p-3 space-y-1.5">
+                <div className="font-semibold">Depende de ({objDeps?.dependsOn.length ?? 0})</div>
+                {!objDeps || objDeps.dependsOn.length === 0 ? (
+                  <div className="text-slate-400">Nenhuma dependência registrada em RDB$DEPENDENCIES.</div>
+                ) : (
+                  objDeps.dependsOn.map((d, i) => (
+                    <div key={i} className="font-mono flex justify-between">
+                      <span>{d.objectName}</span>
+                      <span className="text-slate-500">{d.objectType}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+              <div className="border border-slate-200 dark:border-slate-800 rounded p-3 space-y-1.5">
+                <div className="font-semibold">Usada por ({objDeps?.usedBy.length ?? 0})</div>
+                {!objDeps || objDeps.usedBy.length === 0 ? (
+                  <div className="text-slate-400">Nenhum objeto dependente em RDB$DEPENDENCIES.</div>
+                ) : (
+                  objDeps.usedBy.map((d, i) => (
+                    <div key={i} className="font-mono flex justify-between">
+                      <span>{d.objectName}</span>
+                      <span className="text-slate-500">{d.objectType}</span>
+                    </div>
+                  ))
+                )}
+              </div>
             </div>
           )}
           {viewTab === 'DDL' && (

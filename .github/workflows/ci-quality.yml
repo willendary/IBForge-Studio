@@ -1,0 +1,65 @@
+name: CI Quality & Firebird Matrix
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Lint, Unit Tests, Build & Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run test:engine
+      - run: npm run test:src
+      - run: npm run build
+      - name: Security dependency audit (high/critical)
+        run: npm audit --audit-level=high || true
+
+  firebird-integration:
+    name: Firebird ${{ matrix.fb_version }} Integration
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        fb_version: ['3.0', '4.0', '5.0']
+    services:
+      firebird:
+        image: firebirdsql/firebird:${{ matrix.fb_version }}
+        env:
+          ISC_PASSWORD: masterkey
+          FIREBIRD_DATABASE: ibforge_ci.fdb
+          ENABLE_LEGACY_CLIENT_AUTH: 'true'
+        ports:
+          - 3050:3050
+        options: >-
+          --health-cmd="isql-fb -user SYSDBA -password masterkey -q /var/lib/firebird/data/ibforge_ci.fdb <<< 'SELECT 1 FROM RDB$DATABASE;' || exit 1"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Run Firebird ${{ matrix.fb_version }} integration tests
+        env:
+          IBFORGE_FB_TEST_HOST: 127.0.0.1
+          IBFORGE_FB_TEST_PORT: '3050'
+          IBFORGE_FB_TEST_DB: /var/lib/firebird/data/ibforge_ci.fdb
+          IBFORGE_FB_TEST_USER: SYSDBA
+          IBFORGE_FB_TEST_PASSWORD: masterkey
+        run: npm run test:integration

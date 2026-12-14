@@ -85,6 +85,7 @@ interface DatabaseExplorerProps {
   onSelectDb: (dbId: string) => void;
   onToggleConnect: (dbId: string) => void;
   onRefreshMetadata?: (dbId: string) => void;
+  onRefreshCategory?: (dbId: string, category: ObjectCategory) => void;
   onDuplicateDb?: (dbId: string) => void;
   onRevealDbFolder?: (dbId: string) => void;
   onDropObject?: (dbId: string, category: ObjectCategory, objectName: string) => void;
@@ -183,6 +184,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
   onSelectDb,
   onToggleConnect,
   onRefreshMetadata,
+  onRefreshCategory,
   onDuplicateDb,
   onRevealDbFolder,
   onDropObject,
@@ -333,6 +335,8 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
     'db-prod:GENERATOR': false,
     'db-prod:DOMAIN': false,
   });
+  const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
+  const [refreshingCatKey, setRefreshingCatKey] = useState<string | null>(null);
 
   // Auto-expand databases (and their parent folders) when they transition to connected
   useEffect(() => {
@@ -1050,17 +1054,39 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                         ({filteredItems.length})
                       </span>
                     </button>
-                    {cat.creatable && (
-                      <button
-                        type="button"
-                        aria-label={`Novo ${cat.label} em ${db.alias}`}
-                        title={`Novo ${cat.label}`}
-                        onClick={() => onCreateObject(db.id, cat.key)}
-                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded text-slate-500 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-200 dark:hover:bg-slate-700 transition-opacity"
-                      >
-                        <Plus className="w-3 h-3" />
-                      </button>
-                    )}
+                    <div className="flex items-center gap-0.5">
+                      {onRefreshCategory && cat.key !== 'SYSTEM_TABLE' && (
+                        <button
+                          type="button"
+                          aria-label={`Atualizar ${cat.label} em ${db.alias}`}
+                          title={`Atualizar apenas ${cat.label}`}
+                          onClick={() => {
+                            setRefreshingCatKey(nodeKey);
+                            onRefreshCategory(db.id, cat.key);
+                            window.setTimeout(
+                              () => setRefreshingCatKey((cur) => (cur === nodeKey ? null : cur)),
+                              700
+                            );
+                          }}
+                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded text-slate-500 hover:text-emerald-700 dark:hover:text-emerald-400 hover:bg-slate-200 dark:hover:bg-slate-700 transition-opacity"
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 ${refreshingCatKey === nodeKey ? 'animate-spin' : ''}`}
+                          />
+                        </button>
+                      )}
+                      {cat.creatable && (
+                        <button
+                          type="button"
+                          aria-label={`Novo ${cat.label} em ${db.alias}`}
+                          title={`Novo ${cat.label}`}
+                          onClick={() => onCreateObject(db.id, cat.key)}
+                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded text-slate-500 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-200 dark:hover:bg-slate-700 transition-opacity"
+                        >
+                          <Plus className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {nodeOpen && (
@@ -1073,40 +1099,150 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                         filteredItems.map((it) => {
                           const itemKey = `${db.id}:${cat.key}:${it.name}`;
                           const isKeyboardSelected = activeMatchKey === itemKey;
+                          const isTable = cat.key === 'TABLE';
+                          const tableExpanded = isTable && Boolean(expandedTables[itemKey]);
+                          const tableMeta = isTable
+                            ? db.tables.find((t) => t.name === it.name)
+                            : undefined;
+                          const tableTriggers = isTable
+                            ? db.triggers.filter((tr) => tr.tableName === it.name)
+                            : [];
+
                           return (
-                            <button
-                              key={it.name}
-                              ref={(el) => {
-                                if (el) itemRefs.current.set(itemKey, el);
-                                else itemRefs.current.delete(itemKey);
-                              }}
-                              type="button"
-                              onClick={() => openMatchItem(db.id, cat.key, it.name)}
-                              onContextMenu={(e) =>
-                                openPositionedMenu(e, 236, 276, (x, y) => ({
-                                  kind: 'OBJECT',
-                                  x,
-                                  y,
-                                  dbId: db.id,
-                                  category: cat.key,
-                                  objectName: it.name,
-                                }))
-                              }
-                              className={`w-full px-2 py-1 rounded text-left text-[12px] font-mono flex items-center justify-between gap-2 transition-colors ${
-                                isKeyboardSelected
-                                  ? 'bg-blue-100 dark:bg-blue-900/70 text-blue-900 dark:text-blue-100 ring-1 ring-blue-500/60'
-                                  : 'text-slate-700 dark:text-slate-300 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-800 dark:hover:text-blue-200'
-                              }`}
-                            >
-                              <span className="truncate">
-                                {renderHighlightedName(it.name, normFilter)}
-                              </span>
-                              {it.sub && (
-                                <span className="text-[10px] text-slate-400 dark:text-slate-500 shrink-0">
-                                  {it.sub}
-                                </span>
+                            <div key={it.name}>
+                              <div className="flex items-center gap-0.5">
+                                {isTable && (
+                                  <button
+                                    type="button"
+                                    aria-label={
+                                      tableExpanded
+                                        ? `Recolher estrutura de ${it.name}`
+                                        : `Expandir estrutura de ${it.name}`
+                                    }
+                                    onClick={() =>
+                                      setExpandedTables((prev) => ({
+                                        ...prev,
+                                        [itemKey]: !prev[itemKey],
+                                      }))
+                                    }
+                                    className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded shrink-0"
+                                  >
+                                    {tableExpanded ? (
+                                      <ChevronDown className="w-3 h-3" />
+                                    ) : (
+                                      <ChevronRight className="w-3 h-3" />
+                                    )}
+                                  </button>
+                                )}
+                                <button
+                                  ref={(el) => {
+                                    if (el) itemRefs.current.set(itemKey, el);
+                                    else itemRefs.current.delete(itemKey);
+                                  }}
+                                  type="button"
+                                  onClick={() => openMatchItem(db.id, cat.key, it.name)}
+                                  onContextMenu={(e) =>
+                                    openPositionedMenu(e, 236, 276, (x, y) => ({
+                                      kind: 'OBJECT',
+                                      x,
+                                      y,
+                                      dbId: db.id,
+                                      category: cat.key,
+                                      objectName: it.name,
+                                    }))
+                                  }
+                                  className={`flex-1 min-w-0 px-2 py-1 rounded text-left text-[12px] font-mono flex items-center justify-between gap-2 transition-colors ${
+                                    isKeyboardSelected
+                                      ? 'bg-blue-100 dark:bg-blue-900/70 text-blue-900 dark:text-blue-100 ring-1 ring-blue-500/60'
+                                      : 'text-slate-700 dark:text-slate-300 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-800 dark:hover:text-blue-200'
+                                  }`}
+                                >
+                                  <span className="truncate">
+                                    {renderHighlightedName(it.name, normFilter)}
+                                  </span>
+                                  {it.sub && (
+                                    <span className="text-[10px] text-slate-400 dark:text-slate-500 shrink-0">
+                                      {it.sub}
+                                    </span>
+                                  )}
+                                </button>
+                              </div>
+
+                              {/* Inline Table Sub-nodes: Colunas, Restrições, Índices, Triggers (#65) */}
+                              {tableExpanded && tableMeta && (
+                                <div className="pl-5 py-1 space-y-1 text-[11px] border-l border-slate-200 dark:border-slate-800 ml-2">
+                                  <div>
+                                    <div className="text-[10px] font-sans font-semibold uppercase tracking-wide text-slate-400 px-1">
+                                      Colunas ({tableMeta.columns.length})
+                                    </div>
+                                    <div className="space-y-0.5 pl-1">
+                                      {tableMeta.columns.map((col) => (
+                                        <div
+                                          key={col.name}
+                                          className="flex items-center justify-between gap-1 px-1 py-0.5 rounded font-mono text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60"
+                                        >
+                                          <span className="truncate flex items-center gap-1">
+                                            {col.primaryKey && (
+                                              <span className="text-[9px] font-sans font-bold text-amber-600 dark:text-amber-400">
+                                                PK
+                                              </span>
+                                            )}
+                                            <span className="truncate">{col.name}</span>
+                                          </span>
+                                          <span className="text-[10px] text-slate-400 shrink-0">
+                                            {col.dataType}
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </div>
+
+                                  {tableMeta.indices.length > 0 && (
+                                    <div>
+                                      <div className="text-[10px] font-sans font-semibold uppercase tracking-wide text-slate-400 px-1">
+                                        Índices ({tableMeta.indices.length})
+                                      </div>
+                                      <div className="space-y-0.5 pl-1">
+                                        {tableMeta.indices.map((idx) => (
+                                          <div
+                                            key={idx.name}
+                                            className="flex items-center justify-between gap-1 px-1 py-0.5 font-mono text-slate-600 dark:text-slate-400"
+                                          >
+                                            <span className="truncate">{idx.name}</span>
+                                            {!idx.active && (
+                                              <span className="text-[9px] text-amber-600">inativo</span>
+                                            )}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {tableTriggers.length > 0 && (
+                                    <div>
+                                      <div className="text-[10px] font-sans font-semibold uppercase tracking-wide text-slate-400 px-1">
+                                        Triggers ({tableTriggers.length})
+                                      </div>
+                                      <div className="space-y-0.5 pl-1">
+                                        {tableTriggers.map((tr) => (
+                                          <button
+                                            key={tr.name}
+                                            type="button"
+                                            onClick={() => onOpenObject(db.id, 'TRIGGER', tr.name)}
+                                            className="w-full flex items-center justify-between gap-1 px-1 py-0.5 rounded text-left font-mono text-slate-600 dark:text-slate-400 hover:bg-blue-50 dark:hover:bg-blue-950/50"
+                                          >
+                                            <span className="truncate">{tr.name}</span>
+                                            {!tr.active && (
+                                              <span className="text-[9px] text-amber-600">inativa</span>
+                                            )}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
                               )}
-                            </button>
+                            </div>
                           );
                         })
                       )}

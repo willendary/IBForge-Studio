@@ -16,6 +16,9 @@ const {
   versionFromInstallerName,
 } = require('./updateSecurity.cjs');
 const { createTelemetryClient, loadBundledTelemetryConfig } = require('./telemetry.cjs');
+const { parseFileArgFromArgv } = require('./fileAssociation.cjs');
+const { createLogger } = require('./logger.cjs');
+const { createAiProvider } = require('./aiProvider.cjs');
 
 let mainWindow = null;
 let splashWindow = null;
@@ -23,6 +26,44 @@ let splashShownAt = null;
 let splashReadyPromise = null;
 let localServer = null;
 let telemetryClient = null;
+let appLogger = null;
+let aiProvider = null;
+let pendingOpenFile = parseFileArgFromArgv(process.argv);
+const approvedSqlPaths = new Set();
+
+function rememberApprovedPath(filePath) {
+  if (!filePath) return;
+  try {
+    approvedSqlPaths.add(path.resolve(String(filePath)));
+  } catch {
+    // ignore
+  }
+}
+
+if (pendingOpenFile && pendingOpenFile.filePath) {
+  rememberApprovedPath(pendingOpenFile.filePath);
+}
+
+// Ensure single instance & route OS file-association double-clicks to the active window (#55)
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', (_event, commandLine) => {
+    const incoming = parseFileArgFromArgv(commandLine);
+    if (incoming) {
+      pendingOpenFile = incoming;
+      rememberApprovedPath(incoming.filePath);
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send('ibforge:open-file-event', incoming);
+      }
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+}
 
 function getAppIcon() {
   const candidates = [
@@ -61,6 +102,7 @@ function createSplashWindow() {
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
 
@@ -171,7 +213,19 @@ function registerCredentialsIpc() {
 
 const MAX_SQL_FILE_BYTES = 20 * 1024 * 1024; // 20 MB guard
 
+function isForbiddenWritePath(resolvedPath) {
+  const updatesDir = getUpdatesTempDir();
+  const userDataDir = app.getPath('userData');
+  return isPathInside(updatesDir, resolvedPath) || isPathInside(userDataDir, resolvedPath);
+}
+
 function registerSqlFileIpc() {
+  ipcMain.handle('ibforge:get-pending-open-file', () => {
+    const current = pendingOpenFile;
+    pendingOpenFile = null;
+    return current || null;
+  });
+
   ipcMain.handle('ibforge:file-open-sql', async (_event, defaultPath) => {
     try {
       const targetWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
@@ -189,6 +243,7 @@ function registerSqlFileIpc() {
         return { ok: true, canceled: true };
       }
       const filePath = result.filePaths[0];
+      rememberApprovedPath(filePath);
       const stat = fs.statSync(filePath);
       if (stat.size > MAX_SQL_FILE_BYTES) {
         return { ok: false, error: 'Arquivo SQL excede o limite de 20 MB.' };
@@ -209,21 +264,29 @@ function registerSqlFileIpc() {
   ipcMain.handle('ibforge:file-read-sql', async (_event, targetPath) => {
     try {
       const filePath = String(targetPath || '').trim();
-      if (!filePath || !fs.existsSync(filePath)) {
+      if (!filePath) return { ok: false, error: 'Caminho de arquivo inválido.' };
+      const resolved = path.resolve(filePath);
+      if (!approvedSqlPaths.has(resolved)) {
+        return {
+          ok: false,
+          error: 'Leitura direta recusada por segurança. Abra o arquivo através do diálogo do sistema.',
+        };
+      }
+      if (!fs.existsSync(resolved)) {
         return { ok: false, error: 'Arquivo não encontrado no disco.' };
       }
-      const stat = fs.statSync(filePath);
+      const stat = fs.statSync(resolved);
       if (!stat.isFile()) {
         return { ok: false, error: 'O caminho selecionado não é um arquivo.' };
       }
       if (stat.size > MAX_SQL_FILE_BYTES) {
         return { ok: false, error: 'Arquivo SQL excede o limite de 20 MB.' };
       }
-      const buf = fs.readFileSync(filePath);
+      const buf = fs.readFileSync(resolved);
       return {
         ok: true,
-        filePath,
-        fileName: path.basename(filePath),
+        filePath: resolved,
+        fileName: path.basename(resolved),
         base64: buf.toString('base64'),
       };
     } catch (err) {
@@ -236,13 +299,26 @@ function registerSqlFileIpc() {
       const filePath = String(payload?.filePath || '').trim();
       const base64 = String(payload?.base64 || '');
       if (!filePath) return { ok: false, error: 'Caminho de arquivo inválido.' };
+      const resolved = path.resolve(filePath);
+      if (!approvedSqlPaths.has(resolved)) {
+        return {
+          ok: false,
+          error: 'Gravação recusada: utilize "Salvar Como" para autorizar este destino.',
+        };
+      }
+      if (isForbiddenWritePath(resolved)) {
+        return {
+          ok: false,
+          error: 'Gravação bloqueada em diretórios internos protegidos do IBForge Studio.',
+        };
+      }
       const buf = Buffer.from(base64, 'base64');
-      fs.writeFileSync(filePath, buf);
+      fs.writeFileSync(resolved, buf);
       return {
         ok: true,
         canceled: false,
-        filePath,
-        fileName: path.basename(filePath),
+        filePath: resolved,
+        fileName: path.basename(resolved),
       };
     } catch (err) {
       return errorPayload(err);
@@ -266,14 +342,66 @@ function registerSqlFileIpc() {
       if (result.canceled || !result.filePath) {
         return { ok: true, canceled: true };
       }
+      const resolved = path.resolve(result.filePath);
+      if (isForbiddenWritePath(resolved)) {
+        return {
+          ok: false,
+          error: 'Não é permitido salvar scripts dentro de pastas internas do sistema.',
+        };
+      }
+      rememberApprovedPath(resolved);
       const buf = Buffer.from(base64, 'base64');
-      fs.writeFileSync(result.filePath, buf);
+      fs.writeFileSync(resolved, buf);
       return {
         ok: true,
         canceled: false,
-        filePath: result.filePath,
-        fileName: path.basename(result.filePath),
+        filePath: resolved,
+        fileName: path.basename(resolved),
       };
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:export-git-bundle', async (_event, payload) => {
+    try {
+      const targetWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const files = Array.isArray(payload?.files) ? payload.files : [];
+      if (files.length === 0) {
+        return { ok: false, error: 'Nenhum objeto DDL disponível para exportar.' };
+      }
+      const picked = await dialog.showOpenDialog(targetWin, {
+        title: 'Selecionar pasta destino para exportação Git-per-Object',
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      if (picked.canceled || !picked.filePaths || picked.filePaths.length === 0) {
+        return { ok: true, canceled: true };
+      }
+      const rootDir = path.resolve(picked.filePaths[0]);
+      if (isForbiddenWritePath(rootDir)) {
+        return { ok: false, error: 'Pasta protegida não pode ser utilizada como destino.' };
+      }
+      let written = 0;
+      for (const item of files) {
+        const rel = String(item?.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
+        if (!rel || rel.includes('..')) continue;
+        const dest = path.resolve(rootDir, rel);
+        if (!isPathInside(rootDir, dest)) continue;
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, String(item?.content || ''), 'utf-8');
+        written++;
+      }
+      if (payload?.readmeContent) {
+        const readmeDest = path.resolve(rootDir, 'README.md');
+        if (isPathInside(rootDir, readmeDest)) {
+          fs.writeFileSync(readmeDest, String(payload.readmeContent), 'utf-8');
+          written++;
+        }
+      }
+      if (appLogger) {
+        appLogger.info('git-export', `Exported ${written} DDL files to folder`, { written });
+      }
+      return { ok: true, canceled: false, directory: rootDir, written };
     } catch (err) {
       return errorPayload(err);
     }
@@ -529,13 +657,11 @@ async function verifyInstallerDigest(filePath, asset) {
 function registerUpdaterIpc() {
   ipcMain.handle('ibforge:get-version', () => app.getVersion());
 
-  ipcMain.handle('ibforge:check-update', async (_event, githubRepo) => {
+  ipcMain.handle('ibforge:check-update', async () => {
     try {
-      const cleanRepo = String(githubRepo || '').trim();
-      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleanRepo)) {
-        return { ok: false, error: 'Informe o repositório no formato usuario/repositorio.' };
-      }
-      const release = await fetchJsonHttps(`https://api.github.com/repos/${cleanRepo}/releases/latest`);
+      const release = await fetchJsonHttps(
+        `https://api.github.com/repos/${OFFICIAL_GITHUB_REPO}/releases/latest`
+      );
       return { ok: true, release };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'Erro ao consultar GitHub Releases.' };
@@ -835,29 +961,73 @@ function registerFirebirdIpc() {
     try {
       return await firebirdEngine.loadMetadata(dbId);
     } catch (err) {
+      if (appLogger) appLogger.error('firebird', 'Metadata load failed', { dbId, error: err.message });
       return errorPayload(err);
     }
   });
 
-  ipcMain.handle('ibforge:db-commit', async (_event, dbId) => {
+  ipcMain.handle('ibforge:db-metadata-category', async (_event, payload) => {
     try {
-      return await firebirdEngine.commit({ id: dbId });
+      return await firebirdEngine.loadMetadataCategory(payload?.id, payload?.category);
     } catch (err) {
       return errorPayload(err);
     }
   });
 
-  ipcMain.handle('ibforge:db-rollback', async (_event, dbId) => {
+  ipcMain.handle('ibforge:db-dependencies', async (_event, payload) => {
     try {
-      return await firebirdEngine.rollback({ id: dbId });
+      return await firebirdEngine.loadDependencies(payload?.id, payload?.objectName);
     } catch (err) {
       return errorPayload(err);
     }
   });
 
-  ipcMain.handle('ibforge:db-cancel', async (_event, dbId) => {
+  ipcMain.handle('ibforge:db-stats', async (_event, dbId) => {
     try {
-      return await firebirdEngine.cancelQuery(dbId);
+      return await firebirdEngine.refreshDatabaseStats(dbId);
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:db-read-blob', async (_event, payload) => {
+    try {
+      return await firebirdEngine.readBlobCell(payload || {});
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:db-set-tx-options', async (_event, payload) => {
+    try {
+      return await firebirdEngine.setTransactionOptions(payload || {});
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:db-commit', async (_event, payload) => {
+    try {
+      const normalized = typeof payload === 'string' ? { id: payload } : payload || {};
+      return await firebirdEngine.commit(normalized);
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:db-rollback', async (_event, payload) => {
+    try {
+      const normalized = typeof payload === 'string' ? { id: payload } : payload || {};
+      return await firebirdEngine.rollback(normalized);
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:db-cancel', async (_event, payload) => {
+    try {
+      const normalized = typeof payload === 'string' ? { id: payload } : payload || {};
+      return await firebirdEngine.cancelQuery(normalized.id, normalized.sessionId);
     } catch (err) {
       return errorPayload(err);
     }
@@ -910,22 +1080,44 @@ function startEmbeddedServer() {
     const workspaceFile = getWorkspaceFilePath();
 
     const server = http.createServer((req, res) => {
+      // Strict Host header verification to prevent DNS rebinding against 127.0.0.1 (#60)
+      const hostHeader = String(req.headers.host || '').toLowerCase();
+      if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(hostHeader)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Forbidden host');
+        return;
+      }
+
+      const securityHeaders = {
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+        'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy':
+          "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* https://api.github.com; object-src 'none'; base-uri 'self';",
+      };
+
       const reqUrl = (req.url || '/').split('?')[0];
 
-      // Workspace persistence API (/api/workspace)
+      // Workspace persistence API (/api/workspace) — block cross-origin requests (#60)
       if (reqUrl === '/api/workspace') {
+        const origin = String(req.headers.origin || '');
+        if (origin && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) {
+          res.writeHead(403, { ...securityHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Origem não autorizada.' }));
+          return;
+        }
         if (req.method === 'GET') {
           try {
             if (!fs.existsSync(workspaceFile)) {
-              res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.writeHead(200, { ...securityHeaders, 'Content-Type': 'application/json; charset=utf-8' });
               res.end(JSON.stringify({ databases: null }));
               return;
             }
             const raw = fs.readFileSync(workspaceFile, 'utf-8');
-            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.writeHead(200, { ...securityHeaders, 'Content-Type': 'application/json; charset=utf-8' });
             res.end(raw);
           } catch {
-            res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.writeHead(500, { ...securityHeaders, 'Content-Type': 'application/json; charset=utf-8' });
             res.end(JSON.stringify({ error: 'Falha ao ler workspace local.' }));
           }
           return;
@@ -933,12 +1125,21 @@ function startEmbeddedServer() {
 
         if (req.method === 'PUT') {
           const chunks = [];
-          req.on('data', (chunk) => chunks.push(chunk));
+          let totalSize = 0;
+          req.on('data', (chunk) => {
+            totalSize += chunk.length;
+            if (totalSize <= 25 * 1024 * 1024) chunks.push(chunk);
+          });
           req.on('end', () => {
             try {
+              if (totalSize > 25 * 1024 * 1024) {
+                res.writeHead(413, { ...securityHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ error: 'Workspace excede o limite de 25 MB.' }));
+                return;
+              }
               const body = JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}');
               if (!Array.isArray(body.databases)) {
-                res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.writeHead(400, { ...securityHeaders, 'Content-Type': 'application/json; charset=utf-8' });
                 res.end(JSON.stringify({ error: 'Payload inválido.' }));
                 return;
               }
@@ -951,10 +1152,10 @@ function startEmbeddedServer() {
               const tmpWorkspaceFile = `${workspaceFile}.tmp`;
               fs.writeFileSync(tmpWorkspaceFile, JSON.stringify(nextWorkspace, null, 2), 'utf-8');
               fs.renameSync(tmpWorkspaceFile, workspaceFile);
-              res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.writeHead(200, { ...securityHeaders, 'Content-Type': 'application/json; charset=utf-8' });
               res.end(JSON.stringify({ ok: true }));
             } catch {
-              res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.writeHead(500, { ...securityHeaders, 'Content-Type': 'application/json; charset=utf-8' });
               res.end(JSON.stringify({ error: 'Falha ao gravar workspace local.' }));
             }
           });
@@ -972,12 +1173,12 @@ function startEmbeddedServer() {
 
       fs.readFile(filePath, (err, content) => {
         if (err) {
-          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.writeHead(404, { ...securityHeaders, 'Content-Type': 'text/plain; charset=utf-8' });
           res.end('Arquivo não encontrado. Execute "npm run build" antes de iniciar o Electron.');
           return;
         }
         const ext = path.extname(filePath).toLowerCase();
-        res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+        res.writeHead(200, { ...securityHeaders, 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
         res.end(content);
       });
     });
@@ -1026,6 +1227,7 @@ function createWindow(url) {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
 
@@ -1165,8 +1367,83 @@ function registerCrashHandlers() {
   });
 }
 
+function registerLoggerAndAiIpc() {
+  const logsDir = path.join(app.getPath('userData'), 'logs');
+  appLogger = createLogger({ logsDir, maxBytes: 2 * 1024 * 1024, maxFiles: 5 });
+  appLogger.info('app', 'IBForge Studio started', {
+    version: app.getVersion(),
+    platform: process.platform,
+    electron: process.versions.electron,
+  });
+
+  aiProvider = createAiProvider({
+    configFile: path.join(app.getPath('userData'), 'data', 'ai-config.json'),
+    safeStorage,
+  });
+
+  ipcMain.handle('ibforge:logs-get', (_event, limit) => {
+    return {
+      ok: true,
+      logsDir: appLogger.logsDir,
+      entries: appLogger.getRecentEntries(limit || 200),
+    };
+  });
+
+  ipcMain.handle('ibforge:logs-open-dir', async () => {
+    try {
+      const errMsg = await shell.openPath(appLogger.logsDir);
+      return errMsg ? { ok: false, error: errMsg } : { ok: true };
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:logs-export-diagnostics', async (_event, extraContext) => {
+    try {
+      const targetWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const picked = await dialog.showSaveDialog(targetWin, {
+        title: 'Exportar pacote de diagnóstico (sem senhas)',
+        defaultPath: `ibforge-diagnostico-${app.getVersion()}-${new Date().toISOString().slice(0, 10)}.json`,
+        filters: [{ name: 'JSON Diagnóstico (*.json)', extensions: ['json'] }],
+      });
+      if (picked.canceled || !picked.filePath) {
+        return { ok: true, canceled: true };
+      }
+      const bundle = appLogger.buildDiagnosticBundle({
+        appVersion: app.getVersion(),
+        platform: process.platform,
+        arch: process.arch,
+        electron: process.versions.electron,
+        node: process.versions.node,
+        ...(extraContext || {}),
+      });
+      fs.writeFileSync(picked.filePath, JSON.stringify(bundle, null, 2), 'utf-8');
+      return { ok: true, canceled: false, filePath: picked.filePath };
+    } catch (err) {
+      return errorPayload(err);
+    }
+  });
+
+  ipcMain.handle('ibforge:ai-get-config', () => {
+    return { ok: true, config: aiProvider.getConfig() };
+  });
+
+  ipcMain.handle('ibforge:ai-set-config', (_event, update) => {
+    return aiProvider.setConfig(update || {});
+  });
+
+  ipcMain.handle('ibforge:ai-analyze', async (_event, payload) => {
+    return aiProvider.analyze(payload || {});
+  });
+}
+
 app.whenReady().then(async () => {
+  if (!gotSingleInstanceLock) return;
+  if (process.platform === 'win32') {
+    app.setAppUserModelId('com.ibforgestudio.app');
+  }
   registerCrashHandlers();
+  registerLoggerAndAiIpc();
   cleanupOldUpdateInstallers();
   registerUpdaterIpc();
   registerFirebirdIpc();
@@ -1194,6 +1471,21 @@ app.whenReady().then(async () => {
       }
     }
   });
+});
+
+let isDisconnectingOnQuit = false;
+app.on('before-quit', (event) => {
+  if (isDisconnectingOnQuit) return;
+  isDisconnectingOnQuit = true;
+  event.preventDefault();
+  Promise.race([
+    typeof firebirdEngine.disconnectAll === 'function' ? firebirdEngine.disconnectAll() : Promise.resolve(),
+    new Promise((resolve) => setTimeout(resolve, 3000)),
+  ])
+    .catch(() => {})
+    .finally(() => {
+      app.exit(0);
+    });
 });
 
 app.on('window-all-closed', () => {

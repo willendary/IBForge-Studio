@@ -13,6 +13,27 @@ export interface FirebirdConnectionInfo {
   pageSize: number;
   databaseName: string;
   username: string;
+  dialect?: number;
+  sweepInterval?: number;
+  pageBuffers?: number;
+  oldestTransaction?: number;
+  oldestActive?: number;
+  oldestSnapshot?: number;
+  nextTransaction?: number;
+  forcedWrites?: boolean;
+  readOnly?: boolean;
+  backupState?: 'NORMAL' | 'STALLED' | 'MERGE';
+  pages?: number;
+  currentConnectionId?: number;
+}
+
+export interface DesktopQueryOptions {
+  selectLimit?: number;
+  maxRows?: number;
+  queryTimeoutMs?: number;
+  sessionId?: string;
+  isolation?: string;
+  waitMode?: 'WAIT' | 'NO WAIT';
 }
 
 export interface DesktopQueryResponse extends Partial<QueryResult> {
@@ -36,6 +57,7 @@ export interface DesktopScriptStep {
   success: boolean;
   message: string;
   durationMs: number;
+  result?: QueryResult;
 }
 
 export interface DesktopScriptResponse {
@@ -50,6 +72,18 @@ export interface DesktopMetadataSnapshot {
   odsVersion: string;
   pageSize: number;
   databaseName: string;
+  dialect?: number;
+  sweepInterval?: number;
+  pageBuffers?: number;
+  oldestTransaction?: number;
+  oldestActive?: number;
+  oldestSnapshot?: number;
+  nextTransaction?: number;
+  forcedWrites?: boolean;
+  readOnly?: boolean;
+  backupState?: 'NORMAL' | 'STALLED' | 'MERGE';
+  pages?: number;
+  currentConnectionId?: number;
   domains: FirebirdDatabase['domains'];
   tables: FirebirdDatabase['tables'];
   views: FirebirdDatabase['views'];
@@ -70,6 +104,24 @@ export interface DesktopMetadataResponse {
   error?: string;
 }
 
+export interface DesktopDependenciesResponse {
+  ok: boolean;
+  dependsOn?: { objectName: string; objectType: string; fieldName?: string }[];
+  usedBy?: { objectName: string; objectType: string; fieldName?: string }[];
+  error?: string;
+}
+
+export interface DesktopBlobReadResponse {
+  ok: boolean;
+  isNull?: boolean;
+  isBinary?: boolean;
+  mimeType?: string;
+  byteLength?: number;
+  base64?: string;
+  text?: string;
+  error?: string;
+}
+
 export interface DesktopFirebirdBridge {
   connect: (
     dbId: string,
@@ -81,17 +133,37 @@ export interface DesktopFirebirdBridge {
     credentials: FirebirdCredentials
   ) => Promise<DesktopConnectResponse>;
   disconnect: (dbId: string) => Promise<{ ok: boolean; error?: string }>;
-  query: (dbId: string, sql: string, autoCommit: boolean) => Promise<DesktopQueryResponse>;
+  query: (
+    dbId: string,
+    sql: string,
+    autoCommit: boolean,
+    options?: DesktopQueryOptions
+  ) => Promise<DesktopQueryResponse>;
   executeScript: (
     dbId: string,
     sql: string,
     stopOnError: boolean,
-    autoCommit: boolean
+    autoCommit: boolean,
+    options?: DesktopQueryOptions
   ) => Promise<DesktopScriptResponse>;
   loadMetadata: (dbId: string) => Promise<DesktopMetadataResponse>;
-  commit: (dbId: string) => Promise<{ ok: boolean; error?: string }>;
-  rollback: (dbId: string) => Promise<{ ok: boolean; error?: string }>;
-  cancel?: (dbId: string) => Promise<{ ok: boolean; cancelled?: boolean; error?: string }>;
+  loadMetadataCategory?: (
+    dbId: string,
+    category: string
+  ) => Promise<{ ok: boolean; category?: string; data?: Record<string, unknown>; error?: string }>;
+  loadDependencies?: (dbId: string, objectName: string) => Promise<DesktopDependenciesResponse>;
+  refreshStats?: (dbId: string) => Promise<{ ok: boolean; info?: FirebirdConnectionInfo; error?: string }>;
+  readBlob?: (
+    dbId: string,
+    payload: { tableName: string; columnName: string; whereSql: string }
+  ) => Promise<DesktopBlobReadResponse>;
+  setTransactionOptions?: (
+    dbId: string,
+    options: { isolation?: string; waitMode?: 'WAIT' | 'NO WAIT'; sessionId?: string }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  commit: (dbId: string, retaining?: boolean, sessionId?: string) => Promise<{ ok: boolean; error?: string }>;
+  rollback: (dbId: string, retaining?: boolean, sessionId?: string) => Promise<{ ok: boolean; error?: string }>;
+  cancel?: (dbId: string, sessionId?: string) => Promise<{ ok: boolean; cancelled?: boolean; error?: string }>;
 }
 
 export function getDesktopFirebird(): DesktopFirebirdBridge | null {
@@ -137,12 +209,13 @@ export function emptyQueryResult(error: string): QueryResult {
 export async function desktopQuery(
   dbId: string,
   sql: string,
-  autoCommit: boolean
+  autoCommit: boolean,
+  options?: DesktopQueryOptions
 ): Promise<QueryResult> {
   const bridge = getDesktopFirebird();
   if (!bridge) return desktopUnavailableResult(sql);
   try {
-    const response = await bridge.query(dbId, sql, autoCommit);
+    const response = await bridge.query(dbId, sql, autoCommit, options);
     if (response && typeof response.statementType === 'string') {
       return response as QueryResult;
     }
@@ -191,36 +264,89 @@ export async function desktopLoadMetadata(
   return bridge.loadMetadata(dbId);
 }
 
+export async function desktopLoadMetadataCategory(
+  dbId: string,
+  category: string
+): Promise<{ ok: boolean; category?: string; data?: Record<string, unknown>; error?: string }> {
+  const bridge = getDesktopFirebird();
+  if (!bridge?.loadMetadataCategory) {
+    return { ok: false, error: 'Refresh seletivo disponível apenas no aplicativo desktop.' };
+  }
+  return bridge.loadMetadataCategory(dbId, category);
+}
+
+export async function desktopLoadDependencies(
+  dbId: string,
+  objectName: string
+): Promise<DesktopDependenciesResponse> {
+  const bridge = getDesktopFirebird();
+  if (!bridge?.loadDependencies) {
+    return { ok: false, error: 'Consulta RDB$DEPENDENCIES disponível apenas no aplicativo desktop.' };
+  }
+  return bridge.loadDependencies(dbId, objectName);
+}
+
+export async function desktopRefreshStats(
+  dbId: string
+): Promise<{ ok: boolean; info?: FirebirdConnectionInfo; error?: string }> {
+  const bridge = getDesktopFirebird();
+  if (!bridge?.refreshStats) {
+    return { ok: false, error: 'MON$DATABASE disponível apenas no aplicativo desktop.' };
+  }
+  return bridge.refreshStats(dbId);
+}
+
+export async function desktopReadBlob(
+  dbId: string,
+  payload: { tableName: string; columnName: string; whereSql: string }
+): Promise<DesktopBlobReadResponse> {
+  const bridge = getDesktopFirebird();
+  if (!bridge?.readBlob) {
+    return { ok: false, error: 'Leitura binária de BLOB disponível apenas no aplicativo desktop.' };
+  }
+  return bridge.readBlob(dbId, payload);
+}
+
+export async function desktopSetTransactionOptions(
+  dbId: string,
+  options: { isolation?: string; waitMode?: 'WAIT' | 'NO WAIT'; sessionId?: string }
+): Promise<{ ok: boolean; error?: string }> {
+  const bridge = getDesktopFirebird();
+  if (!bridge?.setTransactionOptions) return { ok: true };
+  return bridge.setTransactionOptions(dbId, options);
+}
+
 export async function desktopRunScript(
   dbId: string,
   sql: string,
   stopOnError: boolean,
-  autoCommit: boolean
+  autoCommit: boolean,
+  options?: DesktopQueryOptions
 ): Promise<DesktopScriptResponse> {
   const bridge = getDesktopFirebird();
   if (!bridge) {
     return { ok: false, success: false, steps: [], error: 'Motor real disponível apenas no aplicativo desktop.' };
   }
-  return bridge.executeScript(dbId, sql, stopOnError, autoCommit);
+  return bridge.executeScript(dbId, sql, stopOnError, autoCommit, options);
 }
 
-export async function desktopCommit(dbId: string): Promise<void> {
+export async function desktopCommit(dbId: string, retaining = false, sessionId?: string): Promise<void> {
   const bridge = getDesktopFirebird();
   if (!bridge) return;
-  await bridge.commit(dbId);
+  await bridge.commit(dbId, retaining, sessionId);
 }
 
-export async function desktopRollback(dbId: string): Promise<void> {
+export async function desktopRollback(dbId: string, retaining = false, sessionId?: string): Promise<void> {
   const bridge = getDesktopFirebird();
   if (!bridge) return;
-  await bridge.rollback(dbId);
+  await bridge.rollback(dbId, retaining, sessionId);
 }
 
-export async function desktopCancelQuery(dbId: string): Promise<boolean> {
+export async function desktopCancelQuery(dbId: string, sessionId?: string): Promise<boolean> {
   const bridge = getDesktopFirebird();
   if (!bridge || !bridge.cancel) return false;
   try {
-    const res = await bridge.cancel(dbId);
+    const res = await bridge.cancel(dbId, sessionId);
     return Boolean(res?.ok);
   } catch {
     return false;

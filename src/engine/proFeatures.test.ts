@@ -12,7 +12,7 @@ import {
   analyzeSqlSafety,
   extractNamedParameters,
   bindNamedParameters,
-  executeBlockSql,
+  isPsqlBlockStatement,
   analyzeIndexRecommendations,
   computeTableFragmentation,
   searchDatabaseData,
@@ -86,23 +86,33 @@ describe('IBForge Studio — Auto-Updater & Pro Engine Suite', () => {
     assert.equal(homologWarn.dangerous, false);
   });
 
-  it('extracts and binds EXECUTE BLOCK named parameters and executes query', () => {
-    const [prod] = createInitialDatabases();
-    const block = `EXECUTE BLOCK (P_UF CHAR(2) = :P_UF)
+  it('ignores PSQL local variables (:var) while still extracting explicit EXECUTE BLOCK header and DSQL parameters', () => {
+    const anonPsql = `execute block as
+  declare v_valor numeric(15,2) = 222.80;
+  declare v_base integer;
+begin
+  select coalesce(max(id), 0) from clientes into :v_base;
+  insert into pedidos (id, valor) values (:v_base, :v_valor);
+end`;
+    assert.equal(isPsqlBlockStatement(anonPsql), true);
+    assert.deepEqual(extractNamedParameters(anonPsql), []);
+
+    const headerBlock = `EXECUTE BLOCK (P_UF CHAR(2) = :P_UF)
 RETURNS (ID INTEGER, NOME VARCHAR(120))
 AS
 BEGIN
-  SELECT ID, NOME FROM CLIENTES WHERE UF = :P_UF;
+  FOR SELECT ID, NOME FROM CLIENTES WHERE UF = :P_UF INTO :ID, :NOME DO SUSPEND;
 END`;
-    const params = extractNamedParameters(block);
-    assert.deepEqual(params, ['P_UF']);
+    assert.deepEqual(extractNamedParameters(headerBlock), ['P_UF']);
+    const boundHeader = bindNamedParameters(headerBlock, { P_UF: 'SP' });
+    assert.ok(boundHeader.includes("EXECUTE BLOCK (P_UF CHAR(2) = 'SP')"));
+    assert.ok(boundHeader.includes('WHERE UF = :P_UF'), 'Internal PSQL :P_UF must remain untouched');
 
-    const bound = bindNamedParameters(block, { P_UF: 'SP' });
-    assert.ok(bound.includes("WHERE UF = 'SP'"));
-
-    const res = executeBlockSql(prod, block, { P_UF: 'SP' });
-    assert.equal(res.success, true);
-    assert.ok(res.rows.length >= 1);
+    const dsql = `SELECT * FROM CLIENTES WHERE UF = :P_UF AND OBS <> ':NAO_PARAM' /* :IGNORED */ -- :COMENTARIO`;
+    assert.deepEqual(extractNamedParameters(dsql), ['P_UF']);
+    const boundDsql = bindNamedParameters(dsql, { P_UF: 'PR' });
+    assert.ok(boundDsql.includes("WHERE UF = 'PR'"));
+    assert.ok(boundDsql.includes("':NAO_PARAM'"));
   });
 
   it('analyzes index recommendations, table fragmentation, and global data search', () => {

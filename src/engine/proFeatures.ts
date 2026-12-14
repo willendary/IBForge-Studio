@@ -15,7 +15,6 @@ import {
   generateTriggerDDL,
   generateViewDDL,
 } from './ddlGenerator';
-import { executeSql } from './sqlEngine';
 
 // 1. SQL & PSQL FORMATTER
 const SQL_KEYWORDS = new Set([
@@ -177,43 +176,223 @@ export function analyzeSqlSafety(db: FirebirdDatabase, sql: string): SafetyWarni
   return { dangerous: false, severity: 'HIGH', reason: '' };
 }
 
-// 4. PARAMETERIZED SQL & EXECUTE BLOCK SUPPORT
+// 4. PARAMETERIZED SQL & PSQL-SAFE BINDING (#53)
+function stripSqlCommentsAndLiterals(sql: string): string {
+  let out = '';
+  let i = 0;
+  const len = sql.length;
+  while (i < len) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+    if (ch === '-' && next === '-') {
+      i += 2;
+      while (i < len && sql[i] !== '\n') i++;
+      out += ' ';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < len && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
+      i += 2;
+      out += ' ';
+      continue;
+    }
+    if (ch === "'") {
+      i++;
+      while (i < len) {
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          i++;
+          break;
+        }
+        i++;
+      }
+      out += "''";
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      while (i < len) {
+        if (sql[i] === '"' && sql[i + 1] === '"') {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === '"') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      out += '""';
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+export function isPsqlBlockStatement(sql: string): boolean {
+  const clean = stripSqlCommentsAndLiterals(sql).trim();
+  return /^(?:EXECUTE\s+BLOCK\b|(?:CREATE(?:\s+OR\s+ALTER)?|ALTER|RECREATE)\s+(?:PROCEDURE|TRIGGER|FUNCTION|PACKAGE(?:\s+BODY)?)\b)/i.test(
+    clean
+  );
+}
+
+/**
+ * Extracts ONLY genuine external DSQL bind parameters (`:param`), never mistaking:
+ * - PSQL local variables (`DECLARE [VARIABLE] v_x ...; ... INTO :v_x`)
+ * - Procedure / Trigger / Function / Package bodies
+ * - Comments, single-quoted strings, double-quoted identifiers, or `::` casts
+ * - For `EXECUTE BLOCK (P_UF CHAR(2) = :P_UF) ... AS`, extracts ONLY parameters bound in the header `(...)`.
+ */
 export function extractNamedParameters(sql: string): string[] {
-  const withoutStrings = sql.replace(/'(?:''|[^'])*'/g, '');
-  const matches = withoutStrings.match(/:([A-Za-z_][A-Za-z0-9_$]*)/g) || [];
-  return Array.from(new Set(matches.map((m) => m.slice(1).toUpperCase())));
+  const clean = stripSqlCommentsAndLiterals(sql).trim();
+  if (!clean) return [];
+
+  // DDL PSQL routines (CREATE/ALTER/RECREATE PROCEDURE/TRIGGER/FUNCTION/PACKAGE) never take client bind params
+  if (/^(?:CREATE(?:\s+OR\s+ALTER)?|ALTER|RECREATE)\s+(?:PROCEDURE|TRIGGER|FUNCTION|PACKAGE(?:\s+BODY)?)\b/i.test(clean)) {
+    return [];
+  }
+
+  // EXECUTE BLOCK: only input arguments in header `EXECUTE BLOCK (arg TYPE = :param, ...)` are external params
+  if (/^EXECUTE\s+BLOCK\b/i.test(clean)) {
+    const headerMatch = clean.match(/^EXECUTE\s+BLOCK\s*\(([\s\S]*?)\)\s*(?:RETURNS\b|AS\b)/i);
+    if (!headerMatch) return [];
+    const headerContent = headerMatch[1];
+    const params: string[] = [];
+    const rx = /(?<![:\\]):([A-Za-z_][A-Za-z0-9_$]*)/g;
+    let m: RegExpExecArray | null;
+    while ((m = rx.exec(headerContent)) !== null) {
+      params.push(m[1].toUpperCase());
+    }
+    return Array.from(new Set(params));
+  }
+
+  // Plain DSQL: ignore double colons (::), collect declared local vars if any snippet has DECLARE
+  const declared = new Set<string>();
+  const declRx = /\bDECLARE\s+(?:VARIABLE\s+)?([A-Za-z_][A-Za-z0-9_$]*)\b/gi;
+  let dm: RegExpExecArray | null;
+  while ((dm = declRx.exec(clean)) !== null) {
+    declared.add(dm[1].toUpperCase());
+  }
+
+  const found: string[] = [];
+  const paramRx = /(?<!:):([A-Za-z_][A-Za-z0-9_$]*)/g;
+  let pm: RegExpExecArray | null;
+  while ((pm = paramRx.exec(clean)) !== null) {
+    const name = pm[1].toUpperCase();
+    if (!declared.has(name)) {
+      found.push(name);
+    }
+  }
+  return Array.from(new Set(found));
 }
 
+function formatSqlParamLiteral(rawVal: string): string {
+  const trimmed = String(rawVal ?? '').trim();
+  if (trimmed === '' || trimmed.toUpperCase() === 'NULL') return 'NULL';
+  if (/^-?\d+(\.\d+)?$/.test(trimmed)) return trimmed;
+  return `'${trimmed.replace(/'/g, "''")}'`;
+}
+
+/**
+ * Safely binds external `:param` values outside strings and comments.
+ * For `EXECUTE BLOCK (P_UF CHAR(2) = :P_UF) ... AS`, binds ONLY the header assignment (`= :P_UF`),
+ * preserving all internal PSQL `:variable` references intact.
+ */
 export function bindNamedParameters(sql: string, params: Record<string, string>): string {
-  let bound = sql;
-  for (const [key, rawVal] of Object.entries(params)) {
-    const trimmed = rawVal.trim();
-    const literal =
-      trimmed === '' || trimmed.toUpperCase() === 'NULL'
-        ? 'NULL'
-        : /^-?\d+(\.\d+)?$/.test(trimmed)
-        ? trimmed
-        : `'${trimmed.replace(/'/g, "''")}'`;
-    const re = new RegExp(`:${key}\\b`, 'gi');
-    bound = bound.replace(re, literal);
-  }
-  return bound;
-}
+  const entries = Object.entries(params);
+  if (entries.length === 0) return sql;
 
-export function executeBlockSql(
-  db: FirebirdDatabase,
-  blockSql: string,
-  paramValues: Record<string, string>
-) {
-  const bound = bindNamedParameters(blockSql, paramValues);
-  // Extract first SELECT / INSERT / UPDATE / DELETE inside EXECUTE BLOCK ... BEGIN ... END
-  const bodyMatch = bound.match(/\bBEGIN\b([\s\S]*)\bEND\b/i);
-  const inner = bodyMatch ? bodyMatch[1] : bound;
-  const stmtMatch = inner.match(/\b(SELECT|INSERT|UPDATE|DELETE)\b[\s\S]*?;/i);
-  if (stmtMatch) {
-    return executeSql(db, stmtMatch[0]);
+  const lookup = new Map<string, string>();
+  for (const [key, val] of entries) {
+    lookup.set(key.toUpperCase(), formatSqlParamLiteral(val));
   }
-  return executeSql(db, bound);
+
+  // If EXECUTE BLOCK has header params, bind ONLY inside the header `( ... )` before RETURNS/AS
+  if (/^\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/\s*)*EXECUTE\s+BLOCK\s*\(/i.test(sql)) {
+    const headerStart = sql.indexOf('(');
+    if (headerStart >= 0) {
+      let depth = 0;
+      let headerEnd = -1;
+      for (let idx = headerStart; idx < sql.length; idx++) {
+        if (sql[idx] === '(') depth++;
+        else if (sql[idx] === ')') {
+          depth--;
+          if (depth === 0) {
+            headerEnd = idx;
+            break;
+          }
+        }
+      }
+      if (headerEnd > headerStart) {
+        const header = sql.slice(headerStart, headerEnd + 1);
+        const boundHeader = header.replace(/(?<!:):([A-Za-z_][A-Za-z0-9_$]*)\b/g, (full, name) => {
+          const lit = lookup.get(String(name).toUpperCase());
+          return lit !== undefined ? lit : full;
+        });
+        return sql.slice(0, headerStart) + boundHeader + sql.slice(headerEnd + 1);
+      }
+    }
+    return sql;
+  }
+
+  // Plain DSQL: walk tokens so strings & comments are never touched
+  let out = '';
+  let i = 0;
+  const len = sql.length;
+  while (i < len) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+    if (ch === '-' && next === '-') {
+      const start = i;
+      i += 2;
+      while (i < len && sql[i] !== '\n') i++;
+      out += sql.slice(start, i);
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const start = i;
+      i += 2;
+      while (i < len && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
+      i += 2;
+      out += sql.slice(start, i);
+      continue;
+    }
+    if (ch === "'") {
+      const start = i;
+      i++;
+      while (i < len) {
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          i++;
+          break;
+        }
+        i++;
+      }
+      out += sql.slice(start, i);
+      continue;
+    }
+    if (ch === ':' && next !== ':' && (i === 0 || sql[i - 1] !== ':') && /[A-Za-z_]/.test(next || '')) {
+      let j = i + 1;
+      while (j < len && /[A-Za-z0-9_$]/.test(sql[j])) j++;
+      const name = sql.slice(i + 1, j).toUpperCase();
+      const lit = lookup.get(name);
+      out += lit !== undefined ? lit : sql.slice(i, j);
+      i = j;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
 }
 
 // 5. INDEX ADVISOR
@@ -510,7 +689,7 @@ export function computeLineDiff(oldText: string, newText: string): DiffLine[] {
   return out;
 }
 
-// 10. TECHNICAL DOCUMENTATION & GIT-PER-OBJECT EXPORT
+// 10. TECHNICAL DOCUMENTATION & GIT-PER-OBJECT EXPORT (#70)
 export function generateDatabaseDocMarkdown(db: FirebirdDatabase): string {
   const lines: string[] = [
     `# Documentação Técnica — ${db.alias}`,
@@ -519,26 +698,62 @@ export function generateDatabaseDocMarkdown(db: FirebirdDatabase): string {
     `- **Ambiente**: ${db.environment || 'DESENVOLVIMENTO'}`,
     `- **Versão Firebird**: ${db.serverVersion} · ODS ${db.odsVersion} · Dialect ${db.dialect} · ${db.charset}`,
     `- **Page Size**: ${db.pageSize} bytes · Sweep Interval: ${db.sweepInterval}`,
+    `- **Sumário**: ${db.tables.length} tabelas · ${db.views.length} views · ${db.procedures.length} procedures · ${db.triggers.length} triggers · ${db.domains.length} domínios · ${db.generators.length} generators · ${db.exceptions.length} exceptions`,
     '',
+  ];
+
+  // Mermaid ER Diagram
+  const fkEdges: string[] = [];
+  for (const t of db.tables) {
+    for (const c of t.constraints) {
+      if (c.type === 'FOREIGN KEY' && c.refTable) {
+        fkEdges.push(`  ${c.refTable} ||--o{ ${t.name} : "${c.name}"`);
+      }
+    }
+  }
+  if (fkEdges.length > 0) {
+    lines.push('## Diagrama de Relacionamentos (Mermaid ER)', '', '```mermaid', 'erDiagram', ...fkEdges, '```', '');
+  }
+
+  lines.push(
     `## Domínios (${db.domains.length})`,
     '| Domínio | Tipo | NOT NULL | Check / Default |',
     '|---|---|---|---|',
     ...db.domains.map((d) => `| \`${d.name}\` | \`${d.dataType}\` | ${d.notNull ? 'Sim' : 'Não'} | ${d.checkConstraint || d.defaultValue || '-'} |`),
     '',
-    `## Tabelas (${db.tables.length})`,
-  ];
+    `## Tabelas (${db.tables.length})`
+  );
 
   for (const t of db.tables) {
-    lines.push(`### ${t.name} (${t.rows.length} registros)`);
+    lines.push(`### ${t.name}`);
     if (t.description) lines.push(`> ${t.description}`);
-    lines.push('| Coluna | Tipo / Domínio | NOT NULL | PK |');
-    lines.push('|---|---|---|---|');
+    lines.push('| Coluna | Tipo / Domínio | NOT NULL | PK | Default / Computed |');
+    lines.push('|---|---|---|---|---|');
     for (const c of t.columns) {
-      lines.push(`| \`${c.name}\` | \`${c.domain ? `${c.domain} (${c.dataType})` : c.dataType}\` | ${c.notNull ? 'Sim' : 'Não'} | ${c.primaryKey ? 'PK' : '-'} |`);
+      const extra = c.computedBy ? `COMPUTED BY (${c.computedBy})` : c.defaultValue || '-';
+      lines.push(`| \`${c.name}\` | \`${c.domain ? `${c.domain} (${c.dataType})` : c.dataType}\` | ${c.notNull ? 'Sim' : 'Não'} | ${c.primaryKey ? 'PK' : '-'} | ${extra} |`);
     }
     if (t.constraints.length > 0) {
       lines.push('');
-      lines.push('**Restrições**: ' + t.constraints.map((cn) => `\`${cn.name}\` (${cn.type})`).join(', '));
+      lines.push(
+        '**Restrições**: ' +
+          t.constraints
+            .map((cn) =>
+              cn.type === 'FOREIGN KEY' && cn.refTable
+                ? `\`${cn.name}\` (FK ${cn.columns.join(',')} → ${cn.refTable}(${(cn.refColumns || []).join(',')}))`
+                : `\`${cn.name}\` (${cn.type}: ${cn.columns.join(', ') || cn.checkExpression || ''})`
+            )
+            .join(', ')
+      );
+    }
+    if (t.indices.length > 0) {
+      lines.push('');
+      lines.push(
+        '**Índices**: ' +
+          t.indices
+            .map((idx) => `\`${idx.name}\` (${idx.unique ? 'UNIQUE ' : ''}${idx.descending ? 'DESC ' : ''}${idx.columns.join(', ')}${idx.active ? '' : ' [INATIVO]'})`)
+            .join(', ')
+      );
     }
     lines.push('');
   }
@@ -553,35 +768,80 @@ export function generateDatabaseDocMarkdown(db: FirebirdDatabase): string {
   lines.push('');
   lines.push(`## Triggers (${db.triggers.length})`);
   db.triggers.forEach((tr) =>
-    lines.push(`- **${tr.name}** (${tr.timing} ${tr.events.join('/')} ON ${tr.tableName || 'DATABASE'} · ${tr.active ? 'Ativa' : 'Inativa'})`)
+    lines.push(`- **${tr.name}** (${tr.timing} ${tr.events.join('/')} ON ${tr.tableName || 'DATABASE'} · pos ${tr.position} · ${tr.active ? 'Ativa' : 'Inativa'})`)
   );
+  lines.push('');
+  lines.push(`## Generators / Sequences (${db.generators.length})`);
+  db.generators.forEach((g) => lines.push(`- **${g.name}** (valor atual: \`${g.value}\`)`));
+  lines.push('');
+  lines.push(`## Exceptions (${db.exceptions.length})`);
+  db.exceptions.forEach((e) => lines.push(`- **${e.name}**: "${e.message}"`));
 
   return lines.join('\n');
 }
 
 export function generateDatabaseDocHtml(db: FirebirdDatabase): string {
   const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const tocHtml = db.tables
+    .map((t) => `<a href="#tbl-${esc(t.name)}">${esc(t.name)}</a>`)
+    .join(' · ');
+
   const tablesHtml = db.tables
     .map(
       (t) => `
-      <section>
-        <h3>${esc(t.name)} <small>(${t.rows.length} registros)</small></h3>
+      <section id="tbl-${esc(t.name)}">
+        <h3>${esc(t.name)}</h3>
+        ${t.description ? `<p class="desc">${esc(t.description)}</p>` : ''}
         <table>
-          <thead><tr><th>Coluna</th><th>Domínio</th><th>Tipo</th><th>NOT NULL</th><th>PK</th></tr></thead>
+          <thead><tr><th>Coluna</th><th>Domínio</th><th>Tipo</th><th>NOT NULL</th><th>PK</th><th>Default / Computed</th></tr></thead>
           <tbody>
             ${t.columns
               .map(
                 (c) =>
-                  `<tr><td><code>${esc(c.name)}</code></td><td>${esc(c.domain || '-')}</td><td><code>${esc(c.dataType)}</code></td><td>${c.notNull ? 'Sim' : 'Não'}</td><td>${c.primaryKey ? 'PK' : ''}</td></tr>`
+                  `<tr><td><code>${esc(c.name)}</code></td><td>${esc(c.domain || '-')}</td><td><code>${esc(c.dataType)}</code></td><td>${c.notNull ? 'Sim' : 'Não'}</td><td>${c.primaryKey ? 'PK' : ''}</td><td><code>${esc(c.computedBy ? `COMPUTED BY (${c.computedBy})` : c.defaultValue || '-')}</code></td></tr>`
               )
               .join('')}
           </tbody>
         </table>
+        ${
+          t.constraints.length > 0
+            ? `<p class="meta"><strong>Constraints:</strong> ${t.constraints
+                .map((cn) =>
+                  cn.type === 'FOREIGN KEY' && cn.refTable
+                    ? `${esc(cn.name)} (FK → ${esc(cn.refTable)})`
+                    : `${esc(cn.name)} (${esc(cn.type)})`
+                )
+                .join(', ')}</p>`
+            : ''
+        }
+        ${
+          t.indices.length > 0
+            ? `<p class="meta"><strong>Índices:</strong> ${t.indices
+                .map((idx) => `${esc(idx.name)} (${idx.unique ? 'UNIQUE ' : ''}${esc(idx.columns.join(', '))}${idx.active ? '' : ' [INATIVO]'})`)
+                .join(', ')}</p>`
+            : ''
+        }
       </section>`
     )
     .join('\n');
 
-  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>Documentação ${esc(db.alias)}</title><style>body{font-family:system-ui,sans-serif;max-width:1000px;margin:32px auto;padding:0 20px;color:#0f172a}h1,h2,h3{color:#1e3a8a}table{width:100%;border-collapse:collapse;margin:12px 0 24px}th,td{border:1px solid #cbd5e1;padding:6px 10px;text-align:left;font-size:13px}th{background:#f1f5f9}code{background:#f8fafc;padding:1px 4px;border-radius:3px}</style></head><body><h1>Documentação Técnica — ${esc(db.alias)}</h1><p><strong>Servidor:</strong> ${esc(db.server)}:${db.port} · <strong>ODS:</strong> ${esc(db.odsVersion)} · <strong>Dialect:</strong> ${db.dialect} · <strong>Charset:</strong> ${esc(db.charset)}</p><h2>Tabelas (${db.tables.length})</h2>${tablesHtml}</body></html>`;
+  const viewsHtml = db.views
+    .map((v) => `<li><strong>${esc(v.name)}</strong>: <code>${esc(v.columns.join(', '))}</code></li>`)
+    .join('');
+  const procsHtml = db.procedures
+    .map(
+      (p) =>
+        `<li><strong>${esc(p.name)}</strong> (${esc(p.params.map((pm) => `${pm.direction} ${pm.name} ${pm.dataType}`).join(', '))})</li>`
+    )
+    .join('');
+  const trigsHtml = db.triggers
+    .map(
+      (tr) =>
+        `<li><strong>${esc(tr.name)}</strong> — ${esc(tr.timing)} ${esc(tr.events.join('/'))} ON ${esc(tr.tableName || 'DATABASE')} (${tr.active ? 'Ativa' : 'Inativa'})</li>`
+    )
+    .join('');
+
+  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>Documentação ${esc(db.alias)}</title><style>body{font-family:system-ui,sans-serif;max-width:1100px;margin:32px auto;padding:0 20px;color:#0f172a;line-height:1.5}h1,h2,h3{color:#1e3a8a}nav{background:#f8fafc;border:1px solid #cbd5e1;padding:12px;border-radius:8px;margin-bottom:24px;font-size:12px}nav a{color:#0369a1;text-decoration:none}table{width:100%;border-collapse:collapse;margin:10px 0 16px}th,td{border:1px solid #cbd5e1;padding:6px 10px;text-align:left;font-size:12.5px}th{background:#f1f5f9}code{background:#f8fafc;padding:1px 4px;border-radius:3px}.meta{font-size:12px;color:#334155}.desc{color:#475569;font-style:italic}</style></head><body><h1>Documentação Técnica — ${esc(db.alias)}</h1><p><strong>Servidor:</strong> ${esc(db.server)}:${db.port} · <strong>ODS:</strong> ${esc(db.odsVersion)} · <strong>Dialect:</strong> ${db.dialect} · <strong>Charset:</strong> ${esc(db.charset)}</p><nav><strong>Tabelas (${db.tables.length}):</strong> ${tocHtml}</nav><h2>Tabelas</h2>${tablesHtml}<h2>Views (${db.views.length})</h2><ul>${viewsHtml}</ul><h2>Stored Procedures (${db.procedures.length})</h2><ul>${procsHtml}</ul><h2>Triggers (${db.triggers.length})</h2><ul>${trigsHtml}</ul></body></html>`;
 }
 
 export interface GitObjectFile {

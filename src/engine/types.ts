@@ -46,6 +46,7 @@ export interface IndexDef {
   active: boolean;
   selectivity: number;
   expression?: string;
+  condition?: string;
 }
 
 export interface TableDef {
@@ -140,8 +141,16 @@ export interface GrantDef {
   objectType: 'TABLE' | 'VIEW' | 'PROCEDURE' | 'FUNCTION' | 'PACKAGE' | 'GENERATOR' | 'ROLE';
   objectName: string;
   grantee: string; // username or role or PUBLIC
+  fieldName?: string;
   privileges: ('SELECT' | 'INSERT' | 'UPDATE' | 'DELETE' | 'REFERENCES' | 'EXECUTE' | 'USAGE')[];
   withGrantOption: boolean;
+}
+
+export interface ObjectDependency {
+  objectName: string;
+  objectType: string;
+  fieldName?: string;
+  direction: 'DEPENDS_ON' | 'USED_BY';
 }
 
 export interface DiagramPosition {
@@ -220,7 +229,14 @@ export interface FirebirdDatabase {
   pageBuffers: number;
   oldestTransaction: number;
   oldestActive: number;
+  oldestSnapshot?: number;
   nextTransaction: number;
+  forcedWrites?: boolean;
+  readOnly?: boolean;
+  pages?: number;
+  currentConnectionId?: number;
+  defaultSelectLimit?: number;
+  queryTimeoutMs?: number;
   domains: DomainDef[];
   tables: TableDef[];
   views: ViewDef[];
@@ -270,12 +286,24 @@ export interface QueryResult {
   mutatedDatabase?: FirebirdDatabase;
 }
 
-export type IsolationLevel = 'READ COMMITTED' | 'SNAPSHOT (CONCURRENCY)' | 'CONSISTENCY (TABLE STABILITY)';
+export type IsolationLevel =
+  | 'READ COMMITTED'
+  | 'READ COMMITTED READ ONLY'
+  | 'SNAPSHOT (CONCURRENCY)'
+  | 'CONSISTENCY (TABLE STABILITY)';
+
+export interface TransactionOptions {
+  isolation?: IsolationLevel;
+  waitMode?: 'WAIT' | 'NO WAIT';
+  lockTimeoutSec?: number;
+  readOnly?: boolean;
+}
 
 export interface TransactionState {
   active: boolean;
   txId: number;
   isolation: IsolationLevel;
+  waitMode?: 'WAIT' | 'NO WAIT';
   autoCommit: boolean;
   pendingOps: number;
   startedAt?: string;
@@ -308,12 +336,29 @@ export interface TraceEvent {
 
 export interface CompareDiffItem {
   id: string;
-  objectType: 'DOMAIN' | 'GENERATOR' | 'TABLE' | 'COLUMN' | 'INDEX' | 'TRIGGER' | 'VIEW' | 'PROCEDURE' | 'EXCEPTION' | 'ROLE';
+  objectType:
+    | 'DOMAIN'
+    | 'GENERATOR'
+    | 'EXCEPTION'
+    | 'TABLE'
+    | 'COLUMN'
+    | 'CONSTRAINT'
+    | 'INDEX'
+    | 'VIEW'
+    | 'FUNCTION'
+    | 'PACKAGE'
+    | 'PROCEDURE'
+    | 'TRIGGER'
+    | 'ROLE'
+    | 'GRANT';
   objectName: string;
   status: 'ONLY_IN_SOURCE' | 'ONLY_IN_TARGET' | 'MODIFIED';
   sourceDetail?: string;
   targetDetail?: string;
+  sourceDdl?: string;
+  targetDdl?: string;
   syncSql: string;
+  destructive?: boolean;
 }
 
 export interface DataDiffRow {

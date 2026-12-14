@@ -75,7 +75,10 @@ export type IdeToolAction =
   | 'import-connections'
   | 'system-preferences'
   | 'snippets-manager'
-  | 'toggle-zen-mode';
+  | 'toggle-zen-mode'
+  | 'logs-diagnostics'
+  | 'keybindings-config'
+  | 'ai-assistant-config';
 
 interface MenuBarProps {
   darkMode: boolean;
@@ -157,7 +160,10 @@ const MENUS: MenuGroup[] = [
     label: 'Sistema',
     items: [
       { label: 'Preferências, Temas e Efeitos Visuais...', action: 'system-preferences' },
+      { label: 'Atalhos de Teclado Customizáveis...', action: 'keybindings-config' },
+      { label: 'Assistente IA (Opt-In / Desativado por Padrão)...', action: 'ai-assistant-config' },
       { label: 'Alternar Modo Zen (Foco Total)', shortcut: 'Ctrl+Shift+Z', action: 'toggle-zen-mode' },
+      { label: 'Logs & Pacote de Diagnóstico...', action: 'logs-diagnostics', dividerBefore: true },
       { label: 'O que há de novo...', action: 'whats-new', dividerBefore: true },
       { label: 'Verificar Atualizações Automáticas...', action: 'check-updates' },
       { label: 'Privacidade & Telemetria...', action: 'privacy-telemetry', dividerBefore: true },

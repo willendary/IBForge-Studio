@@ -69,6 +69,11 @@ function stripTrailingSemicolon(sql) {
 function applyDefaultSelectLimit(sql, limit = DEFAULT_SELECT_LIMIT) {
   const clean = stripTrailingSemicolon(sql);
   if (!clean) return { sql: clean, appliedLimit: null };
+  // Allow caller to explicitly disable automatic row limiting via 0 / null / negative
+  if (limit === null || limit === 0 || (typeof limit === 'number' && limit < 0)) {
+    return { sql: clean, appliedLimit: null };
+  }
+  const safeLimit = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : DEFAULT_SELECT_LIMIT;
   // Only apply to plain SELECT / WITH ... SELECT
   if (!/^(SELECT|WITH)\b/i.test(clean)) return { sql: clean, appliedLimit: null };
   // Strip string literals & comments for safe keyword detection
@@ -84,9 +89,42 @@ function applyDefaultSelectLimit(sql, limit = DEFAULT_SELECT_LIMIT) {
     return { sql: clean, appliedLimit: null };
   }
   return {
-    sql: `${clean}\nROWS 1 TO ${limit + 1}`,
-    appliedLimit: limit,
+    sql: `${clean}\nROWS 1 TO ${safeLimit + 1}`,
+    appliedLimit: safeLimit,
   };
+}
+
+function parseBackupState(rawState) {
+  const n = Number(rawState);
+  if (n === 1) return 'STALLED';
+  if (n === 2) return 'MERGE';
+  const s = String(rawState || '').toUpperCase().trim();
+  if (s === 'STALLED' || s === 'MERGE') return s;
+  return 'NORMAL';
+}
+
+function resolveTransactionIsolation(isolation, waitMode) {
+  const iso = String(isolation || 'READ COMMITTED').toUpperCase().trim();
+  const wait = String(waitMode || 'WAIT').toUpperCase().trim();
+  const base = (() => {
+    if (iso.includes('READ ONLY') || iso.includes('(RO)')) {
+      return Firebird.ISOLATION_READ_COMMITTED_READ_ONLY || Firebird.ISOLATION_READ_COMMITTED;
+    }
+    if (iso.includes('SNAPSHOT') || iso.includes('REPEATABLE')) {
+      return Firebird.ISOLATION_REPEATABLE_READ;
+    }
+    if (iso.includes('CONSISTENCY') || iso.includes('SERIALIZABLE')) {
+      return Firebird.ISOLATION_SERIALIZABLE;
+    }
+    return Firebird.ISOLATION_READ_COMMITTED;
+  })();
+
+  if (Array.isArray(base) && wait === 'NO WAIT' && typeof Firebird.ISOLATION_NO_WAIT !== 'undefined') {
+    const filtered = base.filter((b) => b !== Firebird.ISOLATION_WAIT);
+    if (!filtered.includes(Firebird.ISOLATION_NO_WAIT)) filtered.push(Firebird.ISOLATION_NO_WAIT);
+    return filtered;
+  }
+  return base;
 }
 
 function normalizeValue(value) {
@@ -301,6 +339,7 @@ function splitFirebirdScript(script) {
       canSplitHere &&
       (terminator === ';' ? char === ';' : script.startsWith(terminator, index));
     if (isTerminator) {
+      const matchedLen = terminator.length;
       const setTermMatch = current.trim().match(/^SET\s+TERM\s+(\S+)$/i);
       if (setTermMatch) {
         terminator = setTermMatch[1];
@@ -308,8 +347,24 @@ function splitFirebirdScript(script) {
       } else {
         flush();
       }
-      index += char === ';' ? 1 : terminator.length;
+      index += matchedLen;
       continue;
+    }
+
+    // Handle glued `SET TERM ^;` / `SET TERM ;^` directives where the new terminator
+    // is written immediately adjacent to the old terminator without whitespace (#53).
+    if (canSplitHere && (char === '\n' || char === '\r' || index === script.length - 1)) {
+      const candidate = (current + (char === '\n' || char === '\r' ? '' : char)).trim();
+      if (/^SET\s+TERM\s+/i.test(candidate) && candidate.endsWith(terminator)) {
+        const withoutOld = candidate.slice(0, candidate.length - terminator.length).trim();
+        const gluedMatch = withoutOld.match(/^SET\s+TERM\s+(\S+)$/i);
+        if (gluedMatch) {
+          terminator = gluedMatch[1];
+          current = '';
+          index += 1;
+          continue;
+        }
+      }
     }
 
     current += char;
@@ -413,32 +468,80 @@ async function readConnectionInfo(db) {
     odsVersion: '',
     pageSize: 0,
     databaseName: '',
+    dialect: 3,
+    sweepInterval: 20000,
+    pageBuffers: 0,
+    oldestTransaction: 0,
+    oldestActive: 0,
+    oldestSnapshot: 0,
+    nextTransaction: 0,
+    forcedWrites: true,
+    readOnly: false,
+    backupState: 'NORMAL',
+    pages: 0,
+    currentConnectionId: 0,
   };
   try {
     const rows = await db.queryAsync(
       `SELECT rdb$get_context('SYSTEM','ENGINE_VERSION') AS ENGINE_VERSION,
-              rdb$get_context('SYSTEM','DB_NAME') AS DB_NAME
+              rdb$get_context('SYSTEM','DB_NAME') AS DB_NAME,
+              CURRENT_CONNECTION AS CURRENT_CONN_ID
        FROM RDB$DATABASE`
     );
     if (rows && rows[0]) {
       info.serverVersion = String(rows[0].ENGINE_VERSION || '').trim();
       info.databaseName = String(rows[0].DB_NAME || '').trim();
+      info.currentConnectionId = Number(rows[0].CURRENT_CONN_ID) || 0;
     }
   } catch {
     // Older servers may not expose every context variable.
   }
   try {
     const rows = await db.queryAsync(
-      'SELECT MON$PAGE_SIZE, MON$ODS_MAJOR, MON$ODS_MINOR FROM MON$DATABASE'
+      `SELECT MON$PAGE_SIZE, MON$ODS_MAJOR, MON$ODS_MINOR,
+              MON$SQL_DIALECT, MON$SWEEP_INTERVAL, MON$PAGE_BUFFERS,
+              MON$OLDEST_TRANSACTION, MON$OLDEST_ACTIVE, MON$OLDEST_SNAPSHOT,
+              MON$NEXT_TRANSACTION, MON$FORCED_WRITES, MON$READ_ONLY,
+              MON$BACKUP_STATE, MON$PAGES
+       FROM MON$DATABASE`
     );
     if (rows && rows[0]) {
-      info.pageSize = Number(rows[0].MON$PAGE_SIZE) || 0;
-      const major = rows[0].MON$ODS_MAJOR;
-      const minor = rows[0].MON$ODS_MINOR;
+      const r = rows[0];
+      info.pageSize = Number(r.MON$PAGE_SIZE) || 0;
+      const major = r.MON$ODS_MAJOR;
+      const minor = r.MON$ODS_MINOR;
       if (major !== undefined && major !== null) info.odsVersion = `${major}.${minor ?? 0}`;
+      if (r.MON$SQL_DIALECT !== undefined && r.MON$SQL_DIALECT !== null) info.dialect = Number(r.MON$SQL_DIALECT) || 3;
+      if (r.MON$SWEEP_INTERVAL !== undefined && r.MON$SWEEP_INTERVAL !== null) info.sweepInterval = Number(r.MON$SWEEP_INTERVAL) || 0;
+      if (r.MON$PAGE_BUFFERS !== undefined && r.MON$PAGE_BUFFERS !== null) info.pageBuffers = Number(r.MON$PAGE_BUFFERS) || 0;
+      if (r.MON$OLDEST_TRANSACTION !== undefined && r.MON$OLDEST_TRANSACTION !== null) info.oldestTransaction = Number(r.MON$OLDEST_TRANSACTION) || 0;
+      if (r.MON$OLDEST_ACTIVE !== undefined && r.MON$OLDEST_ACTIVE !== null) info.oldestActive = Number(r.MON$OLDEST_ACTIVE) || 0;
+      if (r.MON$OLDEST_SNAPSHOT !== undefined && r.MON$OLDEST_SNAPSHOT !== null) info.oldestSnapshot = Number(r.MON$OLDEST_SNAPSHOT) || 0;
+      if (r.MON$NEXT_TRANSACTION !== undefined && r.MON$NEXT_TRANSACTION !== null) info.nextTransaction = Number(r.MON$NEXT_TRANSACTION) || 0;
+      if (r.MON$FORCED_WRITES !== undefined && r.MON$FORCED_WRITES !== null) info.forcedWrites = Number(r.MON$FORCED_WRITES) !== 0;
+      if (r.MON$READ_ONLY !== undefined && r.MON$READ_ONLY !== null) info.readOnly = Number(r.MON$READ_ONLY) !== 0;
+      if (r.MON$BACKUP_STATE !== undefined && r.MON$BACKUP_STATE !== null) info.backupState = parseBackupState(r.MON$BACKUP_STATE);
+      if (r.MON$PAGES !== undefined && r.MON$PAGES !== null) info.pages = Number(r.MON$PAGES) || 0;
     }
   } catch {
-    // MON$DATABASE is unavailable on very old servers.
+    // Fallback minimal MON$DATABASE query for Firebird 2.1/2.5 servers missing newer columns
+    try {
+      const rows = await db.queryAsync(
+        'SELECT MON$PAGE_SIZE, MON$ODS_MAJOR, MON$ODS_MINOR, MON$OLDEST_TRANSACTION, MON$OLDEST_ACTIVE, MON$NEXT_TRANSACTION FROM MON$DATABASE'
+      );
+      if (rows && rows[0]) {
+        const r = rows[0];
+        info.pageSize = Number(r.MON$PAGE_SIZE) || 0;
+        const major = r.MON$ODS_MAJOR;
+        const minor = r.MON$ODS_MINOR;
+        if (major !== undefined && major !== null) info.odsVersion = `${major}.${minor ?? 0}`;
+        info.oldestTransaction = Number(r.MON$OLDEST_TRANSACTION) || 0;
+        info.oldestActive = Number(r.MON$OLDEST_ACTIVE) || 0;
+        info.nextTransaction = Number(r.MON$NEXT_TRANSACTION) || 0;
+      }
+    } catch {
+      // MON$DATABASE unavailable
+    }
   }
   return info;
 }
@@ -460,11 +563,11 @@ function requireConnection(id) {
   return connection;
 }
 
-function buildQueryResult(statementType, meta, startedAt, appliedLimit = null) {
+function buildQueryResult(statementType, meta, startedAt, appliedLimit = null, maxUiRows = MAX_UI_ROWS) {
   const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
   const rawRows = meta && Array.isArray(meta.rows) ? meta.rows : [];
   const totalReturned = rawRows.length;
-  const effectiveCap = appliedLimit ? Math.min(appliedLimit, MAX_UI_ROWS) : MAX_UI_ROWS;
+  const effectiveCap = appliedLimit ? Math.min(appliedLimit, maxUiRows) : maxUiRows;
   const hitAutoLimit = Boolean(appliedLimit && totalReturned > appliedLimit);
   const truncated = hitAutoLimit || totalReturned > effectiveCap;
   const rows = normalizeRows(truncated ? rawRows.slice(0, effectiveCap) : rawRows);
@@ -480,7 +583,7 @@ function buildQueryResult(statementType, meta, startedAt, appliedLimit = null) {
     message:
       statementType === 'SELECT'
         ? hitAutoLimit
-          ? `Exibindo os primeiros ${effectiveCap} registros (há mais linhas). Use FIRST/ROWS na consulta para ajustar o limite.`
+          ? `Exibindo os primeiros ${effectiveCap} registros (há mais linhas). Ajuste o Limite na barra do editor ou use FIRST/ROWS.`
           : truncated
             ? `Exibindo ${effectiveCap} de ${totalReturned} registro(s). Use FIRST/ROWS para filtrar.`
             : `${totalReturned} registro(s) retornado(s).`
@@ -497,22 +600,35 @@ function isCommit(sql) {
 
 async function ensureTransaction(connection) {
   if (connection.autoCommit) return null;
-  if (!connection.tx) connection.tx = await connection.db.transactionAsync();
+  if (!connection.tx) {
+    const isolation = resolveTransactionIsolation(connection.txIsolation, connection.txWaitMode);
+    connection.tx = await connection.db.transactionAsync(isolation);
+  }
   return connection.tx;
 }
 
-async function executeOne(connection, sql, autoCommit) {
+async function executeOne(connection, sql, autoCommit, options = {}) {
   const statementType = detectStatementType(sql);
   const startedAt = process.hrtime.bigint();
 
+  if (options.isolation) connection.txIsolation = String(options.isolation);
+  if (options.waitMode) connection.txWaitMode = String(options.waitMode);
+
   if (/^SET\s+TRANSACTION\b/i.test(sql)) {
+    const upper = sql.toUpperCase();
+    if (upper.includes('READ ONLY')) connection.txIsolation = 'READ COMMITTED (RO)';
+    else if (upper.includes('SNAPSHOT')) connection.txIsolation = 'SNAPSHOT';
+    else if (upper.includes('CONSISTENCY')) connection.txIsolation = 'CONSISTENCY';
+    else if (upper.includes('READ COMMITTED')) connection.txIsolation = 'READ COMMITTED';
+    if (upper.includes('NO WAIT')) connection.txWaitMode = 'NO WAIT';
+    else if (upper.includes('WAIT')) connection.txWaitMode = 'WAIT';
     return {
       success: true,
       statementType: 'TRANSACTION',
       columns: [],
       rows: [],
       rowsAffected: 0,
-      message: 'Isolamento da transação controlado pela conexão.',
+      message: `Transação configurada: ${connection.txIsolation} · ${connection.txWaitMode}.`,
       durationMs: 0.1,
       prepareMs: 0,
       perfStats: [],
@@ -520,8 +636,9 @@ async function executeOne(connection, sql, autoCommit) {
   }
 
   if (isCommit(sql)) {
-    if (/^ROLLBACK/i.test(sql)) await rollbackConnection(connection);
-    else await commitConnection(connection);
+    const retaining = /\bRETAINING\b/i.test(sql);
+    if (/^ROLLBACK/i.test(sql)) await rollbackConnection(connection, retaining);
+    else await commitConnection(connection, retaining);
     return {
       success: true,
       statementType: 'TRANSACTION',
@@ -535,14 +652,27 @@ async function executeOne(connection, sql, autoCommit) {
     };
   }
 
-  if (autoCommit && connection.tx) await commitConnection(connection);
+  if (autoCommit && connection.tx) await commitConnection(connection, false);
   connection.autoCommit = Boolean(autoCommit);
   const tx = await ensureTransaction(connection);
   const runner = tx || connection.db;
 
   const cleanSql = stripTrailingSemicolon(sql);
+  const requestedLimit =
+    options && options.selectLimit !== undefined ? options.selectLimit : DEFAULT_SELECT_LIMIT;
+  const maxUiRows =
+    options && Number.isFinite(Number(options.maxRows)) && Number(options.maxRows) > 0
+      ? Math.min(Number(options.maxRows), 100000)
+      : requestedLimit === 0
+        ? 50000
+        : Math.max(MAX_UI_ROWS, Number(requestedLimit) || MAX_UI_ROWS);
+  const timeoutMs =
+    options && Number.isFinite(Number(options.queryTimeoutMs)) && Number(options.queryTimeoutMs) > 0
+      ? Number(options.queryTimeoutMs)
+      : QUERY_TIMEOUT_MS;
+
   const limited = statementType === 'SELECT'
-    ? applyDefaultSelectLimit(cleanSql, DEFAULT_SELECT_LIMIT)
+    ? applyDefaultSelectLimit(cleanSql, requestedLimit)
     : { sql: cleanSql, appliedLimit: null };
 
   const runWithTimeout = async (statementSql) => {
@@ -552,14 +682,14 @@ async function executeOne(connection, sql, autoCommit) {
     const timer = setTimeout(() => {
       timedOut = true;
       controller.abort(new Error('QUERY_TIMEOUT'));
-    }, QUERY_TIMEOUT_MS);
+    }, timeoutMs);
     try {
       return await runner.queryAsync(statementSql, [], { withMeta: true, signal: controller.signal });
     } catch (err) {
       if (controller.signal.aborted) {
         if (timedOut) {
           throw new FirebirdEngineError(
-            `Tempo limite (${Math.round(QUERY_TIMEOUT_MS / 1000)}s) excedido ao executar a consulta. Adicione WHERE ou FIRST/ROWS para restringir os dados.`
+            `Tempo limite (${Math.round(timeoutMs / 1000)}s) excedido ao executar a consulta. Adicione WHERE ou FIRST/ROWS para restringir os dados.`
           );
         }
         throw new FirebirdEngineError('Consulta cancelada pelo usuário.');
@@ -587,24 +717,28 @@ async function executeOne(connection, sql, autoCommit) {
     }
   }
 
-  if (connection.autoCommit && !tx) {
-    // queryAsync already commits each statement.
-  }
-
-  return buildQueryResult(statementType, meta, startedAt, appliedLimit);
+  return buildQueryResult(statementType, meta, startedAt, appliedLimit, maxUiRows);
 }
 
-async function commitConnection(connection) {
+async function commitConnection(connection, retaining = false) {
   if (connection.tx) {
     const tx = connection.tx;
+    if (retaining && typeof tx.commitRetainingAsync === 'function') {
+      await tx.commitRetainingAsync();
+      return;
+    }
     connection.tx = null;
     await tx.commitAsync();
   }
 }
 
-async function rollbackConnection(connection) {
+async function rollbackConnection(connection, retaining = false) {
   if (connection.tx) {
     const tx = connection.tx;
+    if (retaining && typeof tx.rollbackRetainingAsync === 'function') {
+      await tx.rollbackRetainingAsync();
+      return;
+    }
     connection.tx = null;
     await tx.rollbackAsync();
   }
@@ -624,6 +758,8 @@ async function connect({ id, profile, credentials }) {
     profile,
     tx: null,
     autoCommit: false,
+    txIsolation: 'READ COMMITTED',
+    txWaitMode: 'WAIT',
     activeAbortController: null,
     queue: Promise.resolve(),
   };
@@ -675,11 +811,17 @@ async function cancelQuery(id) {
   return { ok: true, cancelled };
 }
 
-async function query({ id, sql, autoCommit }) {
+async function query({ id, sql, autoCommit, selectLimit, maxRows, queryTimeoutMs, isolation, waitMode }) {
   const connection = requireConnection(id);
   return enqueue(connection, async () => {
     try {
-      return await executeOne(connection, String(sql || ''), autoCommit);
+      return await executeOne(connection, String(sql || ''), autoCommit, {
+        selectLimit,
+        maxRows,
+        queryTimeoutMs,
+        isolation,
+        waitMode,
+      });
     } catch (err) {
       const info = formatError(err);
       return {
@@ -700,7 +842,7 @@ async function query({ id, sql, autoCommit }) {
   });
 }
 
-async function executeScript({ id, sql, stopOnError, autoCommit }) {
+async function executeScript({ id, sql, stopOnError, autoCommit, selectLimit, maxRows, queryTimeoutMs, isolation, waitMode }) {
   const connection = requireConnection(id);
   return enqueue(connection, async () => {
     const statements = splitFirebirdScript(String(sql || ''));
@@ -710,13 +852,20 @@ async function executeScript({ id, sql, stopOnError, autoCommit }) {
       const statement = statements[index];
       const startedAt = process.hrtime.bigint();
       try {
-        const result = await executeOne(connection, statement, autoCommit);
+        const result = await executeOne(connection, statement, autoCommit, {
+          selectLimit,
+          maxRows,
+          queryTimeoutMs,
+          isolation,
+          waitMode,
+        });
         steps.push({
           index: index + 1,
           sql: statement,
           success: true,
           message: result.message,
           durationMs: result.durationMs,
+          result,
         });
       } catch (err) {
         const info = formatError(err);
@@ -844,6 +993,8 @@ async function loadMetadata(id) {
       packageRows,
       roleRows,
       grantRows,
+      checkConstraintRows,
+      userRows,
       info,
     ] = await Promise.all([
       readOptional(
@@ -851,7 +1002,7 @@ async function loadMetadata(id) {
         `SELECT TRIM(f.RDB$FIELD_NAME) AS NAME, f.RDB$FIELD_TYPE, f.RDB$FIELD_SUB_TYPE,
                 f.RDB$FIELD_LENGTH, f.RDB$CHARACTER_LENGTH, f.RDB$FIELD_PRECISION,
                 f.RDB$FIELD_SCALE, f.RDB$NULL_FLAG, f.RDB$DEFAULT_SOURCE,
-                f.RDB$DESCRIPTION, cs.RDB$CHARACTER_SET_NAME AS CHARSET
+                f.RDB$VALIDATION_SOURCE, f.RDB$DESCRIPTION, cs.RDB$CHARACTER_SET_NAME AS CHARSET
          FROM RDB$FIELDS f
          LEFT JOIN RDB$CHARACTER_SETS cs ON cs.RDB$CHARACTER_SET_ID = f.RDB$CHARACTER_SET_ID
          WHERE COALESCE(f.RDB$SYSTEM_FLAG, 0) = 0
@@ -930,7 +1081,7 @@ async function loadMetadata(id) {
         connection,
         `SELECT TRIM(t.RDB$TRIGGER_NAME) AS NAME, TRIM(t.RDB$RELATION_NAME) AS TABLE_NAME,
                 t.RDB$TRIGGER_TYPE AS TRIGGER_TYPE, t.RDB$TRIGGER_INACTIVE AS INACTIVE,
-                t.RDB$TRIGGER_SOURCE AS BODY, t.RDB$DESCRIPTION
+                t.RDB$TRIGGER_SEQUENCE AS POSITION, t.RDB$TRIGGER_SOURCE AS BODY, t.RDB$DESCRIPTION
          FROM RDB$TRIGGERS t
          WHERE COALESCE(t.RDB$SYSTEM_FLAG, 0) = 0`
       ),
@@ -972,6 +1123,22 @@ async function loadMetadata(id) {
                 p.RDB$OBJECT_TYPE
          FROM RDB$USER_PRIVILEGES p`
       ),
+      readOptional(
+        connection,
+        `SELECT TRIM(cc.RDB$CONSTRAINT_NAME) AS NAME, t.RDB$TRIGGER_SOURCE AS CHECK_SOURCE
+         FROM RDB$CHECK_CONSTRAINTS cc
+         JOIN RDB$TRIGGERS t ON t.RDB$TRIGGER_NAME = cc.RDB$TRIGGER_NAME
+         WHERE t.RDB$TRIGGER_TYPE = 1`
+      ),
+      readOptional(
+        connection,
+        `SELECT TRIM(u.SEC$USER_NAME) AS USERNAME,
+                TRIM(COALESCE(u.SEC$FIRST_NAME, '')) AS FIRST_NAME,
+                TRIM(COALESCE(u.SEC$LAST_NAME, '')) AS LAST_NAME,
+                u.SEC$ADMIN AS IS_ADMIN,
+                u.SEC$ACTIVE AS IS_ACTIVE
+         FROM SEC$USERS u`
+      ),
       readConnectionInfo(connection.db),
     ]);
 
@@ -1004,6 +1171,13 @@ async function loadMetadata(id) {
       refsByConstraint.set(cleanName(row.NAME), row);
     }
 
+    const checkByConstraint = new Map();
+    for (const row of checkConstraintRows) {
+      const cName = cleanName(row.NAME);
+      const src = cleanName(row.CHECK_SOURCE).replace(/^CHECK\s*\(([\s\S]*)\)$/i, '$1').trim();
+      if (cName && src) checkByConstraint.set(cName, src);
+    }
+
     const constraintIndexByName = new Map();
     for (const row of constraintRows) {
       constraintIndexByName.set(cleanName(row.NAME), cleanName(row.INDEX_NAME));
@@ -1021,6 +1195,9 @@ async function loadMetadata(id) {
         type,
         columns: indexColumns.get(cleanName(row.INDEX_NAME)) || [],
       };
+      if (type === 'CHECK' && checkByConstraint.has(name)) {
+        constraint.checkExpression = checkByConstraint.get(name);
+      }
       const ref = refsByConstraint.get(name);
       if (ref) {
         constraint.refTable = cleanName(ref.REF_TABLE);
@@ -1127,6 +1304,19 @@ async function loadMetadata(id) {
       };
     });
 
+    const users = sortByName(
+      userRows
+        .map((row) => ({
+          username: cleanName(row.USERNAME),
+          firstName: cleanName(row.FIRST_NAME) || undefined,
+          lastName: cleanName(row.LAST_NAME) || undefined,
+          admin: Boolean(row.IS_ADMIN),
+          active: row.IS_ACTIVE === undefined || row.IS_ACTIVE === null ? true : Boolean(row.IS_ACTIVE),
+        }))
+        .filter((u) => u.username),
+      'username'
+    );
+
     return {
       ok: true,
       metadata: {
@@ -1134,12 +1324,27 @@ async function loadMetadata(id) {
         odsVersion: info.odsVersion,
         pageSize: info.pageSize,
         databaseName: info.databaseName,
+        dialect: info.dialect,
+        sweepInterval: info.sweepInterval,
+        pageBuffers: info.pageBuffers,
+        oldestTransaction: info.oldestTransaction,
+        oldestActive: info.oldestActive,
+        oldestSnapshot: info.oldestSnapshot,
+        nextTransaction: info.nextTransaction,
+        forcedWrites: info.forcedWrites,
+        readOnly: info.readOnly,
+        backupState: info.backupState,
+        pages: info.pages,
+        currentConnectionId: info.currentConnectionId,
         domains: sortByName(
           domainRows.map((row) => ({
             name: cleanName(row.NAME),
             dataType: typeNameFromField(row),
             notNull: Number(row.RDB$NULL_FLAG) === 1,
             defaultValue: row.RDB$DEFAULT_SOURCE ? cleanDefault(row.RDB$DEFAULT_SOURCE) : undefined,
+            checkConstraint: row.RDB$VALIDATION_SOURCE
+              ? cleanName(row.RDB$VALIDATION_SOURCE).replace(/^CHECK\s*\(([\s\S]*)\)$/i, '$1').trim()
+              : undefined,
             charset: row.CHARSET ? cleanName(row.CHARSET) : undefined,
             description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
           }))
@@ -1166,7 +1371,7 @@ async function loadMetadata(id) {
               active: Number(row.INACTIVE) !== 1,
               timing: typeInfo.timing,
               events: typeInfo.events,
-              position: 0,
+              position: Number(row.POSITION) || 0,
               body: row.BODY ? cleanName(row.BODY) : '',
               description: row.RDB$DESCRIPTION ? cleanName(row.RDB$DESCRIPTION) : undefined,
             };
@@ -1211,31 +1416,277 @@ async function loadMetadata(id) {
             owner: cleanName(row.OWNER),
           }))
         ),
-        users: [],
+        users,
         grants,
       },
     };
   });
 }
 
+async function loadMetadataCategory(id, category) {
+  const cat = String(category || '').toUpperCase().trim();
+  const full = await loadMetadata(id);
+  if (!full.ok || !full.metadata) return full;
+  const map = {
+    TABLE: { tables: full.metadata.tables },
+    VIEW: { views: full.metadata.views },
+    PROCEDURE: { procedures: full.metadata.procedures },
+    TRIGGER: { triggers: full.metadata.triggers },
+    GENERATOR: { generators: full.metadata.generators },
+    DOMAIN: { domains: full.metadata.domains },
+    EXCEPTION: { exceptions: full.metadata.exceptions },
+    FUNCTION: { functions: full.metadata.functions },
+    PACKAGE: { packages: full.metadata.packages },
+    ROLE: { roles: full.metadata.roles, users: full.metadata.users, grants: full.metadata.grants },
+  };
+  return {
+    ok: true,
+    category: cat,
+    data: map[cat] || full.metadata,
+  };
+}
+
+const DEP_TYPE_NAMES = {
+  0: 'TABLE',
+  1: 'VIEW',
+  2: 'TRIGGER',
+  3: 'COMPUTED_FIELD',
+  4: 'VALIDATION',
+  5: 'PROCEDURE',
+  6: 'EXPRESSION_INDEX',
+  7: 'EXCEPTION',
+  8: 'USER',
+  9: 'DOMAIN',
+  10: 'INDEX',
+  14: 'GENERATOR',
+  15: 'FUNCTION',
+  18: 'PACKAGE',
+  19: 'PACKAGE_BODY',
+};
+
+async function loadDependencies(id, objectName) {
+  const connection = requireConnection(id);
+  const name = cleanName(objectName);
+  if (!name) return { ok: true, dependsOn: [], usedBy: [] };
+  const escaped = sqlLiteral(name);
+  return enqueue(connection, async () => {
+    const [depRows, usedRows] = await Promise.all([
+      readOptional(
+        connection,
+        `SELECT DISTINCT TRIM(d.RDB$DEPENDED_ON_NAME) AS OBJ_NAME,
+                d.RDB$DEPENDED_ON_TYPE AS OBJ_TYPE,
+                TRIM(COALESCE(d.RDB$FIELD_NAME, '')) AS FIELD_NAME
+         FROM RDB$DEPENDENCIES d
+         WHERE TRIM(d.RDB$DEPENDENT_NAME) = ${escaped}
+         ORDER BY OBJ_TYPE, OBJ_NAME`
+      ),
+      readOptional(
+        connection,
+        `SELECT DISTINCT TRIM(d.RDB$DEPENDENT_NAME) AS OBJ_NAME,
+                d.RDB$DEPENDENT_TYPE AS OBJ_TYPE,
+                TRIM(COALESCE(d.RDB$FIELD_NAME, '')) AS FIELD_NAME
+         FROM RDB$DEPENDENCIES d
+         WHERE TRIM(d.RDB$DEPENDED_ON_NAME) = ${escaped}
+         ORDER BY OBJ_TYPE, OBJ_NAME`
+      ),
+    ]);
+    return {
+      ok: true,
+      dependsOn: depRows
+        .map((r) => ({
+          objectName: cleanName(r.OBJ_NAME),
+          objectType: DEP_TYPE_NAMES[Number(r.OBJ_TYPE)] || `TYPE_${r.OBJ_TYPE}`,
+          fieldName: cleanName(r.FIELD_NAME) || undefined,
+        }))
+        .filter((d) => d.objectName),
+      usedBy: usedRows
+        .map((r) => ({
+          objectName: cleanName(r.OBJ_NAME),
+          objectType: DEP_TYPE_NAMES[Number(r.OBJ_TYPE)] || `TYPE_${r.OBJ_TYPE}`,
+          fieldName: cleanName(r.FIELD_NAME) || undefined,
+        }))
+        .filter((d) => d.objectName),
+    };
+  });
+}
+
+async function refreshDatabaseStats(id) {
+  const connection = requireConnection(id);
+  return enqueue(connection, async () => {
+    const info = await readConnectionInfo(connection.db);
+    return { ok: true, info };
+  });
+}
+
+function detectMimeFromBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return 'application/octet-stream';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return 'image/gif';
+  if (buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46) return 'application/pdf';
+  if (buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) return 'application/zip';
+  return 'application/octet-stream';
+}
+
+function normalizeBlobPayload(rawVal) {
+  if (rawVal === null || rawVal === undefined) {
+    return { ok: true, isNull: true, isBinary: false, byteLength: 0 };
+  }
+  if (Buffer.isBuffer(rawVal)) {
+    const capped = rawVal.length > 2 * 1024 * 1024 ? rawVal.subarray(0, 2 * 1024 * 1024) : rawVal;
+    const mimeType = detectMimeFromBuffer(capped);
+    const hasNullByte = capped.includes(0);
+    return {
+      ok: true,
+      isNull: false,
+      isBinary: hasNullByte || mimeType !== 'application/octet-stream',
+      mimeType,
+      byteLength: rawVal.length,
+      base64: capped.toString('base64'),
+      text: !hasNullByte ? capped.toString('utf8').slice(0, 65536) : undefined,
+    };
+  }
+  const text = String(rawVal);
+  const buf = Buffer.from(text, 'utf8');
+  return {
+    ok: true,
+    isNull: false,
+    isBinary: false,
+    mimeType: 'text/plain; charset=utf-8',
+    byteLength: buf.length,
+    base64: buf.toString('base64'),
+    text: text.slice(0, 65536),
+  };
+}
+
+async function readBlobCell({ id, tableName, columnName, whereSql }) {
+  const connection = requireConnection(id);
+  const tbl = cleanName(tableName);
+  const col = cleanName(columnName);
+  const where = String(whereSql || '').trim();
+  if (!tbl || !col || !where) {
+    throw new FirebirdEngineError('Tabela, coluna e cláusula WHERE são obrigatórias para inspecionar BLOB.');
+  }
+  if (/;|--|\*\/|\/\*/.test(where)) {
+    throw new FirebirdEngineError('Cláusula WHERE inválida para leitura de BLOB.');
+  }
+  return enqueue(connection, async () => {
+    const sql = `SELECT FIRST 1 ${quoteIdentifier(col)} AS BLOB_VAL FROM ${quoteIdentifier(tbl)} WHERE ${where}`;
+    const runner = connection.tx || connection.db;
+    const rows = await runner.queryAsync(sql, []);
+    if (!rows || rows.length === 0) {
+      return { ok: true, isNull: true, isBinary: false, byteLength: 0 };
+    }
+    const val = rows[0].BLOB_VAL;
+    if (typeof val === 'function') {
+      const buf = await new Promise((resolve, reject) => {
+        val((err, _name, eventEmitter) => {
+          if (err) return reject(err);
+          const chunks = [];
+          let total = 0;
+          eventEmitter.on('data', (chunk) => {
+            const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            if (total < 2 * 1024 * 1024) {
+              chunks.push(b);
+              total += b.length;
+            }
+          });
+          eventEmitter.on('end', () => resolve(Buffer.concat(chunks)));
+          eventEmitter.on('error', reject);
+        });
+      });
+      return normalizeBlobPayload(buf);
+    }
+    return normalizeBlobPayload(val);
+  });
+}
+
+async function setTransactionOptions({ id, isolation, waitMode }) {
+  const connection = requireConnection(id);
+  return enqueue(connection, async () => {
+    if (isolation) connection.txIsolation = String(isolation);
+    if (waitMode) connection.txWaitMode = String(waitMode);
+    return {
+      ok: true,
+      isolation: connection.txIsolation,
+      waitMode: connection.txWaitMode,
+    };
+  });
+}
+
+async function disconnectAll() {
+  const ids = Array.from(connections.keys());
+  await Promise.allSettled(ids.map((id) => disconnect(id)));
+  return { ok: true };
+}
+
+class FirebirdEngine {
+  connect(id, profile, credentials) {
+    return connect({ id, profile, credentials });
+  }
+  disconnect(id) {
+    return disconnect(id);
+  }
+  disconnectAll() {
+    return disconnectAll();
+  }
+  executeQuery(id, sql, autoCommit = false, options = {}) {
+    return query({ id, sql, autoCommit, ...(options || {}) });
+  }
+  executeScript(id, sql, stopOnError = true, autoCommit = false, options = {}) {
+    return executeScript({ id, sql, stopOnError, autoCommit, ...(options || {}) });
+  }
+  loadMetadata(id) {
+    return loadMetadata(id);
+  }
+  loadMetadataCategory(id, category) {
+    return loadMetadataCategory(id, category);
+  }
+  loadDependencies(id, objectName) {
+    return loadDependencies(id, objectName);
+  }
+  refreshDatabaseStats(id) {
+    return refreshDatabaseStats(id);
+  }
+  readBlobCell(payload) {
+    return readBlobCell(payload);
+  }
+  setTransactionOptions(payload) {
+    return setTransactionOptions(payload);
+  }
+  commit(id, retaining = false) {
+    return module.exports.commit({ id, retaining });
+  }
+  rollback(id, retaining = false) {
+    return module.exports.rollback({ id, retaining });
+  }
+}
+
 module.exports = {
+  FirebirdEngine,
   connect,
   disconnect,
+  disconnectAll,
   query,
   cancelQuery,
   executeScript,
   loadMetadata,
-  commit: async ({ id }) => {
+  loadMetadataCategory,
+  loadDependencies,
+  refreshDatabaseStats,
+  readBlobCell,
+  setTransactionOptions,
+  commit: async ({ id, retaining }) => {
     const connection = requireConnection(id);
     return enqueue(connection, async () => {
-      await commitConnection(connection);
+      await commitConnection(connection, Boolean(retaining));
       return { ok: true };
     });
   },
-  rollback: async ({ id }) => {
+  rollback: async ({ id, retaining }) => {
     const connection = requireConnection(id);
     return enqueue(connection, async () => {
-      await rollbackConnection(connection);
+      await rollbackConnection(connection, Boolean(retaining));
       return { ok: true };
     });
   },
@@ -1252,4 +1703,7 @@ module.exports = {
   compareObjectNames,
   sortByName,
   buildOptions,
+  parseBackupState,
+  resolveTransactionIsolation,
+  normalizeBlobPayload,
 };

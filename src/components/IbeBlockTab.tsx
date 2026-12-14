@@ -1,25 +1,30 @@
 import React, { useState } from 'react';
-import { Play, Download, FileText } from 'lucide-react';
-import { FirebirdDatabase, IbeBlockOutput } from '../engine/types';
-import { IBEBLOCK_TEMPLATES, runIbeBlock } from '../engine/ibeblock';
+import { Play, Download, FileText, Loader2, AlertTriangle } from 'lucide-react';
+import { FirebirdDatabase, IbeBlockOutput, QueryResult } from '../engine/types';
+import { IBEBLOCK_TEMPLATES, runIbeBlockAsync } from '../engine/ibeblock';
 import { SqlCodeEditor } from './SqlCodeEditor';
 import { downloadTextFile } from '../utils/exportUtils';
 
 interface IbeBlockTabProps {
   db: FirebirdDatabase;
-  onApplyDb: (nextDb: FirebirdDatabase, traceMsg: string) => void;
+  onApplyDb?: (nextDb: FirebirdDatabase, traceMsg: string) => void;
+  onRunSql?: (sql: string) => Promise<QueryResult>;
 }
 
-export const IbeBlockTab: React.FC<IbeBlockTabProps> = ({ db, onApplyDb }) => {
+export const IbeBlockTab: React.FC<IbeBlockTabProps> = ({ db, onRunSql }) => {
   const [selectedTpl, setSelectedTpl] = useState(IBEBLOCK_TEMPLATES[0].id);
   const [code, setCode] = useState(IBEBLOCK_TEMPLATES[0].code);
   const [output, setOutput] = useState<IbeBlockOutput | null>(null);
+  const [running, setRunning] = useState(false);
 
-  const handleRun = () => {
-    const res = runIbeBlock(db, code);
-    setOutput(res);
-    if (res.success && res.mutatedDatabase) {
-      onApplyDb(res.mutatedDatabase, 'IBEBlock executado com alterações de dados.');
+  const handleRun = async () => {
+    if (running) return;
+    setRunning(true);
+    try {
+      const res = await runIbeBlockAsync(db, code, db.connected ? onRunSql : undefined);
+      setOutput(res);
+    } finally {
+      setRunning(false);
     }
   };
 
@@ -31,7 +36,7 @@ export const IbeBlockTab: React.FC<IbeBlockTabProps> = ({ db, onApplyDb }) => {
             IBEBlock — Motor de Automação &amp; ETL Firebird
           </h2>
           <p className="text-xs text-slate-500">
-            Linguagem de script procedural do IBExpert com FOR SELECT, ibec_Progress, ibec_SaveToFile e EXECUTE STATEMENT.
+            Linguagem de script procedural com FOR SELECT, ibec_Progress, ibec_SaveToFile e EXECUTE STATEMENT ao vivo no Firebird.
           </p>
         </div>
         <div className="flex items-center gap-2 text-xs">
@@ -53,13 +58,28 @@ export const IbeBlockTab: React.FC<IbeBlockTabProps> = ({ db, onApplyDb }) => {
           </select>
           <button
             type="button"
-            onClick={handleRun}
-            className="px-3.5 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded flex items-center gap-1.5"
+            disabled={running}
+            onClick={() => void handleRun()}
+            className="px-3.5 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded flex items-center gap-1.5"
           >
-            <Play className="w-3.5 h-3.5 fill-current" /> Executar IBEBlock (F9)
+            {running ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Play className="w-3.5 h-3.5 fill-current" />
+            )}
+            {running ? 'Executando...' : 'Executar IBEBlock (F9)'}
           </button>
         </div>
       </div>
+
+      {!db.connected && (
+        <div className="px-3 py-2 rounded border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 text-xs flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>
+            Banco <strong>{db.alias}</strong> desconectado — conecte-se ao Firebird real para executar consultas, DML e EXECUTE STATEMENT.
+          </span>
+        </div>
+      )}
 
       <div className="h-[52%] min-h-[200px]">
         <SqlCodeEditor
