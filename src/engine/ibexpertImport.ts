@@ -36,6 +36,7 @@ export interface IbexpertCredentialItem {
 export interface IbexpertAutoImportState {
   ok: boolean;
   done?: boolean;
+  stateVersion?: number;
   completedAt?: string;
   sourcePath?: string;
   importedCount?: number;

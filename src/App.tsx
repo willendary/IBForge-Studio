@@ -957,7 +957,7 @@ export default function App() {
     void (async () => {
       try {
         const state = await bridge.getAutoImportState();
-        if (state?.ok && state.done) return;
+        if (state?.ok && state.done && state.stateVersion === 2) return;
 
         const markDone = (sourcePath?: string, importedCount = 0) =>
           bridge
@@ -965,11 +965,7 @@ export default function App() {
             .catch(() => undefined);
 
         const currentDbs = databasesRef.current;
-        const hasRealConnection = currentDbs.some((db) => !isPlaceholderDatabase(db));
-        if (hasRealConnection) {
-          await markDone();
-          return;
-        }
+        const hadRealConnection = currentDbs.some((db) => !isPlaceholderDatabase(db));
 
         const scan = await bridge.scan();
         if (!scan?.ok) return;
@@ -981,7 +977,19 @@ export default function App() {
           // Arquivo bloqueado/corrompido: tenta de novo no próximo início
           return;
         }
-        if (!scan.available || !scan.supported || !scan.databases || scan.databases.length === 0) {
+        if (!scan.available) {
+          await markDone(scan.configPath || '');
+          return;
+        }
+        if (!scan.supported) {
+          await markDone(scan.configPath || '');
+          setUpdateBannerMsg(
+            scan.reason ||
+              'IBExpert detectado, mas a configuração dele não é suportada para importação.'
+          );
+          return;
+        }
+        if (!scan.databases || scan.databases.length === 0) {
           await markDone(scan.configPath || '');
           return;
         }
@@ -993,13 +1001,18 @@ export default function App() {
         );
         if (outcome.addedDbs === 0) {
           await markDone(scan.configPath || '');
+          setUpdateBannerMsg(
+            `IBExpert: ${outcome.skippedDbs} conexão(ões) encontrada(s), todas já cadastrada(s) no IBForge.`
+          );
           return;
         }
 
         setDatabaseFolders(outcome.folders);
         setDatabases(outcome.databases);
-        const firstReal = outcome.databases.find((db) => !isPlaceholderDatabase(db));
-        if (firstReal) setActiveDbId(firstReal.id);
+        if (!hadRealConnection) {
+          const firstReal = outcome.databases.find((db) => !isPlaceholderDatabase(db));
+          if (firstReal) setActiveDbId(firstReal.id);
+        }
 
         if (outcome.credentialItems.length > 0) {
           await bridge.saveCredentials(outcome.credentialItems);
@@ -2769,6 +2782,9 @@ export default function App() {
         case 'import-connections':
           importConnInputRef.current?.click();
           break;
+        case 'import-ibexpert':
+          void handleImportFromIbexpert();
+          break;
         case 'query-builder':
           openOrFocusTab({
             id: `qb-${db.id}`,
@@ -2988,6 +3004,7 @@ export default function App() {
       handleOpenSqlFile,
       handleSaveSqlTab,
       handleExportConnections,
+      handleImportFromIbexpert,
     ]
   );
 

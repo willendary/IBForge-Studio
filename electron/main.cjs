@@ -202,8 +202,10 @@ function readIbexpertImportState() {
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return { done: false };
     const importedCount = Number(parsed.importedCount);
+    const stateVersion = Number(parsed.stateVersion);
     return {
       done: Boolean(parsed.done),
+      stateVersion: Number.isFinite(stateVersion) ? Math.trunc(stateVersion) : 0,
       completedAt: typeof parsed.completedAt === 'string' ? parsed.completedAt : undefined,
       sourcePath: typeof parsed.sourcePath === 'string' ? parsed.sourcePath : undefined,
       importedCount: Number.isFinite(importedCount) ? Math.max(0, Math.trunc(importedCount)) : 0,
@@ -215,6 +217,7 @@ function readIbexpertImportState() {
 
 function writeIbexpertImportState(payload) {
   const state = {
+    stateVersion: 2,
     done: Boolean(payload && payload.done),
     completedAt: new Date().toISOString(),
     sourcePath: payload && typeof payload.sourcePath === 'string' ? payload.sourcePath : '',

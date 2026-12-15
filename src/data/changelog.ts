@@ -17,6 +17,26 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.16.1',
+    date: '2026-12-15',
+    headline:
+      'Importação do IBExpert ajustada: roda mesmo com conexões já cadastradas e agora tem opção explícita no menu Banco de Dados',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Auto-importação do IBExpert em workspaces já configurados',
+        description:
+          'A importação automática deixou de ser pulada quando o IBForge já tinha conexões cadastradas: agora ela executa uma vez por estação, mescla apenas as conexões novas na pasta "IBExpert" (sem duplicar) e exibe um aviso com o resultado, inclusive quando todas já estavam cadastradas ou quando o IBExpert usa User Database (ibexpert.udb).',
+      },
+      {
+        kind: 'improvement',
+        title: 'Opção "Importar Bancos Cadastrados no IBExpert..." no menu',
+        description:
+          'Nova entrada explícita em Banco de Dados → Importar Bancos Cadastrados no IBExpert..., além do ícone no cabeçalho do Explorer e do comando manual para reimportar quando quiser.',
+      },
+    ],
+  },
+  {
     version: '1.16.0',
     date: '2026-12-15',
     headline:

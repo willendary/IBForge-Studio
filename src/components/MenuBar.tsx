@@ -73,6 +73,7 @@ export type IdeToolAction =
   | 'save-sql-file-as'
   | 'export-connections'
   | 'import-connections'
+  | 'import-ibexpert'
   | 'system-preferences'
   | 'snippets-manager'
   | 'toggle-zen-mode'
@@ -109,6 +110,7 @@ const MENUS: MenuGroup[] = [
       { label: 'Perfil de Ambiente, fbclient.dll & SSH...', action: 'dba-profile' },
       { label: 'Exportar Conexões e Pastas (JSON)...', action: 'export-connections', dividerBefore: true },
       { label: 'Importar Conexões e Pastas (JSON)...', action: 'import-connections' },
+      { label: 'Importar Bancos Cadastrados no IBExpert...', action: 'import-ibexpert' },
       { label: 'Extrair Metadados (DDL Completo)', shortcut: 'Ctrl+Shift+M', action: 'extract-metadata', dividerBefore: true },
       { label: 'Documentação Técnica & Git por Objeto', action: 'eng-docs-git' },
       { label: 'Histórico de Versões DDL & Diff', action: 'eng-version-history' },
