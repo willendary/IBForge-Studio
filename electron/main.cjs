@@ -7,6 +7,7 @@ const { spawn } = require('child_process');
 const firebirdEngine = require('./firebirdEngine.cjs');
 const { createCredentialsStore } = require('./credentials.cjs');
 const ibexpertConfig = require('./ibexpertConfig.cjs');
+const { readIbexpertSource } = require('./ibexpertSource.cjs');
 const {
   OFFICIAL_GITHUB_REPO,
   isAllowedDownloadUrl,
@@ -217,7 +218,7 @@ function readIbexpertImportState() {
 
 function writeIbexpertImportState(payload) {
   const state = {
-    stateVersion: 2,
+    stateVersion: 3,
     done: Boolean(payload && payload.done),
     completedAt: new Date().toISOString(),
     sourcePath: payload && typeof payload.sourcePath === 'string' ? payload.sourcePath : '',
@@ -231,10 +232,23 @@ function writeIbexpertImportState(payload) {
 }
 
 function registerIbexpertIpc() {
-  ipcMain.handle('ibforge:ibexpert-scan', () => {
+  let lastIbexpertRegistrations = [];
+
+  ipcMain.handle('ibforge:ibexpert-scan', async () => {
     try {
-      const result = ibexpertConfig.scanIbexpertConfig({ appDataPath: app.getPath('appData') });
-      return { ok: true, ...result };
+      const result = await readIbexpertSource({
+        appDataPath: app.getPath('appData'),
+      });
+      lastIbexpertRegistrations = Array.isArray(result.databases) ? result.databases : [];
+      return {
+        ok: true,
+        available: Boolean(result.available),
+        supported: Boolean(result.supported),
+        configPath: result.configPath || null,
+        reason: result.reason,
+        sourceType: result.sourceType || 'none',
+        databases: lastIbexpertRegistrations.map(({ password: _password, ...publicEntry }) => publicEntry),
+      };
     } catch (err) {
       return {
         ok: false,
@@ -247,15 +261,20 @@ function registerIbexpertIpc() {
     }
   });
 
-  ipcMain.handle('ibforge:ibexpert-save-credentials', (_event, payload) => {
+  ipcMain.handle('ibforge:ibexpert-save-credentials', async (_event, payload) => {
     try {
       const items = Array.isArray(payload && payload.items) ? payload.items.slice(0, 5000) : [];
       if (items.length === 0) return { ok: true, saved: 0, failed: 0 };
-      const registrations = ibexpertConfig.readIbexpertRegistrations({
-        appDataPath: app.getPath('appData'),
-      });
+      if (lastIbexpertRegistrations.length === 0) {
+        const refreshed = await readIbexpertSource({
+          appDataPath: app.getPath('appData'),
+        });
+        lastIbexpertRegistrations = Array.isArray(refreshed.databases)
+          ? refreshed.databases
+          : [];
+      }
       const bySourceId = new Map(
-        registrations.databases.map((db) => [String(db.sourceId), db])
+        lastIbexpertRegistrations.map((db) => [String(db.sourceId), db])
       );
       const credentialsStore = getCredentialsStore();
       let saved = 0;

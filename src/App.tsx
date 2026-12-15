@@ -957,7 +957,7 @@ export default function App() {
     void (async () => {
       try {
         const state = await bridge.getAutoImportState();
-        if (state?.ok && state.done && state.stateVersion === 2) return;
+        if (state?.ok && state.done && state.stateVersion === 3) return;
 
         const markDone = (sourcePath?: string, importedCount = 0) =>
           bridge
@@ -972,9 +972,10 @@ export default function App() {
         if (
           !scan.supported &&
           typeof scan.reason === 'string' &&
-          scan.reason.startsWith('Não foi possível ler')
+          scan.reason.startsWith('Não foi possível ler') &&
+          /\.stg$/i.test(scan.configPath || '')
         ) {
-          // Arquivo bloqueado/corrompido: tenta de novo no próximo início
+          // Arquivo STG bloqueado/corrompido: tenta de novo no próximo início
           return;
         }
         if (!scan.available) {

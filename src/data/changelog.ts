@@ -17,6 +17,26 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.16.2',
+    date: '2026-12-15',
+    headline:
+      'Importação do IBExpert agora suporta User Database (config.fdb / ibexpert.udb) com leitura automática dos bancos cadastrados',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Suporte ao IBExpert User Database (config.fdb / ibexpert.udb)',
+        description:
+          'O IBForge descobre o User Database configurado no IBExpert (registro do Windows ou IBExpert.ini), conecta via Firebird e lê os bancos cadastrados na tabela DATABASES, importando alias, servidor/porta, caminho, usuário, role, charset e senha criptografada. Estações que ainda usam IBExpert.stg continuam funcionando.',
+      },
+      {
+        kind: 'fix',
+        title: 'Nova tentativa automática após atualização e aviso de falha na leitura',
+        description:
+          'O estado da importação automática foi renovado para executar novamente após atualizar para esta versão; falhas ao ler o User Database (servidor Firebird indisponível, credenciais ou arquivo) agora exibem um aviso com o motivo, em vez de ficarem silenciosas.',
+      },
+    ],
+  },
+  {
     version: '1.16.1',
     date: '2026-12-15',
     headline:
