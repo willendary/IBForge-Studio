@@ -43,14 +43,17 @@ import {
   buildAllGridDmlStatements,
   detectEditableGridTarget,
   formatCellForInput,
-  formatTemporalValue,
+  formatTemporalDisplay,
   GridDmlStatement,
   InsertedDraftRow,
   isDateType,
   isNumericType,
+  isTemporalType,
   isTimestampType,
   isTimeType,
   parseEditedCellInput,
+  resolveDomainDataType,
+  toFirebirdSqlLiteral,
   valuesAreEquivalent,
 } from '../engine/gridEditEngine';
 import { GridApplyOutcome } from './SqlEditorTab';
@@ -308,12 +311,23 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
       expr = `${colRef} ${filterOp}`;
     } else {
       const colMeta = table.columns.find((c) => c.name === filterCol);
-      const isNum = colMeta && isNumericType(colMeta.dataType) && filterOp !== 'CONTAINING' && filterOp !== 'STARTING WITH';
+      const colType = resolveDomainDataType(colMeta?.dataType, db);
+      const isTextOp = filterOp === 'CONTAINING' || filterOp === 'STARTING WITH';
       const valTrim = filterVal.trim();
       if (!valTrim) return;
-      const lit = isNum && !Number.isNaN(Number(valTrim.replace(',', '.')))
-        ? String(Number(valTrim.replace(',', '.')))
-        : sqlLiteral(valTrim);
+      let lit: string;
+      if (!isTextOp && colType && isTemporalType(colType)) {
+        const parsed = parseEditedCellInput(valTrim, colType);
+        if (parsed.error) {
+          setActionError(`Filtro em ${filterCol}: ${parsed.error}`);
+          return;
+        }
+        lit = toFirebirdSqlLiteral(parsed.value, colType);
+      } else if (!isTextOp && colType && isNumericType(colType) && !Number.isNaN(Number(valTrim.replace(',', '.')))) {
+        lit = String(Number(valTrim.replace(',', '.')));
+      } else {
+        lit = sqlLiteral(valTrim);
+      }
       expr = `${colRef} ${filterOp} ${lit}`;
     }
     const combined = whereInput.trim() ? `(${whereInput.trim()}) AND ${expr}` : expr;
@@ -328,9 +342,10 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
     if (db.connected && row && keyCols.length > 0 && window.ibforgeDesktop?.firebird?.readBlob) {
       const whereParts = keyCols.map((kc) => {
         const v = row[kc];
-        return v === null || v === undefined
-          ? `${quoteSqlIdentifier(kc)} IS NULL`
-          : `${quoteSqlIdentifier(kc)} = ${sqlLiteral(v)}`;
+        if (v === null || v === undefined) return `${quoteSqlIdentifier(kc)} IS NULL`;
+        const kcMeta = table.columns.find((c) => c.name === kc);
+        const kcType = resolveDomainDataType(kcMeta?.dataType, db);
+        return `${quoteSqlIdentifier(kc)} = ${toFirebirdSqlLiteral(v, kcType)}`;
       });
       setLoadingBlobCell(cellKey);
       try {
@@ -788,10 +803,11 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
     if (val === null || val === undefined) {
       return <span className="italic text-slate-400 dark:text-slate-500 text-[11px]">NULL</span>;
     }
-    if (isDateType(dataType) || isTimestampType(dataType) || isTimeType(dataType)) {
+    const resolvedType = resolveDomainDataType(dataType, db);
+    if (isTemporalType(resolvedType)) {
       return (
         <span className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
-          {formatTemporalValue(val, dataType)}
+          {formatTemporalDisplay(val, resolvedType)}
         </span>
       );
     }
@@ -2002,8 +2018,9 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           const fk = fkByColumn.get(col.name)!;
+                                          const fkType = resolveDomainDataType(col.dataType, db);
                                           onOpenInSql(
-                                            `SELECT FIRST 100 * FROM ${quoteSqlIdentifier(fk.refTable)} WHERE ${quoteSqlIdentifier(fk.refColumn)} = ${sqlLiteral(val)};`,
+                                            `SELECT FIRST 100 * FROM ${quoteSqlIdentifier(fk.refTable)} WHERE ${quoteSqlIdentifier(fk.refColumn)} = ${toFirebirdSqlLiteral(val, fkType)};`,
                                             true
                                           );
                                         }}

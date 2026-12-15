@@ -243,16 +243,65 @@ function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }
 
+function pad4(n: number): string {
+  return String(n).padStart(4, '0');
+}
+
 const ISO_UTC_REGEX =
   /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})$/;
-const FB_DATE_REGEX = /^(\d{4}-\d{2}-\d{2})$/;
-const FB_TIME_REGEX = /^(\d{2}:\d{2}:\d{2})(?:\.(\d+))?$/;
-const FB_TIMESTAMP_REGEX = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?$/;
+const FB_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+const FB_TIME_REGEX = /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$/;
+const FB_TIMESTAMP_REGEX = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$/;
 
 function trimZeroFraction(frac?: string): string {
   if (!frac) return '';
   const trimmed = frac.replace(/0+$/, '');
   return trimmed ? `.${trimmed}` : '';
+}
+
+export function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1) return false;
+  const maxDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return day <= maxDay;
+}
+
+export function isValidWallTime(hour: number, minute: number, second: number): boolean {
+  return (
+    Number.isInteger(hour) &&
+    Number.isInteger(minute) &&
+    Number.isInteger(second) &&
+    hour >= 0 &&
+    hour <= 23 &&
+    minute >= 0 &&
+    minute <= 59 &&
+    second >= 0 &&
+    second <= 59
+  );
+}
+
+export function getLocalFirebirdDate(offsetDays = 0, now: Date = new Date()): string {
+  const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offsetDays);
+  return `${pad4(d.getFullYear())}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+export function getLocalFirebirdTime(now: Date = new Date()): string {
+  return `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+}
+
+export function getLocalFirebirdTimestamp(now: Date = new Date()): string {
+  return `${getLocalFirebirdDate(0, now)} ${getLocalFirebirdTime(now)}`;
+}
+
+export function resolveDomainDataType(
+  dataType: string | undefined,
+  db?: Pick<FirebirdDatabase, 'domains'>
+): string {
+  const raw = String(dataType || '').trim();
+  if (!raw || !db?.domains?.length) return raw;
+  const upper = raw.replace(/^"|"$/g, '').toUpperCase();
+  const domain = db.domains.find((d) => d.name.toUpperCase() === upper);
+  return domain?.dataType ? domain.dataType.trim() : raw;
 }
 
 export function isDateType(dataType: string): boolean {
@@ -265,6 +314,10 @@ export function isTimestampType(dataType: string): boolean {
 
 export function isTimeType(dataType: string): boolean {
   return /^TIME(\s|$)/i.test(dataType.trim()) && !isTimestampType(dataType);
+}
+
+export function isTemporalType(dataType: string): boolean {
+  return isDateType(dataType) || isTimestampType(dataType) || isTimeType(dataType);
 }
 
 export function isNumericType(dataType: string): boolean {
@@ -281,19 +334,151 @@ function isStringType(dataType: string): boolean {
   return /^(VAR)?CHAR|CSTRING|BLOB/i.test(dataType.trim());
 }
 
+function parseTimePart(rawTime: string): { value: string } | { error: string } {
+  const m = rawTime.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,4}))?)?$/);
+  if (!m) {
+    return { error: `Hora inválida: "${rawTime}" (use HH:MM ou HH:MM:SS)` };
+  }
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  const ss = m[3] !== undefined ? Number(m[3]) : 0;
+  if (!isValidWallTime(hh, mm, ss)) {
+    return { error: `Hora fora do intervalo válido: "${rawTime}"` };
+  }
+  return { value: `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}${trimZeroFraction(m[4])}` };
+}
+
+function parseDatePart(rawDate: string): { ymd: string } | { error: string } {
+  const trimmed = rawDate.trim();
+  // DD/MM/YYYY or DD.MM.YYYY (Brazilian / IBExpert Firebird standard)
+  const dmy = trimmed.match(/^(\d{1,2})[/.](\d{1,2})[/.](\d{4})$/);
+  if (dmy) {
+    const day = Number(dmy[1]);
+    const month = Number(dmy[2]);
+    const year = Number(dmy[3]);
+    if (!isValidCalendarDate(year, month, day)) {
+      return { error: `Data inexistente no calendário: "${trimmed}"` };
+    }
+    return { ymd: `${pad4(year)}-${pad2(month)}-${pad2(day)}` };
+  }
+  // ISO YYYY-MM-DD
+  const ymd = trimmed.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (ymd) {
+    const year = Number(ymd[1]);
+    const month = Number(ymd[2]);
+    const day = Number(ymd[3]);
+    if (!isValidCalendarDate(year, month, day)) {
+      return { error: `Data inexistente no calendário: "${trimmed}"` };
+    }
+    return { ymd: `${pad4(year)}-${pad2(month)}-${pad2(day)}` };
+  }
+  return { error: `Data inválida: "${trimmed}" (use DD/MM/AAAA, DD.MM.AAAA ou AAAA-MM-DD)` };
+}
+
 /**
- * Formats a temporal cell value cleanly for display, editing, and Firebird SQL literals.
- * Handles direct node-firebird `dateStrings` (`YYYY-MM-DD`, `HH:MM:SS.ffff`, `YYYY-MM-DD HH:MM:SS.ffff`)
- * as well as legacy ISO 8601 UTC strings (`2027-01-01T03:00:00.000Z`) without shifting DATE days.
+ * Parses a user-typed Firebird temporal input following IBExpert conventions:
+ * accepts DD/MM/YYYY, DD.MM.YYYY, YYYY-MM-DD, optional HH:MM[:SS[.ffff]],
+ * and Firebird keywords TODAY, YESTERDAY, TOMORROW, NOW, CURRENT_DATE, CURRENT_TIME, CURRENT_TIMESTAMP.
+ * Always returns canonical Firebird format (`YYYY-MM-DD`, `HH:MM:SS[.fff]`, `YYYY-MM-DD HH:MM:SS[.fff]`).
+ */
+export function parseFirebirdTemporalInput(
+  rawInput: string,
+  dataType: string,
+  now: Date = new Date()
+): { value: SqlValue; error?: string } {
+  const trimmed = String(rawInput ?? '').trim();
+  if (trimmed === '' || trimmed.toUpperCase() === 'NULL') return { value: null };
+
+  // Strip optional surrounding single quotes (users sometimes paste '15.12.2026' or 'TODAY')
+  const unwrapped =
+    trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")
+      ? trimmed.slice(1, -1).trim()
+      : trimmed;
+  const kw = unwrapped.toUpperCase();
+
+  if (isDateType(dataType)) {
+    if (kw === 'TODAY' || kw === 'CURRENT_DATE' || kw === 'NOW' || kw === 'CURRENT_TIMESTAMP') {
+      return { value: getLocalFirebirdDate(0, now) };
+    }
+    if (kw === 'YESTERDAY') return { value: getLocalFirebirdDate(-1, now) };
+    if (kw === 'TOMORROW') return { value: getLocalFirebirdDate(1, now) };
+    // Allow pasting full timestamp or ISO UTC into a DATE field by extracting the date part
+    const isoUtc = ISO_UTC_REGEX.exec(unwrapped);
+    if (isoUtc) {
+      const parsed = parseDatePart(isoUtc[1]);
+      return 'ymd' in parsed ? { value: parsed.ymd } : { value: rawInput, error: parsed.error };
+    }
+    const dateToken = unwrapped.split(/[T\s]+/)[0];
+    const parsed = parseDatePart(dateToken);
+    return 'ymd' in parsed ? { value: parsed.ymd } : { value: rawInput, error: parsed.error };
+  }
+
+  if (isTimestampType(dataType)) {
+    if (kw === 'NOW' || kw === 'CURRENT_TIMESTAMP') {
+      return { value: getLocalFirebirdTimestamp(now) };
+    }
+    if (kw === 'TODAY' || kw === 'CURRENT_DATE') {
+      return { value: `${getLocalFirebirdDate(0, now)} 00:00:00` };
+    }
+    if (kw === 'YESTERDAY') return { value: `${getLocalFirebirdDate(-1, now)} 00:00:00` };
+    if (kw === 'TOMORROW') return { value: `${getLocalFirebirdDate(1, now)} 00:00:00` };
+
+    const isoUtc = ISO_UTC_REGEX.exec(unwrapped);
+    if (isoUtc) {
+      return { value: formatTemporalValue(unwrapped, 'TIMESTAMP') };
+    }
+
+    const split = unwrapped.match(/^(\S+)(?:[T\s]+(\S+))?$/);
+    if (!split) {
+      return {
+        value: rawInput,
+        error: `Timestamp inválido: "${rawInput}" (use DD/MM/AAAA HH:MM:SS, DD.MM.AAAA HH:MM:SS ou AAAA-MM-DD HH:MM:SS)`,
+      };
+    }
+    const dRes = parseDatePart(split[1]);
+    if ('error' in dRes) return { value: rawInput, error: dRes.error };
+    if (!split[2]) return { value: `${dRes.ymd} 00:00:00` };
+    const tRes = parseTimePart(split[2]);
+    if ('error' in tRes) return { value: rawInput, error: tRes.error };
+    return { value: `${dRes.ymd} ${tRes.value}` };
+  }
+
+  if (isTimeType(dataType)) {
+    if (kw === 'NOW' || kw === 'CURRENT_TIME' || kw === 'CURRENT_TIMESTAMP') {
+      return { value: getLocalFirebirdTime(now) };
+    }
+    const isoUtc = ISO_UTC_REGEX.exec(unwrapped);
+    if (isoUtc) {
+      return { value: formatTemporalValue(unwrapped, 'TIME') };
+    }
+    const fullTs = FB_TIMESTAMP_REGEX.exec(unwrapped);
+    if (fullTs) {
+      return { value: `${fullTs[4]}:${fullTs[5]}:${fullTs[6]}${trimZeroFraction(fullTs[7])}` };
+    }
+    const tRes = parseTimePart(unwrapped);
+    return 'value' in tRes ? { value: tRes.value } : { value: rawInput, error: tRes.error };
+  }
+
+  return { value: rawInput };
+}
+
+/**
+ * Formats a temporal value into canonical Firebird SQL format:
+ * - DATE: `YYYY-MM-DD`
+ * - TIME: `HH:MM:SS[.fff]`
+ * - TIMESTAMP: `YYYY-MM-DD HH:MM:SS[.fff]`
+ * Handles Firebird strings, Brazilian/IBExpert `DD/MM/YYYY` & `DD.MM.YYYY`,
+ * Firebird keywords (`TODAY`, `NOW`, ...), and legacy ISO UTC strings.
  */
 export function formatTemporalValue(val: SqlValue, dataType: string): string {
   if (val === null || val === undefined) return '';
   const str = String(val).trim();
+  if (!str) return '';
 
   const directTs = FB_TIMESTAMP_REGEX.exec(str);
   if (directTs) {
-    const ymd = directTs[1];
-    const hms = `${directTs[2]}${trimZeroFraction(directTs[3])}`;
+    const ymd = `${directTs[1]}-${directTs[2]}-${directTs[3]}`;
+    const hms = `${directTs[4]}:${directTs[5]}:${directTs[6]}${trimZeroFraction(directTs[7])}`;
     if (isDateType(dataType)) return ymd;
     if (isTimeType(dataType)) return hms;
     return `${ymd} ${hms}`;
@@ -301,19 +486,20 @@ export function formatTemporalValue(val: SqlValue, dataType: string): string {
 
   const directDate = FB_DATE_REGEX.exec(str);
   if (directDate) {
-    return directDate[1];
+    const ymd = `${directDate[1]}-${directDate[2]}-${directDate[3]}`;
+    if (isTimestampType(dataType)) return `${ymd} 00:00:00`;
+    return ymd;
   }
 
   const directTime = FB_TIME_REGEX.exec(str);
   if (directTime) {
-    return `${directTime[1]}${trimZeroFraction(directTime[2])}`;
+    return `${directTime[1]}:${directTime[2]}:${directTime[3]}${trimZeroFraction(directTime[4])}`;
   }
 
   const isoMatch = ISO_UTC_REGEX.exec(str);
   if (isoMatch) {
     const [, isoYmd, isoHms, isoFrac, tz] = isoMatch;
     if (tz === 'Z') {
-      // Preserve calendar date & wall clock cleanly without local-TZ day shift bugs
       if (isDateType(dataType)) return isoYmd;
       const frac = trimZeroFraction(isoFrac);
       if (isTimeType(dataType)) return `${isoHms}${frac}`;
@@ -321,20 +507,62 @@ export function formatTemporalValue(val: SqlValue, dataType: string): string {
     }
     const d = new Date(str);
     if (!Number.isNaN(d.getTime())) {
-      const ymd = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+      const ymd = `${pad4(d.getFullYear())}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
       const hms = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
       if (isDateType(dataType)) return ymd;
       if (isTimeType(dataType)) return hms;
       return `${ymd} ${hms}`;
     }
   }
+
+  // Also normalize IBExpert/Brazilian DD/MM/YYYY, DD.MM.YYYY, or TODAY/NOW keywords
+  if (isTemporalType(dataType)) {
+    const parsed = parseFirebirdTemporalInput(str, dataType);
+    if (!parsed.error && typeof parsed.value === 'string') {
+      return parsed.value;
+    }
+  }
   return str;
+}
+
+/**
+ * Formats a temporal value for UI display following IBExpert (PT-BR / Windows) conventions:
+ * - DATE: `DD/MM/YYYY`
+ * - TIMESTAMP: `DD/MM/YYYY HH:MM:SS[.fff]`
+ * - TIME: `HH:MM:SS[.fff]`
+ */
+export function formatTemporalDisplay(val: SqlValue, dataType: string): string {
+  if (val === null || val === undefined) return '';
+  const canonical = formatTemporalValue(val, dataType);
+  if (!canonical) return '';
+
+  if (isDateType(dataType)) {
+    const m = FB_DATE_REGEX.exec(canonical);
+    if (m) return `${m[3]}/${m[2]}/${m[1]}`;
+    return canonical;
+  }
+  if (isTimestampType(dataType)) {
+    const m = FB_TIMESTAMP_REGEX.exec(canonical);
+    if (m) {
+      const frac = trimZeroFraction(m[7]);
+      return `${m[3]}/${m[2]}/${m[1]} ${m[4]}:${m[5]}:${m[6]}${frac}`;
+    }
+    const dm = FB_DATE_REGEX.exec(canonical);
+    if (dm) return `${dm[3]}/${dm[2]}/${dm[1]} 00:00:00`;
+    return canonical;
+  }
+  if (isTimeType(dataType)) {
+    const m = FB_TIME_REGEX.exec(canonical);
+    if (m) return `${m[1]}:${m[2]}:${m[3]}${trimZeroFraction(m[4])}`;
+    return canonical;
+  }
+  return canonical;
 }
 
 export function formatCellForInput(val: SqlValue, dataType: string): string {
   if (val === null || val === undefined) return '';
-  if (isDateType(dataType) || isTimestampType(dataType) || isTimeType(dataType)) {
-    return formatTemporalValue(val, dataType);
+  if (isTemporalType(dataType)) {
+    return formatTemporalDisplay(val, dataType);
   }
   return String(val);
 }
@@ -350,7 +578,7 @@ export function parseEditedCellInput(
 
   if (isNumericType(dt)) {
     const trimmed = rawInput.trim();
-    if (trimmed === '') return { value: null };
+    if (trimmed === '' || trimmed.toUpperCase() === 'NULL') return { value: null };
     let normalized = trimmed;
     if (normalized.includes(',') && normalized.includes('.')) {
       // Brazilian format 1.234,56 -> 1234.56
@@ -367,44 +595,14 @@ export function parseEditedCellInput(
 
   if (isBooleanType(dt)) {
     const up = rawInput.trim().toUpperCase();
-    if (up === '') return { value: null };
+    if (up === '' || up === 'NULL') return { value: null };
     if (['TRUE', '1', 'T', 'S', 'SIM'].includes(up)) return { value: true };
     if (['FALSE', '0', 'F', 'N', 'NAO', 'NÃO'].includes(up)) return { value: false };
     return { value: rawInput, error: `Valor booleano inválido: "${rawInput}" (use TRUE ou FALSE)` };
   }
 
-  if (isDateType(dt)) {
-    const trimmed = rawInput.trim();
-    if (trimmed === '') return { value: null };
-    const br = trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
-    if (br) return { value: `${br[3]}-${br[2]}-${br[1]}` };
-    const iso = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
-    if (iso) return { value: iso[1] };
-    return { value: rawInput, error: `Data inválida: "${rawInput}" (use AAAA-MM-DD ou DD/MM/AAAA)` };
-  }
-
-  if (isTimestampType(dt)) {
-    const trimmed = rawInput.trim();
-    if (trimmed === '') return { value: null };
-    const brTs = trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})(?:\s+(\d{2}:\d{2}(?::\d{2})?))?$/);
-    if (brTs) {
-      const timePart = brTs[4] ? (brTs[4].length === 5 ? `${brTs[4]}:00` : brTs[4]) : '00:00:00';
-      return { value: `${brTs[3]}-${brTs[2]}-${brTs[1]} ${timePart}` };
-    }
-    const isoTs = trimmed.match(/^(\d{4}-\d{2}-\d{2})(?:[T\s]+(\d{2}:\d{2}(?::\d{2})?))?/);
-    if (isoTs) {
-      const timePart = isoTs[2] ? (isoTs[2].length === 5 ? `${isoTs[2]}:00` : isoTs[2]) : '00:00:00';
-      return { value: `${isoTs[1]} ${timePart}` };
-    }
-    return { value: rawInput, error: `Timestamp inválido: "${rawInput}" (use AAAA-MM-DD HH:MM:SS)` };
-  }
-
-  if (isTimeType(dt)) {
-    const trimmed = rawInput.trim();
-    if (trimmed === '') return { value: null };
-    const tm = trimmed.match(/^(\d{2}:\d{2})(?::(\d{2}))?$/);
-    if (tm) return { value: `${tm[1]}:${tm[2] || '00'}` };
-    return { value: rawInput, error: `Hora inválida: "${rawInput}" (use HH:MM:SS)` };
+  if (isTemporalType(dt)) {
+    return parseFirebirdTemporalInput(rawInput, dt);
   }
 
   return { value: rawInput };

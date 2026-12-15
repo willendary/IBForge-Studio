@@ -61,16 +61,18 @@ import {
   extractNamedParameters,
   formatFirebirdSql,
   getContextSuggestions,
+  NamedParamType,
 } from '../engine/proFeatures';
 import {
   buildAllGridDmlStatements,
   detectEditableGridTarget,
   formatCellForInput,
-  formatTemporalValue,
+  formatTemporalDisplay,
   GridDmlStatement,
   InsertedDraftRow,
   isDateType,
   isNumericType,
+  isTemporalType,
   isTimestampType,
   isTimeType,
   parseEditedCellInput,
@@ -259,6 +261,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   const [gridFilter, setGridFilter] = useState('');
   const [exportFormat, setExportFormat] = useState<'CSV' | 'XLS' | 'JSON' | 'SQL' | 'HTML' | 'MD'>('CSV');
   const [paramValues, setParamValues] = useState<Record<string, string>>({ P_UF: 'SP' });
+  const [paramTypes, setParamTypes] = useState<Record<string, NamedParamType>>({});
   const [pendingDangerSql, setPendingDangerSql] = useState<{ sql: string; reason: string } | null>(null);
   const [editorSelection, setEditorSelection] = useState<{ start: number; end: number }>({
     start: 0,
@@ -529,9 +532,9 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
       const localParams = extractNamedParameters(rawSql);
       if (localParams.length === 0) return rawSql;
       // Preserve EXECUTE BLOCK intact — never strip PSQL blocks down to their inner SELECT (#53)
-      return bindNamedParameters(rawSql, paramValues);
+      return bindNamedParameters(rawSql, paramValues, paramTypes);
     },
-    [paramValues]
+    [paramValues, paramTypes]
   );
 
   const handleRunAllStatements = useCallback(async () => {
@@ -1013,8 +1016,8 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
     if (val === null || val === undefined) {
       return <span className="italic text-slate-400 dark:text-slate-500 text-[11px]">NULL</span>;
     }
-    if (isDateType(dataType) || isTimestampType(dataType) || isTimeType(dataType)) {
-      return <span className="font-mono tabular-nums">{formatTemporalValue(val, dataType)}</span>;
+    if (isTemporalType(dataType)) {
+      return <span className="font-mono tabular-nums">{formatTemporalDisplay(val, dataType)}</span>;
     }
     const isBlob = dataType.toUpperCase().includes('BLOB') || String(val).length > 70 || String(val).includes('\n');
     if (isBlob) {
@@ -1577,18 +1580,48 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
       {detectedParams.length > 0 && (
         <div className="mx-3 mt-2 px-2.5 py-1.5 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 rounded flex flex-wrap items-center gap-3 text-xs">
           <span className="font-semibold text-blue-900 dark:text-blue-200">Parâmetros detectados:</span>
-          {detectedParams.map((p) => (
-            <label key={p} className="flex items-center gap-1.5 font-mono">
-              <span className="text-blue-700 dark:text-blue-400">:{p} =</span>
-              <input
-                type="text"
-                value={paramValues[p] ?? ''}
-                onChange={(e) => setParamValues((prev) => ({ ...prev, [p]: e.target.value }))}
-                placeholder="valor"
-                className="w-24 px-2 py-0.5 text-xs bg-white dark:bg-slate-950 border border-blue-200 dark:border-blue-800 rounded"
-              />
-            </label>
-          ))}
+          {detectedParams.map((p) => {
+            const pType = paramTypes[p] || 'AUTO';
+            const ph =
+              pType === 'DATE'
+                ? 'DD/MM/AAAA'
+                : pType === 'TIMESTAMP'
+                  ? 'DD/MM/AAAA HH:MM:SS'
+                  : pType === 'TIME'
+                    ? 'HH:MM:SS'
+                    : pType === 'NULL'
+                      ? 'NULL'
+                      : 'valor ou DD/MM/AAAA';
+            return (
+              <div key={p} className="flex items-center gap-1 font-mono">
+                <span className="text-blue-700 dark:text-blue-400">:{p}</span>
+                <select
+                  aria-label={`Tipo do parâmetro ${p}`}
+                  value={pType}
+                  onChange={(e) =>
+                    setParamTypes((prev) => ({ ...prev, [p]: e.target.value as NamedParamType }))
+                  }
+                  className="px-1 py-0.5 text-[10px] font-sans bg-white dark:bg-slate-950 border border-blue-200 dark:border-blue-800 rounded text-slate-600 dark:text-slate-300"
+                >
+                  <option value="AUTO">Auto</option>
+                  <option value="DATE">DATE</option>
+                  <option value="TIMESTAMP">TIMESTAMP</option>
+                  <option value="TIME">TIME</option>
+                  <option value="NUMBER">Número</option>
+                  <option value="STRING">Texto</option>
+                  <option value="NULL">NULL</option>
+                </select>
+                <input
+                  type="text"
+                  disabled={pType === 'NULL'}
+                  value={pType === 'NULL' ? '' : (paramValues[p] ?? '')}
+                  onChange={(e) => setParamValues((prev) => ({ ...prev, [p]: e.target.value }))}
+                  placeholder={ph}
+                  className="w-36 px-2 py-0.5 text-xs bg-white dark:bg-slate-950 border border-blue-200 dark:border-blue-800 rounded disabled:opacity-50"
+                />
+              </div>
+            );
+          })}
         </div>
       )}
 

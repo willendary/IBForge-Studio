@@ -874,7 +874,9 @@ function registerUpdaterIpc() {
         }
       }
 
-      const child = spawn(resolved, [], { detached: true, stdio: 'ignore' });
+      // NSIS: /S = silent install; without it the installer wizard opens.
+      const installerArgs = /setup/i.test(path.basename(resolved)) ? ['/S'] : [];
+      const child = spawn(resolved, installerArgs, { detached: true, stdio: 'ignore' });
       child.unref();
       setTimeout(() => {
         if (mode === 'quit') {
@@ -1434,6 +1436,10 @@ function registerLoggerAndAiIpc() {
 
   ipcMain.handle('ibforge:ai-analyze', async (_event, payload) => {
     return aiProvider.analyze(payload || {});
+  });
+
+  ipcMain.handle('ibforge:ai-list-models', async (_event, draft) => {
+    return aiProvider.listModels(draft || {});
   });
 }
 

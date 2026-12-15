@@ -127,11 +127,69 @@ function resolveTransactionIsolation(isolation, waitMode) {
   return base;
 }
 
-function normalizeValue(value) {
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function pad4(n) {
+  return String(n).padStart(4, '0');
+}
+
+function formatMsFraction(ms) {
+  if (!ms) return '';
+  const trimmed = String(ms).padStart(3, '0').replace(/0+$/, '');
+  return trimmed ? `.${trimmed}` : '';
+}
+
+function formatFirebirdDate(d) {
+  return `${pad4(d.getFullYear())}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function formatFirebirdTime(d) {
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}${formatMsFraction(d.getMilliseconds())}`;
+}
+
+function formatFirebirdTimestamp(d) {
+  return `${formatFirebirdDate(d)} ${formatFirebirdTime(d)}`;
+}
+
+/**
+ * Formats a JS Date returned by node-firebird according to its Firebird SQL type.
+ * node-firebird decodes naive DATE / TIME / TIMESTAMP into LOCAL wall-clock JS Dates
+ * (it does not support a `dateStrings` option). Calling `.toISOString()` shifts values
+ * to UTC (+3h in Brazil, turning evening timestamps into the next day and leaking
+ * `YYYY-MM-DDT03:00:00.000Z` everywhere).
+ */
+function formatDateForFirebirdType(value, fieldTypeName) {
+  if (!(value instanceof Date) || Number.isNaN(value.getTime())) return value;
+  const upper = String(fieldTypeName || '').toUpperCase().trim();
+  if (upper === 'DATE') return formatFirebirdDate(value);
+  if (upper === 'TIME') return formatFirebirdTime(value);
+  if (upper === 'TIMESTAMP') return formatFirebirdTimestamp(value);
+  return value.toISOString();
+}
+
+function createFirebirdTypeCast() {
+  return function firebirdTypeCast(column, next) {
+    const val = next();
+    if (val === null || val === undefined || !(val instanceof Date)) return val;
+    const typeName = column && column.typeName ? String(column.typeName).toUpperCase() : '';
+    if (typeName === 'DATE' || typeName === 'TIME' || typeName === 'TIMESTAMP') {
+      return formatDateForFirebirdType(val, typeName);
+    }
+    return val;
+  };
+}
+
+function isPlainRowObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date) && !Buffer.isBuffer(v);
+}
+
+function normalizeValue(value, fieldTypeName = '') {
   if (value === null || value === undefined) return null;
   if (typeof value === 'function') return '[BLOB]';
   if (typeof value === 'symbol') return String(value);
-  if (value instanceof Date) return value.toISOString();
+  if (value instanceof Date) return formatDateForFirebirdType(value, fieldTypeName);
   if (Buffer.isBuffer(value)) {
     if (value.length > 8192) {
       return `[BLOB ${value.length} bytes]`;
@@ -156,20 +214,49 @@ function normalizeValue(value) {
   return value;
 }
 
-function normalizeRows(rows) {
-  if (!Array.isArray(rows)) {
-    if (!rows || typeof rows !== 'object') return [];
-    const single = {};
-    for (const [key, value] of Object.entries(rows)) {
-      single[key] = normalizeValue(value);
+function normalizeRows(rows, fields = [], columns = null) {
+  const fieldList = Array.isArray(fields) ? fields : [];
+  const colList = Array.isArray(columns) && columns.length > 0 ? columns : describeColumns(fieldList, []);
+  const fieldTypeByName = new Map();
+  for (let i = 0; i < fieldList.length; i++) {
+    const f = fieldList[i];
+    const key = colList[i]?.name || f?.alias || f?.field;
+    if (key && f?.typeName && !fieldTypeByName.has(key)) {
+      fieldTypeByName.set(key, f.typeName);
     }
-    return [single];
   }
-  return rows.map((row) => {
-    if (!row || typeof row !== 'object') return { VALUE: normalizeValue(row) };
+
+  let rowArray;
+  if (!Array.isArray(rows)) {
+    if (!isPlainRowObject(rows)) return [];
+    rowArray = [rows];
+  } else if (
+    rows.length > 0 &&
+    !Array.isArray(rows[0]) &&
+    !isPlainRowObject(rows[0]) &&
+    fieldList.length > 0
+  ) {
+    // Singleton positional row (e.g. EXECUTE PROCEDURE with asObject: false)
+    rowArray = [rows];
+  } else {
+    rowArray = rows;
+  }
+
+  return rowArray.map((row) => {
+    if (Array.isArray(row)) {
+      const next = {};
+      const count = Math.max(colList.length, row.length);
+      for (let i = 0; i < count; i++) {
+        const colName = colList[i]?.name || `COLUMN_${i + 1}`;
+        const fType = fieldList[i]?.typeName || '';
+        next[colName] = normalizeValue(row[i], fType);
+      }
+      return next;
+    }
+    if (!isPlainRowObject(row)) return { VALUE: normalizeValue(row) };
     const next = {};
     for (const [key, value] of Object.entries(row)) {
-      next[key] = normalizeValue(value);
+      next[key] = normalizeValue(value, fieldTypeByName.get(key) || '');
     }
     return next;
   });
@@ -190,8 +277,17 @@ function detectStatementType(sql) {
 
 function describeColumns(fields, rows) {
   if (Array.isArray(fields) && fields.length > 0) {
-    return fields.map((field) => {
-      const name = field.alias || field.field || 'COLUMN';
+    const usedNames = new Set();
+    return fields.map((field, index) => {
+      const baseName = field.alias || field.field || `COLUMN_${index + 1}`;
+      let name = baseName;
+      if (usedNames.has(name)) {
+        let suffix = 2;
+        while (usedNames.has(`${baseName}_${suffix}`)) suffix++;
+        name = `${baseName}_${suffix}`;
+      }
+      usedNames.add(name);
+
       let type = field.typeName || '';
       if (field.length && /^(CHAR|VARCHAR|VARYING|TEXT|BLOB)$/i.test(type)) {
         if (/^VARYING$/i.test(type)) type = `VARCHAR(${field.length})`;
@@ -390,7 +486,7 @@ function buildOptions(profile, credentials, createIfMissing) {
     encoding: charset,
     lowercase_keys: false,
     blobAsText: true,
-    dateStrings: true,
+    typeCast: createFirebirdTypeCast(),
     wireCrypt,
     connectTimeout: 20000,
     createIfMissing,
@@ -565,19 +661,38 @@ function requireConnection(id) {
 
 function buildQueryResult(statementType, meta, startedAt, appliedLimit = null, maxUiRows = MAX_UI_ROWS) {
   const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
-  const rawRows = meta && Array.isArray(meta.rows) ? meta.rows : [];
+  const fields = meta && Array.isArray(meta.fields) ? meta.fields : [];
+  const rawInput = meta ? meta.rows : [];
+  let rawRows;
+  if (Array.isArray(rawInput)) {
+    if (
+      rawInput.length > 0 &&
+      !Array.isArray(rawInput[0]) &&
+      !isPlainRowObject(rawInput[0]) &&
+      fields.length > 0
+    ) {
+      rawRows = [rawInput];
+    } else {
+      rawRows = rawInput;
+    }
+  } else if (isPlainRowObject(rawInput)) {
+    rawRows = [rawInput];
+  } else {
+    rawRows = [];
+  }
   const totalReturned = rawRows.length;
   const effectiveCap = appliedLimit ? Math.min(appliedLimit, maxUiRows) : maxUiRows;
   const hitAutoLimit = Boolean(appliedLimit && totalReturned > appliedLimit);
   const truncated = hitAutoLimit || totalReturned > effectiveCap;
-  const rows = normalizeRows(truncated ? rawRows.slice(0, effectiveCap) : rawRows);
-  const fields = meta && Array.isArray(meta.fields) ? meta.fields : [];
+  const columns = describeColumns(fields, []);
+  const rows = normalizeRows(truncated ? rawRows.slice(0, effectiveCap) : rawRows, fields, columns);
+  const finalColumns = columns.length > 0 ? columns : describeColumns([], rows);
   const affected = meta && typeof meta.affectedRows === 'number' ? meta.affectedRows : rows.length;
   const prettyType = statementType === 'SELECT' || statementType === 'EXEC_PROC' ? statementType : statementType;
   return {
     success: true,
     statementType: prettyType,
-    columns: describeColumns(fields, rows),
+    columns: finalColumns,
     rows,
     rowsAffected: affected,
     message:
@@ -684,7 +799,11 @@ async function executeOne(connection, sql, autoCommit, options = {}) {
       controller.abort(new Error('QUERY_TIMEOUT'));
     }, timeoutMs);
     try {
-      return await runner.queryAsync(statementSql, [], { withMeta: true, signal: controller.signal });
+      return await runner.queryAsync(statementSql, [], {
+        withMeta: true,
+        asObject: false,
+        signal: controller.signal,
+      });
     } catch (err) {
       if (controller.signal.aborted) {
         if (timedOut) {
@@ -1698,6 +1817,10 @@ module.exports = {
   makeError,
   normalizeValue,
   normalizeRows,
+  describeColumns,
+  buildQueryResult,
+  createFirebirdTypeCast,
+  formatDateForFirebirdType,
   applyDefaultSelectLimit,
   stripTrailingSemicolon,
   compareObjectNames,

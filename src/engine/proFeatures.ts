@@ -15,6 +15,10 @@ import {
   generateTriggerDDL,
   generateViewDDL,
 } from './ddlGenerator';
+import {
+  parseFirebirdTemporalInput,
+  toFirebirdSqlLiteral,
+} from './gridEditEngine';
 
 // 1. SQL & PSQL FORMATTER
 const SQL_KEYWORDS = new Set([
@@ -292,9 +296,60 @@ export function extractNamedParameters(sql: string): string[] {
   return Array.from(new Set(found));
 }
 
-function formatSqlParamLiteral(rawVal: string): string {
+export type NamedParamType = 'AUTO' | 'DATE' | 'TIMESTAMP' | 'TIME' | 'NUMBER' | 'STRING' | 'NULL';
+
+const AUTO_DATE_RE = /^(?:\d{1,2}[/.]\d{1,2}[/.]\d{4}|\d{4}-\d{1,2}-\d{1,2})$/;
+const AUTO_TIMESTAMP_RE =
+  /^(?:\d{1,2}[/.]\d{1,2}[/.]\d{4}|\d{4}-\d{1,2}-\d{1,2})[T\s]+\d{1,2}:\d{2}(?::\d{2}(?:\.\d{1,4})?)?$/;
+const AUTO_TIME_RE = /^\d{1,2}:\d{2}:\d{2}(?:\.\d{1,4})?$/;
+
+export function formatSqlParamLiteral(rawVal: string, paramType: NamedParamType = 'AUTO'): string {
   const trimmed = String(rawVal ?? '').trim();
+  if (paramType === 'NULL') return 'NULL';
+  if (paramType === 'STRING') {
+    return `'${String(rawVal ?? '').replace(/'/g, "''")}'`;
+  }
   if (trimmed === '' || trimmed.toUpperCase() === 'NULL') return 'NULL';
+
+  if (paramType === 'DATE' || paramType === 'TIMESTAMP' || paramType === 'TIME') {
+    const parsed = parseFirebirdTemporalInput(trimmed, paramType);
+    if (!parsed.error && parsed.value !== null) {
+      return toFirebirdSqlLiteral(parsed.value, paramType);
+    }
+    return `'${trimmed.replace(/'/g, "''")}'`;
+  }
+
+  if (paramType === 'NUMBER') {
+    let normalized = trimmed;
+    if (normalized.includes(',') && normalized.includes('.')) {
+      normalized = normalized.replace(/\./g, '').replace(',', '.');
+    } else if (normalized.includes(',')) {
+      normalized = normalized.replace(',', '.');
+    }
+    const num = Number(normalized);
+    if (Number.isFinite(num)) return String(num);
+    return `'${trimmed.replace(/'/g, "''")}'`;
+  }
+
+  // AUTO mode: follow IBExpert/Firebird rules — never emit raw 'DD/MM/YYYY' which Firebird reads as MM/DD/YYYY
+  if (AUTO_TIMESTAMP_RE.test(trimmed)) {
+    const parsed = parseFirebirdTemporalInput(trimmed, 'TIMESTAMP');
+    if (!parsed.error && parsed.value !== null) {
+      return toFirebirdSqlLiteral(parsed.value, 'TIMESTAMP');
+    }
+  }
+  if (AUTO_DATE_RE.test(trimmed)) {
+    const parsed = parseFirebirdTemporalInput(trimmed, 'DATE');
+    if (!parsed.error && parsed.value !== null) {
+      return toFirebirdSqlLiteral(parsed.value, 'DATE');
+    }
+  }
+  if (AUTO_TIME_RE.test(trimmed)) {
+    const parsed = parseFirebirdTemporalInput(trimmed, 'TIME');
+    if (!parsed.error && parsed.value !== null) {
+      return toFirebirdSqlLiteral(parsed.value, 'TIME');
+    }
+  }
   if (/^-?\d+(\.\d+)?$/.test(trimmed)) return trimmed;
   return `'${trimmed.replace(/'/g, "''")}'`;
 }
@@ -304,13 +359,33 @@ function formatSqlParamLiteral(rawVal: string): string {
  * For `EXECUTE BLOCK (P_UF CHAR(2) = :P_UF) ... AS`, binds ONLY the header assignment (`= :P_UF`),
  * preserving all internal PSQL `:variable` references intact.
  */
-export function bindNamedParameters(sql: string, params: Record<string, string>): string {
+export function bindNamedParameters(
+  sql: string,
+  params: Record<string, string>,
+  paramTypes: Record<string, NamedParamType> = {}
+): string {
   const entries = Object.entries(params);
-  if (entries.length === 0) return sql;
+  const typeEntries = Object.entries(paramTypes);
+  if (entries.length === 0 && typeEntries.length === 0) return sql;
+
+  const typesByUpper = new Map<string, NamedParamType>();
+  for (const [k, t] of typeEntries) {
+    typesByUpper.set(k.toUpperCase(), t);
+  }
+
+  const allKeys = new Set<string>([
+    ...entries.map(([k]) => k.toUpperCase()),
+    ...typeEntries.map(([k]) => k.toUpperCase()),
+  ]);
+  const valuesByUpper = new Map<string, string>();
+  for (const [k, v] of entries) {
+    valuesByUpper.set(k.toUpperCase(), v);
+  }
 
   const lookup = new Map<string, string>();
-  for (const [key, val] of entries) {
-    lookup.set(key.toUpperCase(), formatSqlParamLiteral(val));
+  for (const key of allKeys) {
+    const pType = typesByUpper.get(key) || 'AUTO';
+    lookup.set(key, formatSqlParamLiteral(valuesByUpper.get(key) ?? '', pType));
   }
 
   // If EXECUTE BLOCK has header params, bind ONLY inside the header `( ... )` before RETURNS/AS

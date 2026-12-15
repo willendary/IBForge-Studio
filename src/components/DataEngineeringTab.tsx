@@ -28,6 +28,7 @@ import {
   searchDatabaseData,
 } from '../engine/proFeatures';
 import { quoteSqlIdentifier } from '../engine/databaseProfile';
+import { resolveDomainDataType, toFirebirdSqlLiteral } from '../engine/gridEditEngine';
 import { sqlLiteral } from '../engine/sqlUtils';
 import { downloadTextFile } from '../utils/exportUtils';
 
@@ -143,7 +144,9 @@ export const DataEngineeringTab: React.FC<DataEngineeringTabProps> = ({
       try {
         for (const row of newRows) {
           const colsSql = writableCols.map((c) => quoteSqlIdentifier(c.name)).join(', ');
-          const valsSql = writableCols.map((c) => sqlLiteral(row[c.name] ?? null)).join(', ');
+          const valsSql = writableCols
+            .map((c) => toFirebirdSqlLiteral(row[c.name] ?? null, resolveDomainDataType(c.dataType, db)))
+            .join(', ');
           const sql = `INSERT INTO ${quoteSqlIdentifier(genTable)} (${colsSql}) VALUES (${valsSql})`;
           const res = await onRunSql(sql);
           if (!res.success) {
@@ -169,7 +172,9 @@ export const DataEngineeringTab: React.FC<DataEngineeringTabProps> = ({
     const script = newRows
       .map((row) => {
         const colsSql = writableCols.map((c) => quoteSqlIdentifier(c.name)).join(', ');
-        const valsSql = writableCols.map((c) => sqlLiteral(row[c.name] ?? null)).join(', ');
+        const valsSql = writableCols
+            .map((c) => toFirebirdSqlLiteral(row[c.name] ?? null, resolveDomainDataType(c.dataType, db)))
+            .join(', ');
         return `INSERT INTO ${quoteSqlIdentifier(genTable)} (${colsSql}) VALUES (${valsSql});`;
       })
       .join('\n');

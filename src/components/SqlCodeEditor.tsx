@@ -26,7 +26,8 @@ import {
 } from '../engine/findHighlight';
 import { getSqlSignatureHelp, SqlSignatureHelpResult } from '../engine/sqlSignatureHelp';
 import { ResolvedSqlDefinition, resolveSqlDefinition } from '../engine/sqlGoToDefinition';
-import { FirebirdDatabase } from '../engine/types';
+import { FirebirdDatabase, SqlValue } from '../engine/types';
+import { formatTemporalDisplay, isTemporalType } from '../engine/gridEditEngine';
 
 export interface DebugVariableMeta {
   value: unknown;
@@ -133,13 +134,20 @@ interface HoverTipState {
   below: boolean;
 }
 
-function formatDebugValue(val: unknown): {
+function formatDebugValue(
+  val: unknown,
+  dataType?: string
+): {
   text: string;
   kind: 'null' | 'number' | 'boolean' | 'string' | 'other';
   rawCopy: string;
 } {
   if (val === null || val === undefined) {
     return { text: 'NULL', kind: 'null', rawCopy: 'NULL' };
+  }
+  if (dataType && isTemporalType(dataType)) {
+    const formatted = formatTemporalDisplay(val as SqlValue, dataType);
+    return { text: formatted, kind: 'other', rawCopy: formatted };
   }
   if (typeof val === 'number') {
     return { text: String(val), kind: 'number', rawCopy: String(val) };
@@ -994,7 +1002,9 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
 
   if (isDebugView) {
     const activeHoverEntry = hoverTip ? varLookup.get(hoverTip.key) ?? null : null;
-    const formattedHover = activeHoverEntry ? formatDebugValue(activeHoverEntry.meta.value) : null;
+    const formattedHover = activeHoverEntry
+      ? formatDebugValue(activeHoverEntry.meta.value, activeHoverEntry.meta.dataType)
+      : null;
 
     return (
       <div

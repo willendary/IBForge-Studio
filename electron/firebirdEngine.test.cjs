@@ -125,12 +125,69 @@ test('sortByName orders Firebird metadata alphabetically (case-insensitive and n
   assert.equal(unsorted[0].name, 'RECIBOS');
 });
 
-test('buildOptions enables dateStrings to prevent local/UTC timezone drift on DATE columns (#24)', () => {
+test('buildOptions registers typeCast to decode DATE/TIME/TIMESTAMP without UTC timezone drift (#24)', () => {
   const opts = engine.buildOptions(
     { server: '127.0.0.1', port: 3050, filePath: 'C:\\db\\erp.fdb' },
     { username: 'SYSDBA', password: 'masterkey' }
   );
-  assert.equal(opts.dateStrings, true);
+  assert.equal(typeof opts.typeCast, 'function');
+
+  // Local wall-clock Dates (exactly as node-firebird's SQLVarDate/SQLVarTime/SQLVarTimeStamp decode)
+  const localDate = new Date(2026, 11, 14, 0, 0, 0, 0);
+  const localEveningTs = new Date(2026, 11, 14, 22, 30, 45, 250);
+  const localTime = new Date(1970, 0, 1, 14, 35, 5, 0);
+  const dstDate = new Date(2018, 10, 15, 0, 0, 0, 0);
+
+  assert.equal(opts.typeCast({ typeName: 'DATE' }, () => localDate), '2026-12-14');
+  assert.equal(opts.typeCast({ typeName: 'DATE' }, () => dstDate), '2018-11-15');
+  assert.equal(opts.typeCast({ typeName: 'TIMESTAMP' }, () => localEveningTs), '2026-12-14 22:30:45.25');
+  assert.equal(opts.typeCast({ typeName: 'TIME' }, () => localTime), '14:35:05');
+  assert.equal(opts.typeCast({ typeName: 'DATE' }, () => null), null);
+  assert.equal(opts.typeCast({ typeName: 'LONG' }, () => 42), 42);
+});
+
+test('buildQueryResult preserves exact column positions for duplicate aliases (asObject: false) and singleton EXEC_PROC', () => {
+  const fields = [
+    { alias: 'COALESCE', field: '', typeName: 'DOUBLE' },
+    { alias: 'COALESCE', field: '', typeName: 'DOUBLE' },
+    { alias: 'COALESCE', field: '', typeName: 'DOUBLE' },
+    { alias: 'DATA_MOV', field: 'DATA_MOV', typeName: 'DATE' },
+  ];
+  const res = engine.buildQueryResult(
+    'SELECT',
+    {
+      fields,
+      rows: [[10.5, 20.25, 30.75, new Date(2026, 11, 14, 0, 0, 0, 0)]],
+      affectedRows: 1,
+    },
+    process.hrtime.bigint()
+  );
+  assert.deepEqual(
+    res.columns.map((c) => c.name),
+    ['COALESCE', 'COALESCE_2', 'COALESCE_3', 'DATA_MOV']
+  );
+  assert.deepEqual(res.rows[0], {
+    COALESCE: 10.5,
+    COALESCE_2: 20.25,
+    COALESCE_3: 30.75,
+    DATA_MOV: '2026-12-14',
+  });
+
+  // Singleton positional row returned by EXECUTE PROCEDURE
+  const procRes = engine.buildQueryResult(
+    'EXEC_PROC',
+    {
+      fields: [
+        { alias: 'TOTALFRJ', field: 'TOTALFRJ', typeName: 'DOUBLE' },
+        { alias: 'DATA_CALC', field: 'DATA_CALC', typeName: 'DATE' },
+      ],
+      rows: [125.4, new Date(2026, 11, 14, 0, 0, 0, 0)],
+      affectedRows: 1,
+    },
+    process.hrtime.bigint()
+  );
+  assert.equal(procRes.rows.length, 1);
+  assert.deepEqual(procRes.rows[0], { TOTALFRJ: 125.4, DATA_CALC: '2026-12-14' });
 });
 
 test('splitFirebirdScript keeps EXECUTE BLOCK together without SET TERM', () => {

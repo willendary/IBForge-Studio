@@ -1,4 +1,9 @@
 import { FirebirdDatabase, QueryResult, RowRecord, SqlValue } from './types';
+import {
+  getLocalFirebirdDate,
+  getLocalFirebirdTime,
+  getLocalFirebirdTimestamp,
+} from './gridEditEngine';
 
 /**
  * Pure SQL comment stripper & lightweight PSQL expression/condition evaluator
@@ -71,9 +76,10 @@ export function evaluateExpression(expr: string, row: RowRecord): SqlValue {
   if (upper === 'NULL') return null;
   if (upper === 'TRUE') return true;
   if (upper === 'FALSE') return false;
-  if (upper === 'CURRENT_DATE') return new Date().toISOString().slice(0, 10);
+  if (upper === 'CURRENT_DATE' || upper === 'TODAY') return getLocalFirebirdDate();
+  if (upper === 'CURRENT_TIME') return getLocalFirebirdTime();
   if (upper === 'CURRENT_TIMESTAMP' || upper === 'NOW') {
-    return new Date().toISOString().replace('T', ' ').slice(0, 19);
+    return getLocalFirebirdTimestamp();
   }
   if (/^'(?:''|[^'])*'$/.test(trimmed)) {
     return trimmed.slice(1, -1).replace(/''/g, "'");

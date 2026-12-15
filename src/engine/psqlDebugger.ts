@@ -8,6 +8,12 @@ import {
   SqlValue,
 } from './types';
 import { evaluateCondition, evaluateExpression, evaluateOfflineSelect } from './psqlExprEval';
+import {
+  isTemporalType,
+  parseEditedCellInput,
+  resolveDomainDataType,
+  toFirebirdSqlLiteral,
+} from './gridEditEngine';
 
 export interface PsqlDebugOptions {
   /** Optional real Firebird query executor (used for read-only SELECT / FOR SELECT during debugging). */
@@ -279,10 +285,156 @@ function splitSelectIntoTokens(
   return { selectTokens, selectSql, intoVars };
 }
 
+const NON_COLUMN_SINGLE_WORDS = new Set([
+  'NULL',
+  'TRUE',
+  'FALSE',
+  'UNKNOWN',
+  'CURRENT_DATE',
+  'CURRENT_TIME',
+  'CURRENT_TIMESTAMP',
+  'CURRENT_USER',
+  'CURRENT_ROLE',
+  'CURRENT_CONNECTION',
+  'CURRENT_TRANSACTION',
+  'LOCALTIME',
+  'LOCALTIMESTAMP',
+  'USER',
+  'TODAY',
+  'NOW',
+  'YESTERDAY',
+  'TOMORROW',
+]);
+
+const NON_ALIAS_TRAILING_WORDS = new Set([
+  'END',
+  'NULL',
+  'TRUE',
+  'FALSE',
+  'UNKNOWN',
+  'AND',
+  'OR',
+  'NOT',
+  'IS',
+  'IN',
+  'LIKE',
+  'CONTAINING',
+  'STARTING',
+  'WITH',
+  'BETWEEN',
+  'CASE',
+  'WHEN',
+  'THEN',
+  'ELSE',
+  'FROM',
+  'AS',
+  'DESC',
+  'ASC',
+  'NULLS',
+  'FIRST',
+  'LAST',
+  'DISTINCT',
+  'ALL',
+  'COLLATE',
+  'CURRENT_DATE',
+  'CURRENT_TIME',
+  'CURRENT_TIMESTAMP',
+  'CURRENT_USER',
+  'CURRENT_ROLE',
+]);
+
+const PREV_FORBIDS_IMPLICIT_ALIAS = new Set([
+  'AS',
+  'AND',
+  'OR',
+  'NOT',
+  'IS',
+  'IN',
+  'LIKE',
+  'CONTAINING',
+  'STARTING',
+  'WITH',
+  'FROM',
+  'BETWEEN',
+  'WHEN',
+  'THEN',
+  'ELSE',
+  'CASE',
+  'CAST',
+  'COLLATE',
+  'DISTINCT',
+  'ALL',
+  'FIRST',
+  'SKIP',
+  'UNION',
+  'OVER',
+  'BY',
+  'ORDER',
+  'GROUP',
+  'HAVING',
+  'WHERE',
+  'ON',
+  'JOIN',
+  'SET',
+  'INTO',
+  'TO',
+  'FOR',
+  'OF',
+  'CHARACTER',
+  'VARYING',
+  'PRECISION',
+  'DOUBLE',
+  'SUB_TYPE',
+  'SEGMENT',
+  'SIZE',
+  'ESCAPE',
+  'SIMILAR',
+]);
+
+function isWildcardProjection(proj: Token[]): boolean {
+  if (proj.length === 1 && (proj[0].value === '*' || proj[0].value.endsWith('.*'))) {
+    return true;
+  }
+  if (proj.length >= 2 && proj[proj.length - 1].value === '*' && proj[proj.length - 2].value === '.') {
+    let depth = 0;
+    for (let i = 0; i < proj.length - 2; i++) {
+      if (proj[i].value === '(') depth++;
+      else if (proj[i].value === ')') depth = Math.max(0, depth - 1);
+    }
+    if (depth === 0) return true;
+  }
+  return false;
+}
+
+function isBareColumnReference(proj: Token[]): string | null {
+  if (proj.length !== 1) return null;
+  const tok = proj[0];
+  if (tok.type !== 'WORD') return null;
+  if (/^\d/.test(tok.value)) return null;
+  if (NON_COLUMN_SINGLE_WORDS.has(tok.upper)) return null;
+  const dotParts = tok.value.split('.');
+  const colPart = dotParts[dotParts.length - 1];
+  if (!colPart || /^\d/.test(colPart)) return null;
+  return colPart.replace(/^"|"$/g, '').toUpperCase();
+}
+
+function detectImplicitTrailingAlias(proj: Token[]): string | null {
+  if (proj.length < 2) return null;
+  const last = proj[proj.length - 1];
+  const prev = proj[proj.length - 2];
+  if (last.type !== 'WORD') return null;
+  if (/^\d/.test(last.value) || last.value.includes('.')) return null;
+  if (!last.value.startsWith('"') && NON_ALIAS_TRAILING_WORDS.has(last.upper)) return null;
+  // Previous token must be able to terminate a SQL value expression
+  if (prev.type === 'SYMBOL' && prev.value !== ')') return null;
+  if (prev.type === 'WORD' && PREV_FORBIDS_IMPLICIT_ALIAS.has(prev.upper)) return null;
+  return last.value.replace(/^"|"$/g, '').toUpperCase();
+}
+
 /**
  * Ensures every projection in a top-level SELECT list has a unique column alias so that
- * drivers returning row objects (like node-firebird) never collapse duplicate unaliased
- * expressions such as multiple `MAX(...)` or `COALESCE(...)` calls into a single property.
+ * row objects never collapse duplicate unaliased expressions (e.g. multiple `COALESCE(...)`
+ * or `SUM(...)` calls) or shift values into the wrong INTO variable.
  */
 function ensureUniqueSelectAliases(selectTokens: Token[]): { sql: string; aliasKeys: string[] | null } {
   // Locate top-level SELECT (skipping optional WITH CTEs)
@@ -357,9 +509,9 @@ function ensureUniqueSelectAliases(selectTokens: Token[]): { sql: string; aliasK
     return { sql: joinTokens(selectTokens), aliasKeys: null };
   }
 
-  // Bail out cleanly on SELECT * / SELECT t.*
+  // Bail out cleanly ONLY on real wildcards (`SELECT *` / `SELECT t.*`), never on multiplication `a * b` or `COUNT(*)`
   for (const proj of projections) {
-    if (proj.some((t) => t.value === '*' || t.value.endsWith('.*'))) {
+    if (isWildcardProjection(proj)) {
       return { sql: joinTokens(selectTokens), aliasKeys: null };
     }
   }
@@ -374,14 +526,22 @@ function ensureUniqueSelectAliases(selectTokens: Token[]): { sql: string; aliasK
     const prev = proj[proj.length - 2];
 
     let existingAlias: string | null = null;
-    let stripTrailingAs = false;
+    let stripTrailingTokens = 0;
 
     if (prev && prev.type === 'WORD' && prev.upper === 'AS' && last?.type === 'WORD') {
       existingAlias = last.value.replace(/^"|"$/g, '').toUpperCase();
-      stripTrailingAs = true;
-    } else if (proj.length === 1 && last?.type === 'WORD') {
-      const dotParts = last.value.split('.');
-      existingAlias = dotParts[dotParts.length - 1].replace(/^"|"$/g, '').toUpperCase();
+      stripTrailingTokens = 2;
+    } else {
+      const bareCol = isBareColumnReference(proj);
+      if (bareCol) {
+        existingAlias = bareCol;
+      } else {
+        const implicitAlias = detectImplicitTrailingAlias(proj);
+        if (implicitAlias) {
+          existingAlias = implicitAlias;
+          stripTrailingTokens = 1;
+        }
+      }
     }
 
     if (existingAlias && !seenAliases.has(existingAlias)) {
@@ -392,7 +552,7 @@ function ensureUniqueSelectAliases(selectTokens: Token[]): { sql: string; aliasK
       const dbgAlias = `__DBG_COL_${pIdx}`;
       seenAliases.add(dbgAlias);
       aliasKeys.push(dbgAlias);
-      const exprTokens = stripTrailingAs ? proj.slice(0, -2) : proj;
+      const exprTokens = stripTrailingTokens > 0 ? proj.slice(0, -stripTrailingTokens) : proj;
       rewrittenProjections.push(`${joinTokens(exprTokens)} AS ${dbgAlias}`);
     }
   }
@@ -675,20 +835,7 @@ function sqlLiteralForDebug(val: SqlValue, dataType?: string): string {
     }
     return 'NULL';
   }
-  if (typeof val === 'number') return Number.isFinite(val) ? String(val) : 'NULL';
-  if (typeof val === 'boolean') return val ? 'TRUE' : 'FALSE';
-  const str = String(val);
-  // Format ISO timestamps returned by node-firebird into Firebird-compatible DATE/TIMESTAMP literals
-  const isoMatch = str.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$/);
-  if (isoMatch) {
-    if (dataType && /^DATE$/i.test(dataType.trim())) {
-      return `'${isoMatch[1]}'`;
-    }
-    if (dataType && /^TIMESTAMP$/i.test(dataType.trim())) {
-      return `'${isoMatch[1]} ${isoMatch[2]}'`;
-    }
-  }
-  return `'${str.replace(/'/g, "''")}'`;
+  return toFirebirdSqlLiteral(val, dataType || '');
 }
 
 function bindPsqlVariablesInSql(
@@ -828,11 +975,24 @@ function evalPsqlCond(cond: string, vars: Record<string, SqlValue>, _db: Firebir
   }
 }
 
-function needsLiveFirebirdEval(text: string): boolean {
+function needsLiveFirebirdEval(text: string, varTypes: Record<string, string> = {}): boolean {
   const stripped = text.replace(/'(?:''|[^'])*'/g, "''");
-  return /\b(EXISTS|SELECT|CASE|CAST|IIF|DECODE|NULLIF|EXTRACT|DATEDIFF|DATEADD|SUBSTRING|ROUND|TRUNC|LPAD|RPAD|IS\s+(?:NOT\s+)?DISTINCT|SIMILAR\s+TO|CURRENT_DATE|CURRENT_TIME|CURRENT_TIMESTAMP)\b/i.test(
-    stripped
-  );
+  if (
+    /\b(EXISTS|SELECT|CASE|CAST|IIF|DECODE|NULLIF|EXTRACT|DATEDIFF|DATEADD|SUBSTRING|ROUND|TRUNC|LPAD|RPAD|IS\s+(?:NOT\s+)?DISTINCT|SIMILAR\s+TO|CURRENT_DATE|CURRENT_TIME|CURRENT_TIMESTAMP|TODAY|NOW|YESTERDAY|TOMORROW)\b/i.test(
+      stripped
+    )
+  ) {
+    return true;
+  }
+  // Route expressions referencing temporal (DATE/TIME/TIMESTAMP) variables to Firebird
+  // so date arithmetic (DATA + 30, D1 - D2) and date comparisons match Firebird semantics.
+  for (const [vn, dt] of Object.entries(varTypes)) {
+    if (dt && isTemporalType(dt)) {
+      const rx = new RegExp(`(?::|\\b)${vn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+      if (rx.test(stripped)) return true;
+    }
+  }
+  return false;
 }
 
 async function evalPsqlCondAsync(
@@ -842,7 +1002,7 @@ async function evalPsqlCondAsync(
   db: FirebirdDatabase,
   runQuery?: (sql: string) => Promise<QueryResult>
 ): Promise<boolean> {
-  const useLive = Boolean(runQuery) && needsLiveFirebirdEval(cond);
+  const useLive = Boolean(runQuery) && needsLiveFirebirdEval(cond, varTypes);
   if (!useLive) {
     const cleaned = cond.trim().replace(/:([A-Za-z_][A-Za-z0-9_$]*)/g, '$1');
     try {
@@ -873,7 +1033,7 @@ async function evalPsqlExprAsync(
   db: FirebirdDatabase,
   runQuery?: (sql: string) => Promise<QueryResult>
 ): Promise<SqlValue> {
-  const useLive = Boolean(runQuery) && needsLiveFirebirdEval(expr);
+  const useLive = Boolean(runQuery) && needsLiveFirebirdEval(expr, varTypes);
   if (!useLive) {
     const cleaned = expr.trim().replace(/:([A-Za-z_][A-Za-z0-9_$]*)/g, '$1');
     try {
@@ -897,7 +1057,11 @@ async function evalPsqlExprAsync(
   return evalPsqlExpr(expr, vars, db);
 }
 
-function extractRowValuesByPosition(row: RowRecord | undefined, aliasKeys: string[] | null): SqlValue[] {
+function extractRowValuesByPosition(
+  row: RowRecord | undefined,
+  aliasKeys: string[] | null,
+  columns?: QueryResult['columns']
+): SqlValue[] {
   if (!row) return [];
   if (aliasKeys && aliasKeys.length > 0) {
     const rowByUpper = new Map<string, SqlValue>();
@@ -907,6 +1071,9 @@ function extractRowValuesByPosition(row: RowRecord | undefined, aliasKeys: strin
     if (aliasKeys.every((k) => rowByUpper.has(k))) {
       return aliasKeys.map((k) => rowByUpper.get(k) ?? null);
     }
+  }
+  if (columns && columns.length > 0) {
+    return columns.map((c) => (c.name in row ? row[c.name] : null));
   }
   return Object.values(row);
 }
@@ -936,9 +1103,10 @@ function prepareInitialState(
 
   for (const p of proc.params) {
     const up = p.name.toUpperCase();
-    if (p.dataType) varTypes[up] = p.dataType;
+    const resolvedType = resolveDomainDataType(p.dataType, db);
+    if (resolvedType) varTypes[up] = resolvedType;
     if (p.direction === 'IN') {
-      vars[up] =
+      const rawVal =
         up in inputParams
           ? inputParams[up]
           : p.name in inputParams
@@ -946,14 +1114,21 @@ function prepareInitialState(
             : p.defaultValue
               ? evalPsqlExpr(p.defaultValue, {}, db)
               : null;
+      if (typeof rawVal === 'string' && resolvedType && isTemporalType(resolvedType)) {
+        const parsed = parseEditedCellInput(rawVal, resolvedType);
+        vars[up] = parsed.error ? rawVal : parsed.value;
+      } else {
+        vars[up] = rawVal;
+      }
     } else {
       vars[up] = null;
     }
   }
 
   for (const decl of extractDeclaredVariables(tokens, beginIdx)) {
-    if (decl.dataType && !(decl.name in varTypes)) {
-      varTypes[decl.name] = decl.dataType;
+    const resolvedDeclType = resolveDomainDataType(decl.dataType, db);
+    if (resolvedDeclType && !(decl.name in varTypes)) {
+      varTypes[decl.name] = resolvedDeclType;
     }
     if (!(decl.name in vars)) {
       vars[decl.name] = decl.defaultExpr ? evalPsqlExpr(decl.defaultExpr, vars, db) : null;
@@ -1153,7 +1328,7 @@ export async function createPsqlDebugSessionAsync(
         }
         for (let rIdx = 0; rIdx < res.rows.length; rIdx++) {
           if (exited) break;
-          const vals = extractRowValuesByPosition(res.rows[rIdx], aliasKeys);
+          const vals = extractRowValuesByPosition(res.rows[rIdx], aliasKeys, res.columns);
           node.intoVars.forEach((vn, idx) => {
             vars[vn] = vals[idx] ?? null;
           });
@@ -1179,16 +1354,19 @@ export async function createPsqlDebugSessionAsync(
           throw new Error(errMsg);
         }
         const firstRow = res.rows[0];
-        const vals = extractRowValuesByPosition(firstRow, aliasKeys);
-        node.intoVars.forEach((vn, idx) => {
-          vars[vn] = firstRow ? vals[idx] ?? null : null;
-        });
+        if (firstRow) {
+          const vals = extractRowValuesByPosition(firstRow, aliasKeys, res.columns);
+          node.intoVars.forEach((vn, idx) => {
+            vars[vn] = vals[idx] ?? null;
+          });
+        }
+        // Per Firebird PSQL semantics, when SELECT ... INTO returns 0 rows, target variables keep their previous values.
         pushFrame(
           node.line,
           node.raw.slice(0, 84),
           firstRow
             ? `SELECT INTO atribuído: ${node.intoVars.map((v) => `${v}=${vars[v]}`).join(', ')}`
-            : `SELECT INTO não retornou linhas (${node.intoVars.join(', ')} = NULL).`
+            : `SELECT INTO não retornou linhas (${node.intoVars.join(', ')} mantidas inalteradas).`
         );
         return;
       }
@@ -1241,10 +1419,13 @@ export async function createPsqlDebugSessionAsync(
       case 'DML': {
         const bound = bindPsqlVariablesInSql(node.raw, vars, varTypes);
         // Never mutate real Firebird tables during step-by-step debugging
+        const isExecProc = /^EXECUTE\s+PROCEDURE\b/i.test(node.raw);
         pushFrame(
           node.line,
           node.raw.slice(0, 84),
-          `DML ignorado com segurança durante depuração (somente leitura): ${bound.slice(0, 120)}`
+          isExecProc
+            ? `EXECUTE PROCEDURE ignorado em modo depuração somente leitura (variáveis de retorno não alteradas): ${bound.slice(0, 120)}`
+            : `DML ignorado com segurança durante depuração (somente leitura): ${bound.slice(0, 120)}`
         );
         return;
       }
@@ -1388,7 +1569,7 @@ export function createPsqlDebugSession(
         if (!res.success) throw new Error(res.error);
         for (let rIdx = 0; rIdx < res.rows.length; rIdx++) {
           if (exited) break;
-          const vals = Object.values(res.rows[rIdx]);
+          const vals = extractRowValuesByPosition(res.rows[rIdx], null, res.columns);
           node.intoVars.forEach((vn, idx) => {
             vars[vn] = vals[idx] ?? null;
           });
@@ -1409,13 +1590,18 @@ export function createPsqlDebugSession(
         const res = evaluateOfflineSelect(db, bindPsqlVariablesInSql(node.selectSql, vars, varTypes));
         if (!res.success) throw new Error(res.error);
         const firstRow = res.rows[0];
-        node.intoVars.forEach((vn, idx) => {
-          vars[vn] = firstRow ? Object.values(firstRow)[idx] ?? null : null;
-        });
+        if (firstRow) {
+          const vals = extractRowValuesByPosition(firstRow, null, res.columns);
+          node.intoVars.forEach((vn, idx) => {
+            vars[vn] = vals[idx] ?? null;
+          });
+        }
         pushFrame(
           node.line,
           node.raw.slice(0, 84),
-          `SELECT INTO atribuído: ${node.intoVars.map((v) => `${v}=${vars[v]}`).join(', ')}`
+          firstRow
+            ? `SELECT INTO atribuído: ${node.intoVars.map((v) => `${v}=${vars[v]}`).join(', ')}`
+            : `SELECT INTO não retornou linhas (${node.intoVars.join(', ')} mantidas inalteradas).`
         );
         return;
       }

@@ -113,6 +113,17 @@ END`;
     const boundDsql = bindNamedParameters(dsql, { P_UF: 'PR' });
     assert.ok(boundDsql.includes("WHERE UF = 'PR'"));
     assert.ok(boundDsql.includes("':NAO_PARAM'"));
+
+    // IBExpert-compatible date/timestamp parameter binding (never emits raw '05/12/2026' -> MM/DD/YYYY!)
+    const dateSql = `SELECT * FROM RECIBOS WHERE DATA BETWEEN :D1 AND :D2 AND CRIADO_EM >= :TS AND OBS = :TXT`;
+    const boundDates = bindNamedParameters(
+      dateSql,
+      { D1: '05/12/2026', D2: '15.12.2026', TS: '15/12/2026 22:30', TXT: '05/12/2026' },
+      { TXT: 'STRING' }
+    );
+    assert.ok(boundDates.includes("BETWEEN DATE '2026-12-05' AND DATE '2026-12-15'"));
+    assert.ok(boundDates.includes("TIMESTAMP '2026-12-15 22:30:00'"));
+    assert.ok(boundDates.includes("OBS = '05/12/2026'"));
   });
 
   it('analyzes index recommendations, table fragmentation, and global data search', () => {

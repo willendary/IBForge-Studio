@@ -15,7 +15,9 @@ import {
 import {
   buildAllGridDmlStatements,
   detectEditableGridTarget,
+  formatTemporalDisplay,
   parseEditedCellInput,
+  parseFirebirdTemporalInput,
   toFirebirdSqlLiteral,
 } from './gridEditEngine';
 import { resolveSqlToExecute, splitSqlStatementsWithRanges } from './sqlStatementSplitter';
@@ -646,5 +648,143 @@ test('rowsToSqlInserts and toFirebirdSqlLiteral emit Firebird-valid DATE/TIME/TI
     "INSERT INTO TRIBUTOSESTADUAIS (ID, VIGENCIA_INICIO, HORA_ENVIO, ATUALIZADO_EM, OBS) VALUES (10, DATE '2027-01-01', TIME '08:15:30', TIMESTAMP '2026-12-09 19:20:00.5', 'Teste OK');"
   );
   assert.equal(sql.includes('T03:00:00.000Z'), false);
+});
+
+test('IBExpert temporal parsing, validation, display and Firebird SQL literal emission', () => {
+  const fixedNow = new Date(2026, 11, 15, 9, 30, 5); // 2026-12-15 09:30:05 local
+
+  // Accepts DD/MM/YYYY, DD.MM.YYYY (Firebird/IBExpert dot), YYYY-MM-DD, 1-digit day/month
+  assert.deepEqual(parseFirebirdTemporalInput('05/12/2026', 'DATE', fixedNow), { value: '2026-12-05' });
+  assert.deepEqual(parseFirebirdTemporalInput('15.12.2026', 'DATE', fixedNow), { value: '2026-12-15' });
+  assert.deepEqual(parseFirebirdTemporalInput('5/12/2026', 'DATE', fixedNow), { value: '2026-12-05' });
+  assert.deepEqual(parseFirebirdTemporalInput('2026-12-15', 'DATE', fixedNow), { value: '2026-12-15' });
+  assert.deepEqual(parseFirebirdTemporalInput('15.12.2026 22:30:45', 'TIMESTAMP', fixedNow), {
+    value: '2026-12-15 22:30:45',
+  });
+  assert.deepEqual(parseFirebirdTemporalInput('9:05', 'TIME', fixedNow), { value: '09:05:00' });
+
+  // Firebird temporal keywords (local time, never UTC)
+  assert.deepEqual(parseFirebirdTemporalInput('TODAY', 'DATE', fixedNow), { value: '2026-12-15' });
+  assert.deepEqual(parseFirebirdTemporalInput('YESTERDAY', 'DATE', fixedNow), { value: '2026-12-14' });
+  assert.deepEqual(parseFirebirdTemporalInput('TOMORROW', 'DATE', fixedNow), { value: '2026-12-16' });
+  assert.deepEqual(parseFirebirdTemporalInput('NOW', 'TIMESTAMP', fixedNow), { value: '2026-12-15 09:30:05' });
+  assert.deepEqual(parseFirebirdTemporalInput('CURRENT_TIME', 'TIME', fixedNow), { value: '09:30:05' });
+
+  // Calendar & clock validation rejects impossible dates/times
+  assert.ok(parseFirebirdTemporalInput('31/02/2026', 'DATE', fixedNow).error);
+  assert.ok(parseFirebirdTemporalInput('29/02/2025', 'DATE', fixedNow).error);
+  assert.deepEqual(parseFirebirdTemporalInput('29/02/2024', 'DATE', fixedNow), { value: '2024-02-29' });
+  assert.ok(parseFirebirdTemporalInput('25:10:00', 'TIME', fixedNow).error);
+
+  // Never sends raw '05/12/2026' (which Firebird parses as MM/DD/YYYY = May 12)
+  assert.equal(toFirebirdSqlLiteral('05/12/2026', 'DATE'), "DATE '2026-12-05'");
+  assert.equal(toFirebirdSqlLiteral('15.12.2026', 'DATE'), "DATE '2026-12-15'");
+  assert.equal(toFirebirdSqlLiteral('15/12/2026 22:30', 'TIMESTAMP'), "TIMESTAMP '2026-12-15 22:30:00'");
+
+  // IBExpert PT-BR display format
+  assert.equal(formatTemporalDisplay('2026-12-14', 'DATE'), '14/12/2026');
+  assert.equal(formatTemporalDisplay('2026-12-14 22:30:00', 'TIMESTAMP'), '14/12/2026 22:30:00');
+  assert.equal(formatTemporalDisplay('14:35:00', 'TIME'), '14:35:00');
+});
+
+test('PSQL debugger never shifts INTO variables on multiplication, COUNT(*), literals, implicit aliases, or 0-row SELECT INTO', async () => {
+  const [prod] = createInitialDatabases();
+  const capturedQueries: string[] = [];
+
+  const proc = {
+    name: 'SP_CALC_FRJ',
+    params: [
+      { name: 'P_DATA', dataType: 'DATE', direction: 'IN' as const },
+      { name: 'TOTALFRJ', dataType: 'NUMERIC(15,2)', direction: 'OUT' as const },
+      { name: 'DATA_MOV', dataType: 'DATE', direction: 'OUT' as const },
+    ],
+    body: [
+      'DECLARE VARIABLE V_MULT NUMERIC(15,2);',
+      'DECLARE VARIABLE V_BASE NUMERIC(15,2);',
+      'DECLARE VARIABLE V_CNT INTEGER;',
+      'DECLARE VARIABLE V_ZERO INTEGER;',
+      'BEGIN',
+      '  SELECT COALESCE(VALOR * ALIQUOTA, 0), COALESCE(BASE, 0), COUNT(*), 0, COALESCE(FRJ, 0) TOTALFRJ, DATA_EMISSAO',
+      '  FROM TAB_MOV',
+      '  WHERE DATA_EMISSAO = :P_DATA',
+      '  INTO :V_MULT, :V_BASE, :V_CNT, :V_ZERO, :TOTALFRJ, :DATA_MOV;',
+      '  SELECT 999 FROM TAB_VAZIA WHERE 1 = 0 INTO :TOTALFRJ;',
+      '  SUSPEND;',
+      'END',
+    ].join('\n'),
+  };
+
+  const session = await createPsqlDebugSessionAsync(
+    prod,
+    proc,
+    { P_DATA: '05/12/2026' },
+    [],
+    {
+      runQuery: async (sql) => {
+        capturedQueries.push(sql);
+        if (/FROM\s+TAB_VAZIA/i.test(sql)) {
+          return {
+            success: true,
+            statementType: 'SELECT',
+            columns: [{ name: '__DBG_COL_0', dataType: 'INTEGER' }],
+            rows: [],
+            rowsAffected: 0,
+            message: '0 registro(s)',
+            durationMs: 1,
+            prepareMs: 0,
+            perfStats: [],
+          };
+        }
+        // Assert unique aliasing was NOT aborted by `*` or `COUNT(*)` or implicit alias `TOTALFRJ` or literal `0`
+        assert.match(sql, /AS __DBG_COL_0/);
+        assert.match(sql, /AS __DBG_COL_1/);
+        assert.match(sql, /AS __DBG_COL_2/);
+        assert.match(sql, /AS __DBG_COL_3/);
+        assert.doesNotMatch(sql, /TOTALFRJ\s+AS\s+__DBG_COL/);
+        // Assert DD/MM/YYYY input parameter was bound as unambiguous Firebird DATE literal
+        assert.match(sql, /DATE '2026-12-05'/);
+
+        return {
+          success: true,
+          statementType: 'SELECT',
+          columns: [
+            { name: '__DBG_COL_0', dataType: 'NUMERIC(15,2)' },
+            { name: '__DBG_COL_1', dataType: 'NUMERIC(15,2)' },
+            { name: '__DBG_COL_2', dataType: 'INTEGER' },
+            { name: '__DBG_COL_3', dataType: 'INTEGER' },
+            { name: 'TOTALFRJ', dataType: 'NUMERIC(15,2)' },
+            { name: 'DATA_EMISSAO', dataType: 'DATE' },
+          ],
+          rows: [
+            {
+              __DBG_COL_0: 50.25,
+              __DBG_COL_1: 1000,
+              __DBG_COL_2: 3,
+              __DBG_COL_3: 0,
+              TOTALFRJ: 125.5,
+              DATA_EMISSAO: '2026-12-05',
+            },
+          ],
+          rowsAffected: 1,
+          message: '1 registro(s)',
+          durationMs: 1,
+          prepareMs: 0,
+          perfStats: [],
+        };
+      },
+    }
+  );
+
+  assert.equal(session.error, undefined);
+  assert.ok(capturedQueries.length >= 2);
+  const lastFrame = session.steps[session.steps.length - 1];
+  // TOTALFRJ must keep its exact numeric value 125.5 (never shifted to DATA_EMISSAO and never wiped by 0-row SELECT INTO)
+  assert.equal(lastFrame.variables.TOTALFRJ, 125.5);
+  assert.equal(lastFrame.variables.DATA_MOV, '2026-12-05');
+  assert.equal(lastFrame.variables.V_MULT, 50.25);
+  assert.equal(lastFrame.variables.V_ZERO, 0);
+  assert.equal(lastFrame.outputRows.length, 1);
+  assert.equal(lastFrame.outputRows[0].TOTALFRJ, 125.5);
+  assert.equal(lastFrame.outputRows[0].DATA_MOV, '2026-12-05');
 });
 
