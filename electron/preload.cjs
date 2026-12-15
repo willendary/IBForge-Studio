@@ -88,6 +88,7 @@ contextBridge.exposeInMainWorld('ibforgeDesktop', {
     getConfig: () => ipcRenderer.invoke('ibforge:ai-get-config'),
     setConfig: (update) => ipcRenderer.invoke('ibforge:ai-set-config', update),
     analyze: (payload) => ipcRenderer.invoke('ibforge:ai-analyze', payload),
+    listModels: (draft) => ipcRenderer.invoke('ibforge:ai-list-models', draft),
   },
   updater: {
     getVersion: () => ipcRenderer.invoke('ibforge:get-version'),

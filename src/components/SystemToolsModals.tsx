@@ -13,7 +13,7 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { AccessibleDialog } from './AccessibleDialog';
-import { DesktopAiConfig, DesktopLogEntry } from '../engine/autoUpdater';
+import { DesktopAiConfig, DesktopAiModel, DesktopLogEntry } from '../engine/autoUpdater';
 import {
   DEFAULT_KEYBINDINGS,
   eventToCombo,
@@ -299,19 +299,49 @@ interface AiAssistantModalProps {
   onClose: () => void;
 }
 
+const AI_PROVIDER_PRESETS: Record<DesktopAiConfig['provider'], { endpoint: string; model: string }> = {
+  ollama: { endpoint: 'http://127.0.0.1:11434/v1/chat/completions', model: 'qwen2.5-coder:7b' },
+  opencode: { endpoint: 'https://opencode.ai/zen/v1/chat/completions', model: 'deepseek-v4.1-flash' },
+  'openai-compatible': { endpoint: 'https://api.openai.com/v1/chat/completions', model: 'gpt-4o-mini' },
+};
+
 export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({ onClose }) => {
   const aiBridge = typeof window !== 'undefined' ? window.ibforgeDesktop?.ai : undefined;
   const [config, setConfig] = useState<DesktopAiConfig>({
     enabled: false,
     provider: 'ollama',
-    endpoint: 'http://127.0.0.1:11434',
-    model: 'qwen2.5-coder:7b',
+    endpoint: AI_PROVIDER_PRESETS.ollama.endpoint,
+    model: AI_PROVIDER_PRESETS.ollama.model,
     sendSchemaContext: false,
     hasApiKey: false,
   });
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
+  const [models, setModels] = useState<DesktopAiModel[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+
+  const handleLoadModels = async () => {
+    if (!aiBridge?.listModels) return;
+    setLoadingModels(true);
+    setFeedback(null);
+    try {
+      const res = await aiBridge.listModels({
+        provider: config.provider,
+        endpoint: config.endpoint,
+        ...(apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {}),
+      });
+      if (res.ok && res.models) {
+        const sorted = [...res.models].sort((a, b) => Number(Boolean(b.free)) - Number(Boolean(a.free)) || a.id.localeCompare(b.id));
+        setModels(sorted);
+        setFeedback({ type: 'ok', text: `${sorted.length} modelo(s) disponível(is) no provedor.` });
+      } else {
+        setFeedback({ type: 'error', text: res.error || 'Falha ao listar modelos.' });
+      }
+    } finally {
+      setLoadingModels(false);
+    }
+  };
 
   useEffect(() => {
     if (!aiBridge) return;
@@ -371,7 +401,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({ onClose }) =
 
           {!aiBridge ? (
             <div className="p-3 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300">
-              A integração local (Ollama) ou HTTPS externa (OpenAI-compatível) está disponível no aplicativo desktop (.exe). O diagnóstico offline de erros ISC/GDS funciona em todos os ambientes.
+              A integração local (Ollama), OpenCode Zen ou HTTPS externa (OpenAI-compatível) está disponível no aplicativo desktop (.exe). O diagnóstico offline de erros ISC/GDS funciona em todos os ambientes.
             </div>
           ) : (
             <>
@@ -391,31 +421,52 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({ onClose }) =
                     value={config.provider}
                     onChange={(e) => {
                       const nextProv = e.target.value as DesktopAiConfig['provider'];
+                      setModels([]);
                       setConfig((c) => ({
                         ...c,
                         provider: nextProv,
-                        endpoint:
-                          nextProv === 'ollama'
-                            ? 'http://127.0.0.1:11434'
-                            : 'https://api.openai.com/v1',
-                        model: nextProv === 'ollama' ? 'qwen2.5-coder:7b' : 'gpt-4o-mini',
+                        endpoint: AI_PROVIDER_PRESETS[nextProv].endpoint,
+                        model: AI_PROVIDER_PRESETS[nextProv].model,
                       }));
                     }}
                     className="w-full px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
                   >
                     <option value="ollama">Ollama Local (127.0.0.1 — 100% offline)</option>
+                    <option value="opencode">OpenCode Zen (opencode.ai)</option>
                     <option value="openai-compatible">API OpenAI-Compatível (HTTPS obrigatório)</option>
                   </select>
                 </label>
 
                 <label className="space-y-1">
                   <span className="font-medium text-slate-600 dark:text-slate-400">Modelo</span>
-                  <input
-                    value={config.model}
-                    onChange={(e) => setConfig((c) => ({ ...c, model: e.target.value }))}
-                    placeholder="qwen2.5-coder:7b"
-                    className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
-                  />
+                  <div className="flex gap-1.5">
+                    <input
+                      value={config.model}
+                      onChange={(e) => setConfig((c) => ({ ...c, model: e.target.value }))}
+                      placeholder={AI_PROVIDER_PRESETS[config.provider].model}
+                      list="ibforge-ai-models"
+                      className="w-full min-w-0 px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
+                    />
+                    {aiBridge.listModels && (
+                      <button
+                        type="button"
+                        onClick={() => void handleLoadModels()}
+                        disabled={loadingModels}
+                        title="Carregar modelos disponíveis no provedor"
+                        aria-label="Carregar modelos disponíveis no provedor"
+                        className="shrink-0 px-2 border border-slate-200 dark:border-slate-700 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${loadingModels ? 'animate-spin' : ''}`} />
+                      </button>
+                    )}
+                  </div>
+                  <datalist id="ibforge-ai-models">
+                    {models.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.free ? `${m.name || m.id} (grátis)` : m.name || m.id}
+                      </option>
+                    ))}
+                  </datalist>
                 </label>
               </div>
 
@@ -428,7 +479,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({ onClose }) =
                 />
               </label>
 
-              {config.provider === 'openai-compatible' && (
+              {config.provider !== 'ollama' && (
                 <label className="block space-y-1">
                   <span className="font-medium text-slate-600 dark:text-slate-400">
                     Chave API {config.hasApiKey ? '(já salva criptografada — deixe em branco para manter)' : ''}
@@ -440,6 +491,20 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({ onClose }) =
                     placeholder="sk-..."
                     className="w-full px-2.5 py-1.5 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
                   />
+                  {config.provider === 'opencode' && (
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                      Gere sua chave em{' '}
+                      <a
+                        href="https://opencode.ai/auth"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-violet-700 dark:text-violet-400 underline"
+                      >
+                        opencode.ai/auth
+                      </a>
+                      . Use o botão ao lado do modelo para listar os modelos do OpenCode Zen (os marcados como grátis têm cota limitada).
+                    </span>
+                  )}
                 </label>
               )}
 

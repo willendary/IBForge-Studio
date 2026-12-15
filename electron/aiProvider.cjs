@@ -3,14 +3,100 @@ const path = require('path');
 const http = require('http');
 const https = require('https');
 
+const AI_PROVIDERS = ['ollama', 'openai-compatible', 'opencode'];
+
+// Defaults per provider. OpenCode Zen is an OpenAI-compatible gateway
+// (https://opencode.ai/zen) authenticated with an OpenCode API key.
+const PROVIDER_PRESETS = {
+  ollama: {
+    endpoint: 'http://127.0.0.1:11434/v1/chat/completions',
+    model: 'qwen2.5-coder:7b',
+  },
+  'openai-compatible': {
+    endpoint: 'https://api.openai.com/v1/chat/completions',
+    model: 'gpt-4o-mini',
+  },
+  opencode: {
+    endpoint: 'https://opencode.ai/zen/v1/chat/completions',
+    model: 'deepseek-v4.1-flash',
+  },
+};
+
 const DEFAULT_CONFIG = {
   enabled: false,
-  provider: 'ollama', // 'ollama' | 'openai-compatible'
-  endpoint: 'http://127.0.0.1:11434/v1/chat/completions',
-  model: 'qwen2.5-coder:7b',
+  provider: 'ollama', // 'ollama' | 'openai-compatible' | 'opencode'
+  endpoint: PROVIDER_PRESETS.ollama.endpoint,
+  model: PROVIDER_PRESETS.ollama.model,
   sendSchemaContext: false,
   hasApiKey: false,
 };
+
+const REQUEST_TIMEOUT_MS = 60000;
+
+function normalizeProvider(value) {
+  return AI_PROVIDERS.includes(value) ? value : 'ollama';
+}
+
+/**
+ * Accepts either a full chat-completions URL or a base URL ("https://host/v1",
+ * "http://127.0.0.1:11434") and returns the chat-completions URL.
+ */
+function resolveChatCompletionsUrl(rawUrl) {
+  const value = String(rawUrl || '').trim();
+  if (!value) return value;
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return value;
+  }
+  let pathname = parsed.pathname.replace(/\/+$/, '');
+  if (/\/chat\/completions$/i.test(pathname)) return parsed.toString();
+  if (!pathname) pathname = '/v1';
+  parsed.pathname = `${pathname}/chat/completions`;
+  return parsed.toString();
+}
+
+/** Derives the OpenAI-compatible "/models" URL from a chat-completions URL. */
+function resolveModelsUrl(rawUrl) {
+  const chatUrl = resolveChatCompletionsUrl(rawUrl);
+  try {
+    const parsed = new URL(chatUrl);
+    parsed.pathname = parsed.pathname.replace(/\/chat\/completions\/?$/i, '/models');
+    parsed.search = '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+function extractErrorMessage(statusCode, data) {
+  let detail = '';
+  try {
+    const json = JSON.parse(data);
+    detail =
+      (json && json.error && (json.error.message || (typeof json.error === 'string' ? json.error : ''))) ||
+      (json && json.message) ||
+      '';
+  } catch {
+    detail = '';
+  }
+  const hints = {
+    401: 'Chave API inválida ou ausente.',
+    403: 'Acesso negado pelo provedor.',
+    404: 'Endpoint ou modelo não encontrado.',
+    429: 'Limite de uso/requisições atingido.',
+  };
+  const base = `Endpoint IA retornou HTTP ${statusCode}.`;
+  const extra = String(detail || hints[statusCode] || '').slice(0, 400);
+  return extra ? `${base} ${extra}` : base;
+}
+
+function stripReasoning(text) {
+  return String(text || '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .trim();
+}
 
 function isAllowedAiEndpoint(rawUrl) {
   let parsed;
@@ -99,11 +185,12 @@ function createAiProvider({ configFile, safeStorage }) {
 
   function getConfig() {
     const raw = readRaw();
+    const provider = normalizeProvider(raw.provider);
     return {
       enabled: Boolean(raw.enabled),
-      provider: raw.provider || DEFAULT_CONFIG.provider,
-      endpoint: raw.endpoint || DEFAULT_CONFIG.endpoint,
-      model: raw.model || DEFAULT_CONFIG.model,
+      provider,
+      endpoint: raw.endpoint || PROVIDER_PRESETS[provider].endpoint,
+      model: raw.model || PROVIDER_PRESETS[provider].model,
       sendSchemaContext: Boolean(raw.sendSchemaContext),
       hasApiKey: Boolean(raw.encryptedApiKey),
     };
@@ -111,7 +198,13 @@ function createAiProvider({ configFile, safeStorage }) {
 
   function setConfig(update = {}) {
     const prev = readRaw();
-    const nextEndpoint = update.endpoint !== undefined ? String(update.endpoint).trim() : prev.endpoint;
+    const nextProvider = normalizeProvider(update.provider !== undefined ? update.provider : prev.provider);
+    const providerChanged = nextProvider !== normalizeProvider(prev.provider);
+    const rawEndpoint =
+      update.endpoint !== undefined ? String(update.endpoint).trim() : providerChanged ? '' : prev.endpoint;
+    const nextEndpoint = rawEndpoint
+      ? resolveChatCompletionsUrl(rawEndpoint)
+      : PROVIDER_PRESETS[nextProvider].endpoint;
     if (nextEndpoint) {
       const check = isAllowedAiEndpoint(nextEndpoint);
       if (!check.ok) {
@@ -132,9 +225,11 @@ function createAiProvider({ configFile, safeStorage }) {
 
     const next = {
       enabled: update.enabled !== undefined ? Boolean(update.enabled) : Boolean(prev.enabled),
-      provider: update.provider === 'openai-compatible' ? 'openai-compatible' : 'ollama',
-      endpoint: nextEndpoint || DEFAULT_CONFIG.endpoint,
-      model: String(update.model || prev.model || DEFAULT_CONFIG.model).trim(),
+      provider: nextProvider,
+      endpoint: nextEndpoint,
+      model: String(
+        update.model || (providerChanged ? '' : prev.model) || PROVIDER_PRESETS[nextProvider].model
+      ).trim(),
       sendSchemaContext:
         update.sendSchemaContext !== undefined ? Boolean(update.sendSchemaContext) : Boolean(prev.sendSchemaContext),
       encryptedApiKey,
@@ -147,120 +242,174 @@ function createAiProvider({ configFile, safeStorage }) {
     return { ok: true, config: getConfig() };
   }
 
-  function analyze(payload = {}) {
+  function sendJson(urlObj, { method, headers, body, timeoutMs }) {
     return new Promise((resolve) => {
-      const raw = readRaw();
-      if (!raw.enabled) {
-        resolve({
-          ok: false,
-          error: 'Assistente IA desativado (Opt-In). Ative em Ajuda → Assistente IA Firebird para utilizar.',
-        });
-        return;
-      }
-
-      const check = isAllowedAiEndpoint(raw.endpoint);
-      if (!check.ok) {
-        resolve({ ok: false, error: check.reason });
-        return;
-      }
-
-      const sanitized = sanitizePromptContext({
-        ...payload,
-        includeSchema: Boolean(raw.sendSchemaContext),
-      });
-
-      const systemPrompt =
-        'Você é um especialista sênior em bancos de dados Firebird SQL (2.5 a 5.0). Responda em Português do Brasil de forma objetiva, técnica e segura. Nunca invente dados de tabelas. Ao sugerir SQL/PSQL, destaque riscos em produção.';
-
-      const userParts = [
-        `Tarefa: ${sanitized.task}`,
-        sanitized.firebirdVersion ? `Versão Firebird: ${sanitized.firebirdVersion}` : '',
-        sanitized.sql ? `SQL/PSQL:\n\`\`\`sql\n${sanitized.sql}\n\`\`\`` : '',
-        sanitized.errorText ? `Erro ISC/GDS:\n${sanitized.errorText}` : '',
-        sanitized.planText ? `Plano de Execução:\n${sanitized.planText}` : '',
-        sanitized.schemaSummary ? `Metadados (sem dados de linhas):\n${sanitized.schemaSummary}` : '',
-      ].filter(Boolean);
-
-      const bodyStr = JSON.stringify({
-        model: raw.model,
-        temperature: 0.2,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userParts.join('\n\n') },
-        ],
-      });
-
-      const apiKey = decryptKey(raw);
-      const urlObj = check.parsed;
       const client = urlObj.protocol === 'https:' ? https : http;
-      const headers = {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(bodyStr),
-      };
-      if (apiKey) {
-        headers.Authorization = `Bearer ${apiKey}`;
-      }
-
+      const finalHeaders = { Accept: 'application/json', ...headers };
+      if (body !== undefined) finalHeaders['Content-Length'] = Buffer.byteLength(body);
       const req = client.request(
         {
           hostname: urlObj.hostname,
           port: urlObj.port || (urlObj.protocol === 'https:' ? 443 : 80),
           path: `${urlObj.pathname}${urlObj.search}`,
-          method: 'POST',
-          headers,
-          timeout: 25000,
+          method,
+          headers: finalHeaders,
+          timeout: timeoutMs,
         },
         (res) => {
           let data = '';
+          res.setEncoding('utf8');
           res.on('data', (chunk) => {
             data += chunk;
           });
-          res.on('end', () => {
-            if (res.statusCode && res.statusCode >= 400) {
-              resolve({ ok: false, error: `Endpoint IA retornou HTTP ${res.statusCode}.` });
-              return;
-            }
-            try {
-              const json = JSON.parse(data);
-              const text =
-                json?.choices?.[0]?.message?.content ||
-                json?.message?.content ||
-                json?.response ||
-                '';
-              if (!text) {
-                resolve({ ok: false, error: 'Resposta vazia recebida do provedor de IA.' });
-                return;
-              }
-              resolve({ ok: true, answer: String(text).trim(), model: raw.model });
-            } catch {
-              resolve({ ok: false, error: 'Resposta inválida (JSON) recebida do provedor de IA.' });
-            }
-          });
+          res.on('end', () => resolve({ statusCode: res.statusCode || 0, data }));
         }
       );
-
       req.on('timeout', () => {
         req.destroy();
-        resolve({ ok: false, error: 'Tempo esgotado (25s) aguardando resposta do provedor de IA.' });
+        resolve({ error: `Tempo esgotado (${Math.round(timeoutMs / 1000)}s) aguardando resposta do provedor de IA.` });
       });
       req.on('error', (err) => {
-        resolve({ ok: false, error: `Falha ao conectar ao provedor de IA: ${err.message}` });
+        resolve({ error: `Falha ao conectar ao provedor de IA: ${err.message}` });
       });
-      req.write(bodyStr);
+      if (body !== undefined) req.write(body);
       req.end();
     });
+  }
+
+  function buildAuthHeaders(apiKey) {
+    return apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
+  }
+
+  /**
+   * Lists chat models from the OpenAI-compatible "/models" route. Accepts an
+   * optional draft (provider/endpoint/apiKey) so the settings modal can load
+   * models before saving.
+   */
+  async function listModels(draft = {}) {
+    const raw = readRaw();
+    const provider = normalizeProvider(draft.provider !== undefined ? draft.provider : raw.provider);
+    const endpoint = String(draft.endpoint || raw.endpoint || PROVIDER_PRESETS[provider].endpoint).trim();
+    const modelsUrl = resolveModelsUrl(endpoint);
+    const check = isAllowedAiEndpoint(modelsUrl);
+    if (!check.ok) return { ok: false, error: check.reason };
+
+    const apiKey =
+      typeof draft.apiKey === 'string' && draft.apiKey.trim() ? draft.apiKey.trim() : decryptKey(raw);
+    const res = await sendJson(check.parsed, {
+      method: 'GET',
+      headers: buildAuthHeaders(apiKey),
+      timeoutMs: 20000,
+    });
+    if (res.error) return { ok: false, error: res.error };
+    if (res.statusCode >= 400) return { ok: false, error: extractErrorMessage(res.statusCode, res.data) };
+    try {
+      const json = JSON.parse(res.data);
+      const list = Array.isArray(json && json.data) ? json.data : Array.isArray(json && json.models) ? json.models : [];
+      const models = list
+        .filter((m) => m && (m.id || m.name || m.model))
+        // Only chat models are useful here (skip embeddings, image, tts...).
+        .filter((m) => !m.type || String(m.type).toLowerCase() === 'chat')
+        .map((m) => ({
+          id: String(m.id || m.model || m.name),
+          name: m.name ? String(m.name) : undefined,
+          free: /-free$/i.test(String(m.id || '')),
+        }));
+      return { ok: true, models };
+    } catch {
+      return { ok: false, error: 'Resposta inválida (JSON) ao listar modelos.' };
+    }
+  }
+
+  async function analyze(payload = {}) {
+    const raw = readRaw();
+    if (!raw.enabled) {
+      return {
+        ok: false,
+        error: 'Assistente IA desativado (Opt-In). Ative em Ajuda → Assistente IA Firebird para utilizar.',
+      };
+    }
+
+    const provider = normalizeProvider(raw.provider);
+    const check = isAllowedAiEndpoint(resolveChatCompletionsUrl(raw.endpoint));
+    if (!check.ok) {
+      return { ok: false, error: check.reason };
+    }
+
+    const apiKey = decryptKey(raw);
+    if (provider === 'opencode' && !apiKey) {
+      return {
+        ok: false,
+        error: 'Informe a chave API do OpenCode Zen (https://opencode.ai/auth) em Ajuda → Assistente IA Firebird.',
+      };
+    }
+
+    const sanitized = sanitizePromptContext({
+      ...payload,
+      includeSchema: Boolean(raw.sendSchemaContext),
+    });
+
+    const systemPrompt =
+      'Você é um especialista sênior em bancos de dados Firebird SQL (2.5 a 5.0). Responda em Português do Brasil de forma objetiva, técnica e segura. Nunca invente dados de tabelas. Ao sugerir SQL/PSQL, destaque riscos em produção.';
+
+    const userParts = [
+      `Tarefa: ${sanitized.task}`,
+      sanitized.firebirdVersion ? `Versão Firebird: ${sanitized.firebirdVersion}` : '',
+      sanitized.sql ? `SQL/PSQL:\n\`\`\`sql\n${sanitized.sql}\n\`\`\`` : '',
+      sanitized.errorText ? `Erro ISC/GDS:\n${sanitized.errorText}` : '',
+      sanitized.planText ? `Plano de Execução:\n${sanitized.planText}` : '',
+      sanitized.schemaSummary ? `Metadados (sem dados de linhas):\n${sanitized.schemaSummary}` : '',
+    ].filter(Boolean);
+
+    const bodyStr = JSON.stringify({
+      model: raw.model,
+      temperature: 0.2,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userParts.join('\n\n') },
+      ],
+    });
+
+    const res = await sendJson(check.parsed, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...buildAuthHeaders(apiKey) },
+      body: bodyStr,
+      timeoutMs: REQUEST_TIMEOUT_MS,
+    });
+    if (res.error) return { ok: false, error: res.error };
+    if (res.statusCode >= 400) {
+      return { ok: false, error: extractErrorMessage(res.statusCode, res.data) };
+    }
+    try {
+      const json = JSON.parse(res.data);
+      const text = stripReasoning(
+        json?.choices?.[0]?.message?.content || json?.message?.content || json?.response || ''
+      );
+      if (!text) {
+        return { ok: false, error: 'Resposta vazia recebida do provedor de IA.' };
+      }
+      return { ok: true, answer: text, model: json?.model || raw.model };
+    } catch {
+      return { ok: false, error: 'Resposta inválida (JSON) recebida do provedor de IA.' };
+    }
   }
 
   return {
     getConfig,
     setConfig,
     analyze,
+    listModels,
   };
 }
 
 module.exports = {
+  AI_PROVIDERS,
+  PROVIDER_PRESETS,
   DEFAULT_CONFIG,
   isAllowedAiEndpoint,
+  resolveChatCompletionsUrl,
+  resolveModelsUrl,
+  extractErrorMessage,
   sanitizePromptContext,
   createAiProvider,
 };
