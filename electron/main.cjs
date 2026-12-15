@@ -6,6 +6,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const firebirdEngine = require('./firebirdEngine.cjs');
 const { createCredentialsStore } = require('./credentials.cjs');
+const ibexpertConfig = require('./ibexpertConfig.cjs');
 const {
   OFFICIAL_GITHUB_REPO,
   isAllowedDownloadUrl,
@@ -176,11 +177,125 @@ function getCredentialsFilePath() {
   return path.join(dir, 'credentials.json');
 }
 
-function registerCredentialsIpc() {
-  const credentialsStore = createCredentialsStore({
-    safeStorage,
-    filePath: getCredentialsFilePath(),
+let credentialsStoreInstance = null;
+function getCredentialsStore() {
+  if (!credentialsStoreInstance) {
+    credentialsStoreInstance = createCredentialsStore({
+      safeStorage,
+      filePath: getCredentialsFilePath(),
+    });
+  }
+  return credentialsStoreInstance;
+}
+
+function getIbexpertImportStateFilePath() {
+  const dir = path.join(app.getPath('userData'), 'data');
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return path.join(dir, 'ibexpert-import.json');
+}
+
+function readIbexpertImportState() {
+  try {
+    const raw = fs.readFileSync(getIbexpertImportStateFilePath(), 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return { done: false };
+    const importedCount = Number(parsed.importedCount);
+    return {
+      done: Boolean(parsed.done),
+      completedAt: typeof parsed.completedAt === 'string' ? parsed.completedAt : undefined,
+      sourcePath: typeof parsed.sourcePath === 'string' ? parsed.sourcePath : undefined,
+      importedCount: Number.isFinite(importedCount) ? Math.max(0, Math.trunc(importedCount)) : 0,
+    };
+  } catch {
+    return { done: false };
+  }
+}
+
+function writeIbexpertImportState(payload) {
+  const state = {
+    done: Boolean(payload && payload.done),
+    completedAt: new Date().toISOString(),
+    sourcePath: payload && typeof payload.sourcePath === 'string' ? payload.sourcePath : '',
+    importedCount: Math.max(0, Math.trunc(Number(payload && payload.importedCount) || 0)),
+  };
+  const stateFile = getIbexpertImportStateFilePath();
+  const tmpFile = `${stateFile}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), 'utf-8');
+  fs.renameSync(tmpFile, stateFile);
+  return state;
+}
+
+function registerIbexpertIpc() {
+  ipcMain.handle('ibforge:ibexpert-scan', () => {
+    try {
+      const result = ibexpertConfig.scanIbexpertConfig({ appDataPath: app.getPath('appData') });
+      return { ok: true, ...result };
+    } catch (err) {
+      return {
+        ok: false,
+        available: false,
+        supported: false,
+        configPath: null,
+        databases: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   });
+
+  ipcMain.handle('ibforge:ibexpert-save-credentials', (_event, payload) => {
+    try {
+      const items = Array.isArray(payload && payload.items) ? payload.items.slice(0, 5000) : [];
+      if (items.length === 0) return { ok: true, saved: 0, failed: 0 };
+      const registrations = ibexpertConfig.readIbexpertRegistrations({
+        appDataPath: app.getPath('appData'),
+      });
+      const bySourceId = new Map(
+        registrations.databases.map((db) => [String(db.sourceId), db])
+      );
+      const credentialsStore = getCredentialsStore();
+      let saved = 0;
+      let failed = 0;
+
+      for (const item of items) {
+        const dbId = item && typeof item.dbId === 'string' ? item.dbId.trim() : '';
+        const sourceId = item && item.sourceId !== undefined ? String(item.sourceId) : '';
+        const registration = bySourceId.get(sourceId);
+        if (!dbId || !registration || !registration.password) continue;
+        const result = credentialsStore.save(dbId, {
+          username: registration.username,
+          role: registration.role,
+          password: registration.password,
+        });
+        if (result && result.ok) saved++;
+        else failed++;
+      }
+      return { ok: true, saved, failed };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle('ibforge:ibexpert-get-auto-import-state', () => {
+    try {
+      return { ok: true, ...readIbexpertImportState() };
+    } catch (err) {
+      return { ok: false, done: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle('ibforge:ibexpert-set-auto-import-state', (_event, payload) => {
+    try {
+      return { ok: true, state: writeIbexpertImportState(payload) };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+}
+
+function registerCredentialsIpc() {
+  const credentialsStore = getCredentialsStore();
 
   ipcMain.handle('ibforge:cred-save', (_event, payload) => {
     try {
@@ -1454,6 +1569,7 @@ app.whenReady().then(async () => {
   registerUpdaterIpc();
   registerFirebirdIpc();
   registerCredentialsIpc();
+  registerIbexpertIpc();
   registerSqlFileIpc();
   registerTelemetryIpc();
 

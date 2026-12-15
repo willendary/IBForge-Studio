@@ -659,7 +659,14 @@ function requireConnection(id) {
   return connection;
 }
 
-function buildQueryResult(statementType, meta, startedAt, appliedLimit = null, maxUiRows = MAX_UI_ROWS) {
+function buildQueryResult(
+  statementType,
+  meta,
+  startedAt,
+  appliedLimit = null,
+  maxUiRows = MAX_UI_ROWS,
+  metrics = {}
+) {
   const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
   const fields = meta && Array.isArray(meta.fields) ? meta.fields : [];
   const rawInput = meta ? meta.rows : [];
@@ -689,7 +696,7 @@ function buildQueryResult(statementType, meta, startedAt, appliedLimit = null, m
   const finalColumns = columns.length > 0 ? columns : describeColumns([], rows);
   const affected = meta && typeof meta.affectedRows === 'number' ? meta.affectedRows : rows.length;
   const prettyType = statementType === 'SELECT' || statementType === 'EXEC_PROC' ? statementType : statementType;
-  return {
+  const result = {
     success: true,
     statementType: prettyType,
     columns: finalColumns,
@@ -704,9 +711,465 @@ function buildQueryResult(statementType, meta, startedAt, appliedLimit = null, m
             : `${totalReturned} registro(s) retornado(s).`
         : `${affected} registro(s) afetado(s).`,
     durationMs: Math.max(0.01, Number(durationMs.toFixed(2))),
-    prepareMs: 0,
-    perfStats: [],
+    prepareMs:
+      typeof metrics.prepareMs === 'number' && Number.isFinite(metrics.prepareMs)
+        ? Math.max(0, Number(metrics.prepareMs.toFixed(2)))
+        : 0,
+    perfStats: Array.isArray(metrics.perfStats) ? metrics.perfStats : [],
   };
+  if (metrics.plan) result.plan = metrics.plan;
+  if (metrics.ioStats) result.ioStats = metrics.ioStats;
+  return result;
+}
+
+// Firebird inf_pub.h constants for op_info_database (isc_database_info) & op_info_sql
+const DB_INFO = {
+  OP_INFO_DATABASE: 40,
+  ISC_INFO_END: 1,
+  ISC_INFO_TRUNCATED: 2,
+  ISC_INFO_ERROR: 3,
+  ISC_INFO_READS: 5,
+  ISC_INFO_WRITES: 6,
+  ISC_INFO_FETCHES: 7,
+  ISC_INFO_MARKS: 8,
+  ISC_INFO_CURRENT_MEMORY: 17,
+  ISC_INFO_MAX_MEMORY: 18,
+  ISC_INFO_READ_SEQ_COUNT: 23,
+  ISC_INFO_READ_IDX_COUNT: 24,
+  ISC_INFO_INSERT_COUNT: 25,
+  ISC_INFO_UPDATE_COUNT: 26,
+  ISC_INFO_DELETE_COUNT: 27,
+  ISC_INFO_BACKOUT_COUNT: 28,
+  ISC_INFO_PURGE_COUNT: 29,
+  ISC_INFO_EXPUNGE_COUNT: 30,
+  ISC_INFO_SQL_EXPLAIN_PLAN: 26,
+};
+
+const DB_PERF_INFO_ITEMS = [
+  DB_INFO.ISC_INFO_READS,
+  DB_INFO.ISC_INFO_WRITES,
+  DB_INFO.ISC_INFO_FETCHES,
+  DB_INFO.ISC_INFO_MARKS,
+  DB_INFO.ISC_INFO_CURRENT_MEMORY,
+  DB_INFO.ISC_INFO_MAX_MEMORY,
+  DB_INFO.ISC_INFO_READ_SEQ_COUNT,
+  DB_INFO.ISC_INFO_READ_IDX_COUNT,
+  DB_INFO.ISC_INFO_INSERT_COUNT,
+  DB_INFO.ISC_INFO_UPDATE_COUNT,
+  DB_INFO.ISC_INFO_DELETE_COUNT,
+  DB_INFO.ISC_INFO_BACKOUT_COUNT,
+  DB_INFO.ISC_INFO_PURGE_COUNT,
+  DB_INFO.ISC_INFO_EXPUNGE_COUNT,
+  DB_INFO.ISC_INFO_END,
+];
+
+function readVaxUInt(buf, offset, len) {
+  if (!buf || len <= 0 || offset + len > buf.length) return 0;
+  if (len === 1) return buf.readUInt8(offset);
+  if (len === 2) return buf.readUInt16LE(offset);
+  if (len === 4) return buf.readUInt32LE(offset);
+  if (len === 8) {
+    try {
+      return Number(buf.readBigUInt64LE(offset));
+    } catch {
+      return buf.readUInt32LE(offset);
+    }
+  }
+  let acc = 0;
+  let mult = 1;
+  for (let i = 0; i < len; i++) {
+    acc += buf[offset + i] * mult;
+    mult *= 256;
+  }
+  return acc;
+}
+
+function parseDatabaseInfoBuffer(buffer) {
+  const snap = {
+    reads: 0,
+    writes: 0,
+    fetches: 0,
+    marks: 0,
+    currentMemory: 0,
+    maxMemory: 0,
+    tables: new Map(), // relationId -> { seq, idx, ins, upd, del, backout, purge, expunge }
+  };
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) return snap;
+
+  const ensureRel = (relId) => {
+    let entry = snap.tables.get(relId);
+    if (!entry) {
+      entry = { seq: 0, idx: 0, ins: 0, upd: 0, del: 0, backout: 0, purge: 0, expunge: 0 };
+      snap.tables.set(relId, entry);
+    }
+    return entry;
+  };
+
+  const relFieldByTag = {
+    [DB_INFO.ISC_INFO_READ_SEQ_COUNT]: 'seq',
+    [DB_INFO.ISC_INFO_READ_IDX_COUNT]: 'idx',
+    [DB_INFO.ISC_INFO_INSERT_COUNT]: 'ins',
+    [DB_INFO.ISC_INFO_UPDATE_COUNT]: 'upd',
+    [DB_INFO.ISC_INFO_DELETE_COUNT]: 'del',
+    [DB_INFO.ISC_INFO_BACKOUT_COUNT]: 'backout',
+    [DB_INFO.ISC_INFO_PURGE_COUNT]: 'purge',
+    [DB_INFO.ISC_INFO_EXPUNGE_COUNT]: 'expunge',
+  };
+
+  let pos = 0;
+  while (pos < buffer.length) {
+    const tag = buffer[pos++];
+    if (tag === DB_INFO.ISC_INFO_END || tag === DB_INFO.ISC_INFO_TRUNCATED) break;
+    if (tag === DB_INFO.ISC_INFO_ERROR) {
+      if (pos + 2 <= buffer.length) {
+        const errLen = buffer.readUInt16LE(pos);
+        pos += 2 + errLen;
+      } else {
+        break;
+      }
+      continue;
+    }
+    if (pos + 2 > buffer.length) break;
+    const len = buffer.readUInt16LE(pos);
+    pos += 2;
+    if (pos + len > buffer.length) break;
+
+    if (tag === DB_INFO.ISC_INFO_READS) snap.reads = readVaxUInt(buffer, pos, len);
+    else if (tag === DB_INFO.ISC_INFO_WRITES) snap.writes = readVaxUInt(buffer, pos, len);
+    else if (tag === DB_INFO.ISC_INFO_FETCHES) snap.fetches = readVaxUInt(buffer, pos, len);
+    else if (tag === DB_INFO.ISC_INFO_MARKS) snap.marks = readVaxUInt(buffer, pos, len);
+    else if (tag === DB_INFO.ISC_INFO_CURRENT_MEMORY) snap.currentMemory = readVaxUInt(buffer, pos, len);
+    else if (tag === DB_INFO.ISC_INFO_MAX_MEMORY) snap.maxMemory = readVaxUInt(buffer, pos, len);
+    else if (relFieldByTag[tag]) {
+      const fieldKey = relFieldByTag[tag];
+      let p = pos;
+      const end = pos + len;
+      while (p + 6 <= end) {
+        const relId = buffer.readUInt16LE(p);
+        const count = buffer.readUInt32LE(p + 2);
+        ensureRel(relId)[fieldKey] = count;
+        p += 6;
+      }
+    }
+    pos += len;
+  }
+  return snap;
+}
+
+function diffDatabasePerfSnapshots(before, after, relationNames = new Map()) {
+  if (!before || !after) return { perfStats: [], ioStats: undefined, unknownRelationIds: [] };
+
+  const ioStats = {
+    reads: Math.max(0, after.reads - before.reads),
+    writes: Math.max(0, after.writes - before.writes),
+    fetches: Math.max(0, after.fetches - before.fetches),
+    marks: Math.max(0, after.marks - before.marks),
+    currentMemory: after.currentMemory || 0,
+    maxMemory: after.maxMemory || 0,
+  };
+
+  const perfStats = [];
+  const unknownRelationIds = [];
+  const allRelIds = new Set([...before.tables.keys(), ...after.tables.keys()]);
+
+  for (const relId of allRelIds) {
+    const b = before.tables.get(relId) || { seq: 0, idx: 0, ins: 0, upd: 0, del: 0, backout: 0, purge: 0, expunge: 0 };
+    const a = after.tables.get(relId) || { seq: 0, idx: 0, ins: 0, upd: 0, del: 0, backout: 0, purge: 0, expunge: 0 };
+    const nonIndexedReads = Math.max(0, a.seq - b.seq);
+    const indexedReads = Math.max(0, a.idx - b.idx);
+    const inserts = Math.max(0, a.ins - b.ins);
+    const updates = Math.max(0, a.upd - b.upd);
+    const deletes = Math.max(0, a.del - b.del);
+    const backouts = Math.max(0, a.backout - b.backout);
+    const purges = Math.max(0, a.purge - b.purge);
+    const expunges = Math.max(0, a.expunge - b.expunge);
+
+    if (
+      indexedReads === 0 &&
+      nonIndexedReads === 0 &&
+      inserts === 0 &&
+      updates === 0 &&
+      deletes === 0 &&
+      backouts === 0 &&
+      purges === 0 &&
+      expunges === 0
+    ) {
+      continue;
+    }
+
+    const name = relationNames.get(relId);
+    if (!name) unknownRelationIds.push(relId);
+    perfStats.push({
+      tableName: name || `REL#${relId}`,
+      indexedReads,
+      nonIndexedReads,
+      inserts,
+      updates,
+      deletes,
+      backouts,
+      purges,
+      expunges,
+    });
+  }
+
+  perfStats.sort((x, y) => {
+    const xSys = /^(RDB\$|MON\$|SEC\$)/i.test(x.tableName) ? 1 : 0;
+    const ySys = /^(RDB\$|MON\$|SEC\$)/i.test(y.tableName) ? 1 : 0;
+    if (xSys !== ySys) return xSys - ySys;
+    const xTot = x.nonIndexedReads + x.indexedReads + x.inserts + x.updates + x.deletes;
+    const yTot = y.nonIndexedReads + y.indexedReads + y.inserts + y.updates + y.deletes;
+    if (yTot !== xTot) return yTot - xTot;
+    return x.tableName.localeCompare(y.tableName);
+  });
+
+  return { perfStats, ioStats, unknownRelationIds };
+}
+
+function parseExplainPlanBuffer(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) return '';
+  let pos = 0;
+  while (pos < buffer.length) {
+    const tag = buffer[pos++];
+    if (tag === DB_INFO.ISC_INFO_END || tag === DB_INFO.ISC_INFO_TRUNCATED) break;
+    if (pos + 2 > buffer.length) break;
+    const len = buffer.readUInt16LE(pos);
+    pos += 2;
+    if (pos + len > buffer.length) break;
+    if (tag === DB_INFO.ISC_INFO_SQL_EXPLAIN_PLAN) {
+      return buffer.slice(pos, pos + len).toString('utf8').trim();
+    }
+    pos += len;
+  }
+  return '';
+}
+
+function parseFirebirdPlan(rawPlanText, rawExplainedPlanText = '', perfStats = []) {
+  const planText = String(rawPlanText || '').trim();
+  const explainedPlanText = String(rawExplainedPlanText || '').trim();
+  if (!planText && !explainedPlanText) return undefined;
+
+  const naturalScans = [];
+  const naturalSeen = new Set();
+  const indexedScans = [];
+  const indexedSeen = new Set();
+
+  const IDENT = '(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)';
+  const TABLE_REF = `(${IDENT}(?:\\s+${IDENT})?)`;
+
+  // Match `TABLE [ALIAS] NATURAL`
+  const natRx = new RegExp(`(?:^|[(\\s,])${TABLE_REF}\\s+NATURAL\\b`, 'gi');
+  let m;
+  while ((m = natRx.exec(planText)) !== null) {
+    const tbl = m[1].replace(/\s+/g, ' ').trim();
+    const key = tbl.toUpperCase();
+    if (tbl && !/^(PLAN|JOIN|SORT|MERGE|HASH|INDEX|ORDER)$/i.test(key) && !naturalSeen.has(key)) {
+      naturalSeen.add(key);
+      naturalScans.push(tbl);
+    }
+  }
+
+  // Match `TABLE [ALIAS] ORDER IX_NAME [INDEX (IX1, IX2)]` and `TABLE [ALIAS] INDEX (IX1, IX2)`
+  const idxRx = new RegExp(
+    `(?:^|[(\\s,])${TABLE_REF}\\s+(?:ORDER\\s+(${IDENT})(?:\\s+INDEX\\s*\\(([^)]+)\\))?|INDEX\\s*\\(([^)]+)\\))`,
+    'gi'
+  );
+  while ((m = idxRx.exec(planText)) !== null) {
+    const tbl = m[1].replace(/\s+/g, ' ').trim();
+    const orderIdx = m[2] ? m[2].trim() : '';
+    const extraIdx = (m[3] || m[4] || '').replace(/\s+/g, ' ').trim();
+    const indexLabel = orderIdx && extraIdx
+      ? `ORDER ${orderIdx}, ${extraIdx}`
+      : orderIdx
+        ? `ORDER ${orderIdx}`
+        : extraIdx;
+    const key = `${tbl.toUpperCase()}|${indexLabel.toUpperCase()}`;
+    if (tbl && indexLabel && !indexedSeen.has(key)) {
+      indexedSeen.add(key);
+      indexedScans.push({ table: tbl, index: indexLabel });
+    }
+  }
+
+  const sortUsed = /\bSORT\s*\(/i.test(planText);
+  const hashUsed = /\bHASH\s*\(/i.test(planText);
+  const mergeUsed = /\bMERGE\s*\(/i.test(planText);
+
+  const totalNaturalReads = (perfStats || []).reduce((acc, s) => acc + (s.nonIndexedReads || 0), 0);
+  const totalIndexedReads = (perfStats || []).reduce((acc, s) => acc + (s.indexedReads || 0), 0);
+  const totalReads = totalNaturalReads + totalIndexedReads;
+  const estimatedCost =
+    totalReads > 0
+      ? totalReads
+      : Math.max(1, naturalScans.length * 100 + indexedScans.length * 10 + (sortUsed ? 25 : 0));
+
+  const hints = [];
+  if (naturalScans.length > 0) {
+    hints.push(
+      `Leitura sequencial (PLAN NATURAL) detectada em: ${naturalScans.join(', ')}. Avalie criar ou revisar índices nas colunas usadas no WHERE/JOIN.`
+    );
+  }
+  if (totalNaturalReads > 0) {
+    hints.push(
+      `Foram lidos ${totalNaturalReads.toLocaleString('pt-BR')} registro(s) sem índice (Non-Indexed Reads)${totalIndexedReads > 0 ? ` contra ${totalIndexedReads.toLocaleString('pt-BR')} indexado(s)` : ''}.`
+    );
+  }
+  if (sortUsed) {
+    hints.push(
+      'O otimizador aplicou PLAN SORT (ordenação em memória/disco para ORDER BY, GROUP BY ou DISTINCT). Um índice compatível com a ordenação pode eliminar o sort.'
+    );
+  }
+  if (hashUsed) {
+    hints.push('O Firebird utilizou HASH JOIN para combinar fluxos sem índice adequado em um dos lados da junção.');
+  }
+  if (mergeUsed) {
+    hints.push('O Firebird utilizou MERGE JOIN (ordenação prévia dos dois conjuntos antes da junção).');
+  }
+  if (naturalScans.length === 0 && indexedScans.length > 0) {
+    hints.push(
+      `Todas as ${indexedScans.length} tabela(s) acessadas utilizaram índice (sem PLAN NATURAL).`
+    );
+  }
+  if (hints.length === 0) {
+    hints.push('Plano gerado diretamente pelo otimizador do servidor Firebird.');
+  }
+
+  return {
+    planText: planText || explainedPlanText,
+    ...(explainedPlanText ? { explainedPlanText } : {}),
+    naturalScans,
+    indexedScans,
+    sortUsed,
+    estimatedCost,
+    hints,
+  };
+}
+
+function queryDatabaseInfo(wireConn, items, bufferSize = 65535) {
+  return new Promise((resolve) => {
+    if (!wireConn || wireConn._isClosed || typeof wireConn._queueEvent !== 'function') {
+      resolve(null);
+      return;
+    }
+    try {
+      wireConn._pending.push('databaseInfo');
+      const msg = wireConn._msg;
+      const blr = wireConn._blr;
+      msg.pos = 0;
+      blr.pos = 0;
+      blr.addBytes(items);
+      msg.addInt(DB_INFO.OP_INFO_DATABASE);
+      msg.addInt(wireConn.dbhandle || 0);
+      msg.addInt(0);
+      msg.addBlr(blr);
+      msg.addInt(bufferSize);
+      wireConn._queueEvent((err, ret) => {
+        if (err) resolve(null);
+        else resolve(ret && ret.buffer ? ret.buffer : null);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function readDatabasePerfSnapshot(connection) {
+  const wireConn = connection && connection.db && connection.db.connection;
+  if (!wireConn) return null;
+  const buf = await queryDatabaseInfo(wireConn, DB_PERF_INFO_ITEMS, 65535);
+  return buf ? parseDatabaseInfoBuffer(buf) : null;
+}
+
+async function ensureRelationNames(connection, forceRefresh = false) {
+  if (!connection) return;
+  if (!forceRefresh && connection.relationNames && connection.relationNames.size > 0) return;
+  try {
+    const rows = await connection.db.queryAsync(
+      'SELECT RDB$RELATION_ID AS REL_ID, TRIM(RDB$RELATION_NAME) AS REL_NAME FROM RDB$RELATIONS WHERE RDB$RELATION_ID IS NOT NULL'
+    );
+    const map = new Map();
+    for (const r of rows || []) {
+      const id = Number(r.REL_ID);
+      const name = cleanName(r.REL_NAME);
+      if (Number.isFinite(id) && name) map.set(id, name);
+    }
+    connection.relationNames = map;
+  } catch {
+    if (!connection.relationNames) connection.relationNames = new Map();
+  }
+}
+
+async function prepareStatementPlan(connection, tx, sql) {
+  const wireConn = connection && connection.db && connection.db.connection;
+  if (!wireConn || typeof wireConn.prepare !== 'function') {
+    return { planText: '', explainedPlanText: '', prepareMs: 0, fields: [] };
+  }
+
+  let tempTx = null;
+  let activeTx = tx;
+  if (!activeTx) {
+    const iso = Firebird.ISOLATION_READ_COMMITTED_READ_ONLY || Firebird.ISOLATION_READ_COMMITTED;
+    tempTx = await connection.db.transactionAsync(iso);
+    activeTx = tempTx;
+  }
+
+  try {
+    const prepStart = process.hrtime.bigint();
+    const statement = await new Promise((resolve, reject) => {
+      wireConn.prepare(activeTx, sql, true, (err, stmt) => {
+        if (err) reject(err);
+        else resolve(stmt);
+      });
+    });
+    const prepareMs = Math.max(0.01, Number((Number(process.hrtime.bigint() - prepStart) / 1_000_000).toFixed(2)));
+
+    try {
+      const planText = typeof statement.plan === 'string' ? statement.plan.trim() : '';
+      const fields = Array.isArray(statement.output)
+        ? statement.output.map((col) => {
+            const rawKey =
+              (Firebird.SQL_TYPES &&
+                Object.keys(Firebird.SQL_TYPES).find((k) => Firebird.SQL_TYPES[k] === col.type)) ||
+              '';
+            return {
+              alias: col.alias || col.field || '',
+              field: col.field || '',
+              typeName: rawKey.replace(/^SQL_(?:TYPE_)?/, ''),
+              length: col.nativeLength !== undefined ? col.nativeLength : col.length,
+            };
+          })
+        : [];
+
+      let explainedPlanText = '';
+      const protoVer = wireConn.accept && wireConn.accept.protocolVersion ? wireConn.accept.protocolVersion : 0;
+      if (protoVer >= 13 && typeof wireConn.statementInfo === 'function') {
+        explainedPlanText = await new Promise((resolve) => {
+          wireConn.statementInfo(
+            statement,
+            [DB_INFO.ISC_INFO_SQL_EXPLAIN_PLAN, DB_INFO.ISC_INFO_END],
+            (err, info) => {
+              if (err || !info || !info.buffer) resolve('');
+              else resolve(parseExplainPlanBuffer(info.buffer));
+            }
+          );
+        });
+      }
+
+      return { planText, explainedPlanText, prepareMs, fields };
+    } finally {
+      try {
+        statement.release();
+      } catch {
+        // ignore release error
+      }
+    }
+  } finally {
+    if (tempTx) {
+      try {
+        await tempTx.commitAsync();
+      } catch {
+        // ignore temp tx commit error
+      }
+    }
+  }
 }
 
 function isCommit(sql) {
@@ -773,6 +1236,29 @@ async function executeOne(connection, sql, autoCommit, options = {}) {
   const runner = tx || connection.db;
 
   const cleanSql = stripTrailingSemicolon(sql);
+  const prepareOnly = Boolean(options && options.prepareOnly);
+  const collectMetrics = Boolean(options && options.collectMetrics);
+
+  if (prepareOnly) {
+    const prep = await prepareStatementPlan(connection, tx, cleanSql);
+    const plan = parseFirebirdPlan(prep.planText, prep.explainedPlanText, []);
+    const durationMs = Math.max(0.01, Number((Number(process.hrtime.bigint() - startedAt) / 1_000_000).toFixed(2)));
+    return {
+      success: true,
+      statementType,
+      columns: describeColumns(prep.fields, []),
+      rows: [],
+      rowsAffected: 0,
+      message: plan
+        ? `Plano de execução analisado em ${prep.prepareMs} ms (instrução preparada sem execução).`
+        : 'Instrução preparada com sucesso (o Firebird não retornou plano de otimização para este comando).',
+      durationMs,
+      prepareMs: prep.prepareMs,
+      plan,
+      perfStats: [],
+    };
+  }
+
   const requestedLimit =
     options && options.selectLimit !== undefined ? options.selectLimit : DEFAULT_SELECT_LIMIT;
   const maxUiRows =
@@ -789,6 +1275,22 @@ async function executeOne(connection, sql, autoCommit, options = {}) {
   const limited = statementType === 'SELECT'
     ? applyDefaultSelectLimit(cleanSql, requestedLimit)
     : { sql: cleanSql, appliedLimit: null };
+
+  const shouldMeasure =
+    collectMetrics && ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'EXEC_PROC'].includes(statementType);
+
+  let prepInfo = null;
+  let beforeSnap = null;
+  if (shouldMeasure) {
+    await ensureRelationNames(connection);
+    try {
+      prepInfo = await prepareStatementPlan(connection, tx, limited.sql);
+    } catch {
+      // If auto-ROWS failed during prepare, retry preparing original cleanSql below if execution falls back
+      prepInfo = null;
+    }
+    beforeSnap = await readDatabasePerfSnapshot(connection);
+  }
 
   const runWithTimeout = async (statementSql) => {
     const controller = new AbortController();
@@ -824,19 +1326,50 @@ async function executeOne(connection, sql, autoCommit, options = {}) {
 
   let meta;
   let appliedLimit = limited.appliedLimit;
+  const execStartedAt = process.hrtime.bigint();
   try {
     meta = await runWithTimeout(limited.sql);
   } catch (err) {
     // If auto-appending ROWS caused a syntax error on an unusual query, retry original SQL once.
     if (appliedLimit && /token unknown|syntax|ROWS/i.test(String(err && err.message ? err.message : err))) {
       appliedLimit = null;
+      if (shouldMeasure) {
+        try {
+          prepInfo = await prepareStatementPlan(connection, tx, cleanSql);
+        } catch {
+          prepInfo = null;
+        }
+        beforeSnap = await readDatabasePerfSnapshot(connection);
+      }
       meta = await runWithTimeout(cleanSql);
     } else {
       throw err;
     }
   }
 
-  return buildQueryResult(statementType, meta, startedAt, appliedLimit, maxUiRows);
+  let perfStats = [];
+  let ioStats;
+  let plan;
+  if (shouldMeasure) {
+    const afterSnap = await readDatabasePerfSnapshot(connection);
+    let diff = diffDatabasePerfSnapshots(beforeSnap, afterSnap, connection.relationNames);
+    if (diff.unknownRelationIds.length > 0) {
+      await ensureRelationNames(connection, true);
+      diff = diffDatabasePerfSnapshots(beforeSnap, afterSnap, connection.relationNames);
+    }
+    perfStats = diff.perfStats;
+    ioStats = diff.ioStats;
+    if (prepInfo) {
+      plan = parseFirebirdPlan(prepInfo.planText, prepInfo.explainedPlanText, perfStats);
+    }
+  }
+
+  return buildQueryResult(statementType, meta, execStartedAt, appliedLimit, maxUiRows, {
+    prepareMs: prepInfo ? prepInfo.prepareMs : 0,
+    plan,
+    perfStats,
+    ioStats,
+  });
 }
 
 async function commitConnection(connection, retaining = false) {
@@ -880,6 +1413,7 @@ async function connect({ id, profile, credentials }) {
     txIsolation: 'READ COMMITTED',
     txWaitMode: 'WAIT',
     activeAbortController: null,
+    relationNames: new Map(),
     queue: Promise.resolve(),
   };
   connections.set(connection.id, connection);
@@ -930,7 +1464,18 @@ async function cancelQuery(id) {
   return { ok: true, cancelled };
 }
 
-async function query({ id, sql, autoCommit, selectLimit, maxRows, queryTimeoutMs, isolation, waitMode }) {
+async function query({
+  id,
+  sql,
+  autoCommit,
+  selectLimit,
+  maxRows,
+  queryTimeoutMs,
+  isolation,
+  waitMode,
+  prepareOnly,
+  collectMetrics,
+}) {
   const connection = requireConnection(id);
   return enqueue(connection, async () => {
     try {
@@ -940,6 +1485,8 @@ async function query({ id, sql, autoCommit, selectLimit, maxRows, queryTimeoutMs
         queryTimeoutMs,
         isolation,
         waitMode,
+        prepareOnly,
+        collectMetrics,
       });
     } catch (err) {
       const info = formatError(err);
@@ -1829,4 +2376,8 @@ module.exports = {
   parseBackupState,
   resolveTransactionIsolation,
   normalizeBlobPayload,
+  parseDatabaseInfoBuffer,
+  diffDatabasePerfSnapshots,
+  parseExplainPlanBuffer,
+  parseFirebirdPlan,
 };

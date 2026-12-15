@@ -108,6 +108,7 @@ interface DatabaseExplorerProps {
   width?: number;
   onExportConnections?: () => void;
   onImportConnections?: () => void;
+  onImportIbexpert?: () => void;
   savedQueriesCount?: number;
   historyCount?: number;
   activeSidebarView?: 'EXPLORER' | 'FAVORITES' | 'HISTORY';
@@ -207,6 +208,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
   width,
   onExportConnections,
   onImportConnections,
+  onImportIbexpert,
   savedQueriesCount = 0,
   historyCount = 0,
   activeSidebarView = 'EXPLORER',
@@ -1476,6 +1478,17 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
               className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded transition-colors"
             >
               <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          )}
+          {onImportIbexpert && (
+            <button
+              type="button"
+              onClick={onImportIbexpert}
+              aria-label="Importar bancos cadastrados no IBExpert"
+              title="Importar bancos cadastrados no IBExpert"
+              className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
             </button>
           )}
           <button

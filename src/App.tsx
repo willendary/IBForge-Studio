@@ -23,6 +23,7 @@ import {
   RotateCcw,
   Minimize2,
   Code2,
+  Database,
   HeartPulse,
 } from 'lucide-react';
 import {
@@ -160,6 +161,10 @@ import {
   parseConnectionsImportJson,
 } from './engine/connectionsTransfer';
 import {
+  getIbexpertBridge,
+  mergeIbexpertConnections,
+} from './engine/ibexpertImport';
+import {
   createSavedQuery,
   loadSavedQueries,
   persistSavedQueries,
@@ -177,6 +182,16 @@ import {
   WorkspaceLayoutPrefs,
 } from './engine/workspaceLayout';
 import { downloadTextFile } from './utils/exportUtils';
+import {
+  getTabDbId,
+  loadWorkspaceSessionStore,
+  mergeRestoredDatabaseTabs,
+  PersistedWorkspaceTab,
+  saveWorkspaceSessionStore,
+  serializeRuntimeTab,
+  updateSessionStoreFromWorkspace,
+  WorkspaceSessionStore,
+} from './engine/workspaceSession';
 
 type WorkspaceTab =
   | {
@@ -222,55 +237,123 @@ GROUP BY c.ID, c.NOME, c.CIDADE, c.UF
 ORDER BY TOTAL_COMPRAS DESC;`;
 
 const STORAGE_KEY = 'ibforge_studio_workspace_v1';
-const SQL_TABS_STORAGE_KEY = 'ibforge_open_sql_tabs_v1';
 
-interface SavedSqlTab {
-  id: string;
-  title: string;
-  dbId: string;
-  sql: string;
-  pinned?: boolean;
-  filePath?: string;
-  fileName?: string;
-  encoding?: SqlFileEncoding;
+function hydratePersistedTab(t: PersistedWorkspaceTab): WorkspaceTab {
+  switch (t.kind) {
+    case 'SQL':
+      return {
+        id: t.id,
+        kind: 'SQL',
+        title: t.title,
+        dbId: t.dbId,
+        sql: t.sql,
+        result: null,
+        pinned: Boolean(t.pinned),
+        filePath: t.filePath,
+        fileName: t.fileName,
+        encoding: t.encoding === 'WIN1252' ? 'WIN1252' : 'UTF-8',
+        savedSql: t.filePath || t.fileName ? t.sql : undefined,
+        dirty: false,
+      };
+    case 'TABLE':
+      return { id: t.id, kind: 'TABLE', title: t.title, dbId: t.dbId, tableName: t.tableName, pinned: Boolean(t.pinned) };
+    case 'OBJECT':
+      return {
+        id: t.id,
+        kind: 'OBJECT',
+        title: t.title,
+        dbId: t.dbId,
+        category: t.category,
+        objectName: t.objectName,
+        pinned: Boolean(t.pinned),
+      };
+    case 'SERVICES':
+      return {
+        id: t.id,
+        kind: 'SERVICES',
+        title: t.title,
+        dbId: t.dbId,
+        initialView: t.initialView as ServiceSubView,
+        pinned: Boolean(t.pinned),
+      };
+    case 'DBA_SUITE':
+      return {
+        id: t.id,
+        kind: 'DBA_SUITE',
+        title: t.title,
+        dbId: t.dbId,
+        initialSubTab: t.initialSubTab as DbaSubTab,
+        pinned: Boolean(t.pinned),
+      };
+    case 'DATA_ENG':
+      return {
+        id: t.id,
+        kind: 'DATA_ENG',
+        title: t.title,
+        dbId: t.dbId,
+        initialSubTab: t.initialSubTab as EngineeringSubTab,
+        pinned: Boolean(t.pinned),
+      };
+    case 'SCRIPT_EXEC':
+      return {
+        id: t.id,
+        kind: 'SCRIPT_EXEC',
+        title: t.title,
+        dbId: t.dbId,
+        initialScript: t.initialScript,
+        pinned: Boolean(t.pinned),
+      };
+    case 'COMPARER':
+      return {
+        id: t.id,
+        kind: 'COMPARER',
+        title: t.title,
+        initialMode: t.initialMode,
+        pinned: Boolean(t.pinned),
+      };
+    default:
+      return { ...(t as Exclude<WorkspaceTab, { kind: 'SQL' | 'TABLE' | 'OBJECT' | 'SERVICES' | 'DBA_SUITE' | 'DATA_ENG' | 'SCRIPT_EXEC' | 'COMPARER' }>) };
+  }
 }
 
-function loadSavedSqlTabs(fallbackDb: FirebirdDatabase): { tabs: WorkspaceTab[]; activeTabId: string } {
-  try {
-    const raw = localStorage.getItem(SQL_TABS_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed?.tabs) && parsed.tabs.length > 0) {
-        const restored: WorkspaceTab[] = parsed.tabs
-          .filter((t: unknown): t is SavedSqlTab =>
-            Boolean(t && typeof t === 'object' && typeof (t as SavedSqlTab).id === 'string' && typeof (t as SavedSqlTab).sql === 'string')
-          )
-          .slice(0, 20)
-          .map((t: SavedSqlTab) => ({
-            id: t.id,
-            kind: 'SQL' as const,
-            title: t.title || `SQL Editor (${fallbackDb.alias})`,
-            dbId: t.dbId || fallbackDb.id,
-            sql: t.sql,
-            result: null,
-            pinned: Boolean(t.pinned),
-            filePath: t.filePath,
-            fileName: t.fileName,
-            encoding: t.encoding === 'WIN1252' ? 'WIN1252' : 'UTF-8',
-            savedSql: t.filePath || t.fileName ? t.sql : undefined,
-            dirty: false,
-          }));
-        if (restored.length > 0) {
-          const validActive = restored.some((t) => t.id === parsed.activeTabId)
-            ? String(parsed.activeTabId)
-            : restored[0].id;
-          return { tabs: restored, activeTabId: validActive };
-        }
-      }
-    }
-  } catch {
-    // ignore corrupted tab storage
+function loadInitialWorkspaceBundle(
+  fallbackDb: FirebirdDatabase,
+  storedDbs: FirebirdDatabase[]
+): { tabs: WorkspaceTab[]; activeTabId: string; sessionStore: WorkspaceSessionStore } {
+  const sessionStore = loadWorkspaceSessionStore();
+  const connectedSet = new Set(sessionStore.lastConnectedDbIds);
+  const savedDbIds = new Set(
+    Object.entries(sessionStore.perDbSessions)
+      .filter(([, snap]) => snap.tabs.length > 0)
+      .map(([dbId]) => dbId)
+  );
+  const knownDbIds = new Set(storedDbs.filter((d) => !isPlaceholderDatabase(d)).map((d) => d.id));
+
+  // Keep standalone/unattached tabs (e.g. COMPARER or offline SQL drafts not belonging to a
+  // previously-connected DB session that will reopen automatically upon connect — IBExpert style).
+  const immediateTabs = sessionStore.openTabs
+    .filter((t) => {
+      if (t.kind === 'TABLE' || t.kind === 'OBJECT') return false;
+      const tDb = getTabDbId(t);
+      if (tDb && connectedSet.has(tDb) && knownDbIds.has(tDb)) return false;
+      return true;
+    })
+    .map(hydratePersistedTab);
+
+  if (immediateTabs.length > 0) {
+    const validActive = immediateTabs.some((t) => t.id === sessionStore.activeTabId)
+      ? sessionStore.activeTabId
+      : immediateTabs[0].id;
+    return { tabs: immediateTabs, activeTabId: validActive, sessionStore };
   }
+
+  // If there are saved per-database sessions ready to reopen on connect, start on the clean
+  // welcome screen so connecting restores them immediately without a stale starter SQL tab.
+  const hasRestorableDbSession = Array.from(savedDbIds).some((id) => knownDbIds.has(id));
+  if (hasRestorableDbSession) {
+    return { tabs: [], activeTabId: '', sessionStore };
+  }
+
   return {
     tabs: [
       {
@@ -283,6 +366,7 @@ function loadSavedSqlTabs(fallbackDb: FirebirdDatabase): { tabs: WorkspaceTab[];
       },
     ],
     activeTabId: 'tab-sql-1',
+    sessionStore,
   };
 }
 
@@ -327,10 +411,14 @@ export default function App() {
   const [activeDbId, setActiveDbId] = useState<string>(() => databases[0]?.id || '');
 
   const [initialTabBundle] = useState(() =>
-    loadSavedSqlTabs(databases[0] || createEmptyDatabaseProfile())
+    loadInitialWorkspaceBundle(databases[0] || createEmptyDatabaseProfile(), databases)
   );
   const [tabs, setTabs] = useState<WorkspaceTab[]>(initialTabBundle.tabs);
   const [activeTabId, setActiveTabId] = useState<string>(initialTabBundle.activeTabId);
+  const [sessionStore, setSessionStore] = useState<WorkspaceSessionStore>(initialTabBundle.sessionStore);
+  const sessionStoreRef = useRef<WorkspaceSessionStore>(initialTabBundle.sessionStore);
+  const tabsRef = useRef<WorkspaceTab[]>(initialTabBundle.tabs);
+  const activeTabIdRef = useRef<string>(initialTabBundle.activeTabId);
 
   const [sqlHistory, setSqlHistory] = useState<SqlHistoryItem[]>(() => {
     try {
@@ -412,6 +500,9 @@ export default function App() {
   startupPrefsRef.current = startupPrefs;
   const databasesRef = useRef(databases);
   databasesRef.current = databases;
+  const databaseFoldersRef = useRef(databaseFolders);
+  databaseFoldersRef.current = databaseFolders;
+  const ibexpertAutoImportAttemptedRef = useRef(false);
   const txMapRef = useRef(txMap);
   txMapRef.current = txMap;
   const sessionHealthRef = useRef(sessionHealthMap);
@@ -515,33 +606,57 @@ export default function App() {
     };
   }, [tabContextMenu]);
 
-  // Persist open SQL tabs automatically so user work survives restarts
+  useEffect(() => {
+    tabsRef.current = tabs;
+  }, [tabs]);
+
+  useEffect(() => {
+    activeTabIdRef.current = activeTabId;
+  }, [activeTabId]);
+
+  useEffect(() => {
+    sessionStoreRef.current = sessionStore;
+  }, [sessionStore]);
+
+  const flushSessionStoreNow = useCallback(() => {
+    const serializedTabs = tabsRef.current
+      .map((t) => serializeRuntimeTab(t))
+      .filter((t): t is PersistedWorkspaceTab => t !== null);
+    const connectedIds = databasesRef.current
+      .filter((d) => d.connected && !isPlaceholderDatabase(d))
+      .map((d) => d.id);
+    const nextStore = updateSessionStoreFromWorkspace(
+      sessionStoreRef.current,
+      serializedTabs,
+      activeTabIdRef.current,
+      connectedIds
+    );
+    sessionStoreRef.current = nextStore;
+    saveWorkspaceSessionStore(nextStore);
+    return nextStore;
+  }, []);
+
+  // Persist ALL open workspace tabs + per-database desktop sessions (IBExpert-style)
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      try {
-        const sqlTabs: SavedSqlTab[] = tabs
-          .filter((t): t is Extract<WorkspaceTab, { kind: 'SQL' }> => t.kind === 'SQL')
-          .slice(0, 20)
-          .map((t) => ({
-            id: t.id,
-            title: t.title,
-            dbId: t.dbId,
-            sql: t.sql,
-            pinned: t.pinned,
-            filePath: t.filePath,
-            fileName: t.fileName,
-            encoding: t.encoding,
-          }));
-        localStorage.setItem(
-          SQL_TABS_STORAGE_KEY,
-          JSON.stringify({ tabs: sqlTabs, activeTabId })
-        );
-      } catch {
-        // ignore storage quota errors
-      }
-    }, 300);
+      const nextStore = flushSessionStoreNow();
+      setSessionStore(nextStore);
+    }, 250);
     return () => window.clearTimeout(timer);
-  }, [tabs, activeTabId]);
+  }, [tabs, activeTabId, databases, flushSessionStoreNow]);
+
+  // Synchronous flush on window close so no open tab or unsaved SQL edit is ever lost
+  useEffect(() => {
+    const onUnload = () => {
+      flushSessionStoreNow();
+    };
+    window.addEventListener('beforeunload', onUnload);
+    window.addEventListener('pagehide', onUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onUnload);
+      window.removeEventListener('pagehide', onUnload);
+    };
+  }, [flushSessionStoreNow]);
 
   // Sync theme class on <html> and persist preference across restarts
   useEffect(() => {
@@ -831,6 +946,75 @@ export default function App() {
         setWorkspaceHydrated(true);
       });
   }, []);
+
+  // Importação automática das conexões cadastradas no IBExpert (uma única vez, no primeiro uso)
+  useEffect(() => {
+    if (!workspaceHydrated || ibexpertAutoImportAttemptedRef.current) return;
+    ibexpertAutoImportAttemptedRef.current = true;
+    const bridge = getIbexpertBridge();
+    if (!bridge) return;
+
+    void (async () => {
+      try {
+        const state = await bridge.getAutoImportState();
+        if (state?.ok && state.done) return;
+
+        const markDone = (sourcePath?: string, importedCount = 0) =>
+          bridge
+            .setAutoImportState({ done: true, sourcePath: sourcePath || '', importedCount })
+            .catch(() => undefined);
+
+        const currentDbs = databasesRef.current;
+        const hasRealConnection = currentDbs.some((db) => !isPlaceholderDatabase(db));
+        if (hasRealConnection) {
+          await markDone();
+          return;
+        }
+
+        const scan = await bridge.scan();
+        if (!scan?.ok) return;
+        if (
+          !scan.supported &&
+          typeof scan.reason === 'string' &&
+          scan.reason.startsWith('Não foi possível ler')
+        ) {
+          // Arquivo bloqueado/corrompido: tenta de novo no próximo início
+          return;
+        }
+        if (!scan.available || !scan.supported || !scan.databases || scan.databases.length === 0) {
+          await markDone(scan.configPath || '');
+          return;
+        }
+
+        const outcome = mergeIbexpertConnections(
+          currentDbs,
+          databaseFoldersRef.current,
+          scan.databases
+        );
+        if (outcome.addedDbs === 0) {
+          await markDone(scan.configPath || '');
+          return;
+        }
+
+        setDatabaseFolders(outcome.folders);
+        setDatabases(outcome.databases);
+        const firstReal = outcome.databases.find((db) => !isPlaceholderDatabase(db));
+        if (firstReal) setActiveDbId(firstReal.id);
+
+        if (outcome.credentialItems.length > 0) {
+          await bridge.saveCredentials(outcome.credentialItems);
+        }
+        await markDone(scan.configPath || '', outcome.addedDbs);
+        setUpdateBannerMsg(
+          `Importação automática do IBExpert: ${outcome.addedDbs} conexão(ões) adicionada(s)${
+            outcome.skippedDbs > 0 ? ` (${outcome.skippedDbs} duplicada(s) ignorada(s))` : ''
+          }.`
+        );
+      } catch {
+        // Falha ao ler o IBExpert nunca deve impedir a inicialização do IBForge
+      }
+    })();
+  }, [workspaceHydrated]);
 
   // Persist changes to localStorage and local backend (lean payload without transient schema cache)
   useEffect(() => {
@@ -1546,6 +1730,32 @@ export default function App() {
             ? prev
             : { ...prev, lastConnectedDbId: profile.id }
         );
+
+        // IBExpert-style session restore: reopen all saved tabs for this database
+        const savedSnapshot = sessionStoreRef.current.perDbSessions[profile.id];
+        if (savedSnapshot && savedSnapshot.tabs.length > 0) {
+          const currentPersisted = tabsRef.current
+            .map((t) => serializeRuntimeTab(t))
+            .filter((t): t is PersistedWorkspaceTab => t !== null);
+          const mergedRestore = mergeRestoredDatabaseTabs(
+            currentPersisted,
+            activeTabIdRef.current,
+            merged,
+            savedSnapshot,
+            INITIAL_SQL
+          );
+          if (mergedRestore.restoredCount > 0) {
+            const existingById = new Map(tabsRef.current.map((t) => [t.id, t]));
+            const hydratedTabs = mergedRestore.tabs.map((pt) => existingById.get(pt.id) || hydratePersistedTab(pt));
+            tabsRef.current = hydratedTabs;
+            activeTabIdRef.current = mergedRestore.activeTabId;
+            setTabs(hydratedTabs);
+            setActiveTabId(mergedRestore.activeTabId);
+            setUpdateBannerMsg(
+              `Sessão de "${merged.alias}" restaurada (${mergedRestore.restoredCount} aba(s) reaberta(s)).`
+            );
+          }
+        }
         return true;
       } finally {
         setConnectingDbId(null);
@@ -1713,11 +1923,25 @@ export default function App() {
     if (!db) return;
     if (connectingDbId === dbId) return;
     if (db.connected) {
+      // Save this database's open tabs into its per-DB session BEFORE disconnecting (IBExpert-style)
+      const savedStore = flushSessionStoreNow();
+      setSessionStore(savedStore);
+
       await desktopDisconnect(dbId);
       clearSessionHealth(dbId);
       setDatabases((prev) =>
         prev.map((item) => (item.id === dbId ? { ...item, connected: false } : item))
       );
+
+      // Close tabs belonging to the disconnected database; they will reopen automatically on next connect
+      const remaining = tabsRef.current.filter((t) => getTabDbId(t) !== dbId);
+      const nextActive = remaining.some((t) => t.id === activeTabIdRef.current)
+        ? activeTabIdRef.current
+        : remaining[0]?.id || '';
+      tabsRef.current = remaining;
+      activeTabIdRef.current = nextActive;
+      setTabs(remaining);
+      setActiveTabId(nextActive);
       return;
     }
     if (!getDesktopFirebird()) {
@@ -2007,6 +2231,8 @@ export default function App() {
               sessionId: tabId,
               isolation: tx.isolation,
               waitMode: tx.waitMode,
+              prepareOnly,
+              collectMetrics: true,
             })
           : emptyQueryResult(
               'Conexão não está aberta. Use o botão Conectar no Database Explorer antes de executar comandos.'
@@ -2422,6 +2648,75 @@ export default function App() {
     },
     [databases, databaseFolders, activeDb]
   );
+
+  const handleImportFromIbexpert = useCallback(async () => {
+    const bridge = getIbexpertBridge();
+    if (!bridge) {
+      setUpdateBannerMsg(
+        'A importação do IBExpert está disponível apenas no aplicativo desktop (.exe).'
+      );
+      return;
+    }
+    try {
+      const scan = await bridge.scan();
+      if (!scan?.ok) {
+        setUpdateBannerMsg(scan?.error || 'Não foi possível ler a configuração do IBExpert.');
+        return;
+      }
+      if (!scan.available) {
+        setUpdateBannerMsg(scan.reason || 'IBExpert não encontrado nesta estação.');
+        return;
+      }
+      if (!scan.supported) {
+        setUpdateBannerMsg(scan.reason || 'Configuração do IBExpert não suportada.');
+        return;
+      }
+      if (!scan.databases || scan.databases.length === 0) {
+        setUpdateBannerMsg('Nenhum banco cadastrado encontrado no IBExpert.');
+        return;
+      }
+
+      const currentDbs = databasesRef.current;
+      const outcome = mergeIbexpertConnections(
+        currentDbs,
+        databaseFoldersRef.current,
+        scan.databases
+      );
+      if (outcome.addedDbs === 0) {
+        setUpdateBannerMsg(
+          `IBExpert: nenhuma conexão nova (${outcome.skippedDbs} já cadastrada(s) ou duplicada(s)).`
+        );
+        return;
+      }
+
+      setDatabaseFolders(outcome.folders);
+      setDatabases(outcome.databases);
+      setActiveDbId((current) => {
+        const currentDb = currentDbs.find((db) => db.id === current);
+        if (current && currentDb && !isPlaceholderDatabase(currentDb)) return current;
+        return outcome.databases.find((db) => !isPlaceholderDatabase(db))?.id || current;
+      });
+
+      let credentialNote = '';
+      if (outcome.credentialItems.length > 0) {
+        const credResult = await bridge.saveCredentials(outcome.credentialItems);
+        if (credResult?.ok && credResult.saved) {
+          credentialNote = ' (senhas salvas com criptografia)';
+        } else if (credResult?.failed) {
+          credentialNote = ' (senhas não puderam ser salvas)';
+        }
+      }
+      setUpdateBannerMsg(
+        `Importação do IBExpert: ${outcome.addedDbs} conexão(ões) adicionada(s)${
+          outcome.skippedDbs > 0 ? `, ${outcome.skippedDbs} ignorada(s)` : ''
+        }${credentialNote}.`
+      );
+    } catch (err) {
+      setUpdateBannerMsg(
+        `Erro ao importar do IBExpert: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }, []);
 
   // Saved Queries (#54)
   const handleSaveFavoriteQuery = useCallback((title: string, folder: string, sql: string) => {
@@ -3178,6 +3473,11 @@ export default function App() {
               width={layoutPrefs.explorerWidth}
               onExportConnections={handleExportConnections}
               onImportConnections={() => importConnInputRef.current?.click()}
+              onImportIbexpert={
+                typeof window !== 'undefined' && window.ibforgeDesktop?.ibexpert
+                  ? () => void handleImportFromIbexpert()
+                  : undefined
+              }
               savedQueriesCount={savedQueries.length}
               historyCount={sqlHistory.length}
               activeSidebarView={sidebarView}
@@ -3368,6 +3668,43 @@ export default function App() {
                   </p>
                 </div>
 
+                {(() => {
+                  const restorableDbs = databases.filter(
+                    (d) =>
+                      !isPlaceholderDatabase(d) &&
+                      !d.connected &&
+                      (sessionStore.perDbSessions[d.id]?.tabs.length ?? 0) > 0
+                  );
+                  if (restorableDbs.length === 0) return null;
+                  return (
+                    <div className="max-w-2xl w-full p-3 rounded-lg border border-blue-200 dark:border-blue-900/70 bg-blue-50/70 dark:bg-blue-950/30 text-left space-y-2">
+                      <div className="text-[11px] font-semibold text-blue-900 dark:text-blue-200 flex items-center gap-1.5">
+                        <Database className="w-3.5 h-3.5" />
+                        Sessões salvas — conecte para reabrir todas as abas exatamente como estavam:
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {restorableDbs.map((d) => {
+                          const count = sessionStore.perDbSessions[d.id]?.tabs.length ?? 0;
+                          return (
+                            <button
+                              key={d.id}
+                              type="button"
+                              disabled={connectingDbId === d.id}
+                              onClick={() => void handleToggleConnect(d.id)}
+                              className="px-3 py-1.5 text-xs font-medium rounded-md bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 hover:border-blue-500 text-slate-800 dark:text-slate-100 inline-flex items-center gap-2 transition-colors disabled:opacity-50"
+                            >
+                              <span className="font-semibold text-blue-700 dark:text-blue-400">{d.alias}</span>
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {count} aba{count > 1 ? 's' : ''} salva{count > 1 ? 's' : ''}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 max-w-3xl w-full text-left">
                   {[
                     {
@@ -3488,6 +3825,7 @@ export default function App() {
                               sessionId: activeTab.id,
                               isolation: tabTx.isolation,
                               waitMode: tabTx.waitMode,
+                              collectMetrics: true,
                             })
                           : emptyQueryResult(
                               'Conexão não está aberta. Conecte-se ao banco antes de executar.'
@@ -3576,7 +3914,26 @@ export default function App() {
               (() => {
                 const tabDb = databases.find((d) => d.id === activeTab.dbId) || activeDb;
                 const tbl = tabDb.tables.find((t) => t.name === activeTab.tableName);
-                if (!tbl) return <div className="p-6 text-xs text-slate-500">Tabela removida.</div>;
+                if (!tbl) {
+                  return (
+                    <div className="p-6 text-xs text-slate-500 space-y-2">
+                      <div>
+                        {!tabDb.connected
+                          ? `Conecte-se ao banco "${tabDb.alias}" para carregar a tabela ${activeTab.tableName}.`
+                          : `Tabela ${activeTab.tableName} não encontrada em "${tabDb.alias}".`}
+                      </div>
+                      {!tabDb.connected && (
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleConnect(tabDb.id)}
+                          className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded"
+                        >
+                          Conectar a {tabDb.alias}
+                        </button>
+                      )}
+                    </div>
+                  );
+                }
                 return (
                   <TableEditorTab
                     db={tabDb}

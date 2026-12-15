@@ -308,3 +308,99 @@ test('normalizeBlobPayload classifies NULL, text, and binary PNG buffers', () =>
   assert.equal(pngBlob.byteLength, 10);
   assert.equal(pngBlob.base64, pngHeader.toString('base64'));
 });
+
+function buildInfoCluster(tag, payloadBuf) {
+  const hdr = Buffer.alloc(3);
+  hdr.writeUInt8(tag, 0);
+  hdr.writeUInt16LE(payloadBuf.length, 1);
+  return Buffer.concat([hdr, payloadBuf]);
+}
+
+function uint32Buf(v) {
+  const b = Buffer.alloc(4);
+  b.writeUInt32LE(v, 0);
+  return b;
+}
+
+function relCountsBuf(entries) {
+  const b = Buffer.alloc(entries.length * 6);
+  entries.forEach(([relId, count], i) => {
+    b.writeUInt16LE(relId, i * 6);
+    b.writeUInt32LE(count, i * 6 + 2);
+  });
+  return b;
+}
+
+test('parseDatabaseInfoBuffer & diffDatabasePerfSnapshots compute exact IBExpert per-table and I/O deltas', () => {
+  const beforeBuf = Buffer.concat([
+    buildInfoCluster(5, uint32Buf(100)), // reads
+    buildInfoCluster(6, uint32Buf(10)),  // writes
+    buildInfoCluster(7, uint32Buf(500)), // fetches
+    buildInfoCluster(8, uint32Buf(20)),  // marks
+    buildInfoCluster(17, uint32Buf(4 * 1024 * 1024)), // current_memory
+    buildInfoCluster(23, relCountsBuf([[128, 50], [129, 10]])), // seq reads
+    buildInfoCluster(24, relCountsBuf([[128, 200], [129, 40]])), // idx reads
+    buildInfoCluster(25, relCountsBuf([[128, 2]])), // inserts
+    Buffer.from([1]), // isc_info_end
+  ]);
+
+  const afterBuf = Buffer.concat([
+    buildInfoCluster(5, uint32Buf(112)), // +12 reads
+    buildInfoCluster(6, uint32Buf(13)),  // +3 writes
+    buildInfoCluster(7, uint32Buf(920)), // +420 fetches
+    buildInfoCluster(8, uint32Buf(25)),  // +5 marks
+    buildInfoCluster(17, uint32Buf(6 * 1024 * 1024)),
+    buildInfoCluster(23, relCountsBuf([[128, 50], [129, 160]])), // rel 129 +150 non-indexed
+    buildInfoCluster(24, relCountsBuf([[128, 235], [129, 40]])), // rel 128 +35 indexed
+    buildInfoCluster(25, relCountsBuf([[128, 3]])), // rel 128 +1 insert
+    Buffer.from([1]),
+  ]);
+
+  const before = engine.parseDatabaseInfoBuffer(beforeBuf);
+  const after = engine.parseDatabaseInfoBuffer(afterBuf);
+  const relNames = new Map([
+    [128, 'RECIBOS'],
+    [129, 'CLIENTES'],
+  ]);
+
+  const diff = engine.diffDatabasePerfSnapshots(before, after, relNames);
+  assert.equal(diff.ioStats.reads, 12);
+  assert.equal(diff.ioStats.writes, 3);
+  assert.equal(diff.ioStats.fetches, 420);
+  assert.equal(diff.ioStats.marks, 5);
+  assert.equal(diff.ioStats.currentMemory, 6 * 1024 * 1024);
+
+  assert.equal(diff.perfStats.length, 2);
+  // Sorted by highest activity first: CLIENTES (150) then RECIBOS (36)
+  assert.equal(diff.perfStats[0].tableName, 'CLIENTES');
+  assert.equal(diff.perfStats[0].nonIndexedReads, 150);
+  assert.equal(diff.perfStats[0].indexedReads, 0);
+  assert.equal(diff.perfStats[1].tableName, 'RECIBOS');
+  assert.equal(diff.perfStats[1].indexedReads, 35);
+  assert.equal(diff.perfStats[1].inserts, 1);
+});
+
+test('parseExplainPlanBuffer & parseFirebirdPlan extract NATURAL/INDEX/ORDER/SORT and FB3+ explain plans', () => {
+  const explainStr = 'Select Expression\n    -> Sort (record length: 44)\n        -> Table "CLIENTES" Full Scan';
+  const explainBuf = Buffer.concat([
+    buildInfoCluster(26, Buffer.from(explainStr, 'utf8')),
+    Buffer.from([1]),
+  ]);
+  assert.equal(engine.parseExplainPlanBuffer(explainBuf), explainStr);
+
+  const plan = engine.parseFirebirdPlan(
+    '\nPLAN SORT (JOIN (CLIENTES C NATURAL, PEDIDOS P ORDER IX_PED_DATA INDEX (FK_PED_CLI)))',
+    explainStr,
+    [{ tableName: 'CLIENTES', indexedReads: 0, nonIndexedReads: 250, inserts: 0, updates: 0, deletes: 0 }]
+  );
+  assert.ok(plan);
+  assert.deepEqual(plan.naturalScans, ['CLIENTES C']);
+  assert.equal(plan.indexedScans.length, 1);
+  assert.equal(plan.indexedScans[0].table, 'PEDIDOS P');
+  assert.match(plan.indexedScans[0].index, /ORDER IX_PED_DATA.*FK_PED_CLI/);
+  assert.equal(plan.sortUsed, true);
+  assert.equal(plan.estimatedCost, 250);
+  assert.equal(plan.explainedPlanText, explainStr);
+  assert.ok(plan.hints.some((h) => /PLAN NATURAL/i.test(h)));
+  assert.ok(plan.hints.some((h) => /PLAN SORT/i.test(h)));
+});

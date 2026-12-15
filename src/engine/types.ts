@@ -259,12 +259,26 @@ export interface TablePerfStat {
   inserts: number;
   updates: number;
   deletes: number;
+  backouts?: number;
+  purges?: number;
+  expunges?: number;
+}
+
+export interface QueryIoStats {
+  reads: number;
+  writes: number;
+  fetches: number;
+  marks: number;
+  currentMemory?: number;
+  maxMemory?: number;
 }
 
 export interface ExecutionPlan {
   planText: string;
+  explainedPlanText?: string;
   naturalScans: string[];
   indexedScans: { table: string; index: string }[];
+  sortUsed?: boolean;
   estimatedCost: number;
   hints: string[];
 }
@@ -283,6 +297,7 @@ export interface QueryResult {
   prepareMs: number;
   plan?: ExecutionPlan;
   perfStats: TablePerfStat[];
+  ioStats?: QueryIoStats;
   mutatedDatabase?: FirebirdDatabase;
 }
 

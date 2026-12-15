@@ -34,6 +34,8 @@ export interface DesktopQueryOptions {
   sessionId?: string;
   isolation?: string;
   waitMode?: 'WAIT' | 'NO WAIT';
+  prepareOnly?: boolean;
+  collectMetrics?: boolean;
 }
 
 export interface DesktopQueryResponse extends Partial<QueryResult> {

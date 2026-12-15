@@ -79,6 +79,14 @@ contextBridge.exposeInMainWorld('ibforgeDesktop', {
     get: (dbId) => ipcRenderer.invoke('ibforge:cred-get', dbId),
     remove: (dbId) => ipcRenderer.invoke('ibforge:cred-delete', dbId),
   },
+  ibexpert: {
+    scan: () => ipcRenderer.invoke('ibforge:ibexpert-scan'),
+    saveCredentials: (items) =>
+      ipcRenderer.invoke('ibforge:ibexpert-save-credentials', { items }),
+    getAutoImportState: () => ipcRenderer.invoke('ibforge:ibexpert-get-auto-import-state'),
+    setAutoImportState: (payload) =>
+      ipcRenderer.invoke('ibforge:ibexpert-set-auto-import-state', payload),
+  },
   logs: {
     getRecent: (limit) => ipcRenderer.invoke('ibforge:logs-get', limit),
     openDirectory: () => ipcRenderer.invoke('ibforge:logs-open-dir'),

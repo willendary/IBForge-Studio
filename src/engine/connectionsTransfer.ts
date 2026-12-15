@@ -194,6 +194,7 @@ function dbSignature(db: FirebirdDatabase): string {
 export interface MergeConnectionsOutcome {
   databases: FirebirdDatabase[];
   folders: DatabaseFolder[];
+  addedDatabases: FirebirdDatabase[];
   addedDbs: number;
   skippedDbs: number;
   addedFolders: number;
@@ -254,6 +255,7 @@ export function mergeImportedConnections(
   const existingSigs = new Set(realExisting.filter((d) => d.filePath).map(dbSignature));
 
   const mergedDbs = [...realExisting];
+  const addedDatabases: FirebirdDatabase[] = [];
   let addedDbs = 0;
   let skippedDbs = 0;
 
@@ -273,18 +275,21 @@ export function mergeImportedConnections(
     existingAliases.add(aliasKey);
     if (sig) existingSigs.add(sig);
 
-    mergedDbs.push({
+    const addedDb: FirebirdDatabase = {
       ...imp,
       id: nextId,
       folderId: imp.folderId ? folderIdMap.get(imp.folderId) : undefined,
       connected: false,
-    });
+    };
+    mergedDbs.push(addedDb);
+    addedDatabases.push(addedDb);
     addedDbs++;
   }
 
   return {
     databases: mergedDbs.length > 0 ? mergedDbs : [createEmptyDatabaseProfile()],
     folders: normalizeStoredFolders(mergedFolders),
+    addedDatabases,
     addedDbs,
     skippedDbs,
     addedFolders,

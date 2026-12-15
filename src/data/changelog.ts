@@ -17,6 +17,38 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.16.0',
+    date: '2026-12-15',
+    headline:
+      'Plano de Execução real (PLAN + EXPLAIN FB 3+), Análise de Performance real por tabela e I/O, restauração completa de abas por banco ao conectar e importação automática das conexões do IBExpert',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Plano de Execução real do otimizador Firebird e Prepare sem execução',
+        description:
+          'Captura do PLAN real via isc_info_sql_get_plan, tempo real de Prepare (ms) e Plano Detalhado (EXPLAIN) no Firebird 3/4/5, com detecção de NATURAL/INDEX/ORDER/PLAN SORT, botão Copiar PLAN, otimização com IA (Opt-In) e botão Analisar Plano que apenas prepara a instrução sem executá-la.',
+      },
+      {
+        kind: 'feature',
+        title: 'Performance real por tabela e estatísticas de I/O (op_info_database)',
+        description:
+          'Medição exata antes/depois de cada consulta para Indexed Reads, Non-Indexed Reads (NATURAL), Inserts, Updates e Deletes por tabela, além de Fetches (Cache), Disk Reads, Disk Writes, Buffer Marks, Cache Hit % e Memória da Sessão — com destaque para leituras sem índice e linha de Total.',
+      },
+      {
+        kind: 'feature',
+        title: 'Importação automática das conexões cadastradas no IBExpert',
+        description:
+          'No primeiro uso em estações com IBExpert, o IBForge lê IBExpert.stg e cadastra automaticamente os bancos na pasta "IBExpert" — alias, servidor/porta, caminho, usuário, role, charset e senha (salva criptografada via DPAPI) — com deduplicação de conexões existentes. Também há um botão para reimportar do IBExpert a qualquer momento e um aviso claro quando a estação usa User Database (ibexpert.udb), ainda não suportado.',
+      },
+      {
+        kind: 'feature',
+        title: 'Sessão de abas salva por banco e restaurada ao conectar (estilo IBExpert)',
+        description:
+          'Todas as abas abertas (Editores SQL, Tabelas, Procedures, Views, Triggers, Domínios, Script Executive, Query Builder, Diagrama ER, DBA Suite e Serviços) são salvas continuamente e ao fechar/desconectar; ao reconectar o banco, todas reabrem na mesma ordem e aba ativa, validando metadados e preservando sessões de outros bancos.',
+      },
+    ],
+  },
+  {
     version: '1.15.0',
     date: '2026-12-15',
     headline:
