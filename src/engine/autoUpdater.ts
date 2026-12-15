@@ -1,6 +1,6 @@
 import type { DesktopFirebirdBridge } from './desktopFirebird';
 
-export const APP_VERSION = '1.14.0';
+export const APP_VERSION = '1.15.0';
 export const DEFAULT_GITHUB_REPO = 'willendary/IBForge-Studio';
 export const UPDATER_CONFIG_KEY = 'ibforge_updater_config_v1';
 
@@ -201,7 +201,7 @@ export interface DesktopLogsBridge {
 
 export interface DesktopAiConfig {
   enabled: boolean;
-  provider: 'ollama' | 'openai-compatible';
+  provider: 'ollama' | 'openai-compatible' | 'opencode';
   endpoint: string;
   model: string;
   sendSchemaContext: boolean;
@@ -221,6 +221,17 @@ export interface DesktopAiBridge {
     firebirdVersion?: string;
     schemaSummary?: string;
   }) => Promise<{ ok: boolean; answer?: string; model?: string; error?: string }>;
+  listModels?: (draft?: {
+    provider?: DesktopAiConfig['provider'];
+    endpoint?: string;
+    apiKey?: string;
+  }) => Promise<{ ok: boolean; models?: DesktopAiModel[]; error?: string }>;
+}
+
+export interface DesktopAiModel {
+  id: string;
+  name?: string;
+  free?: boolean;
 }
 
 declare global {

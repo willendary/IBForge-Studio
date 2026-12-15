@@ -17,6 +17,38 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.15.0',
+    date: '2026-12-15',
+    headline:
+      'Assistente IA com OpenCode Zen, tratamento completo de DATE/TIME/TIMESTAMP padrão IBExpert e correção definitiva do Depurador PSQL',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Suporte nativo ao OpenCode Zen no Assistente IA (Opt-In)',
+        description:
+          'Novo provedor OpenCode Zen (opencode.ai/zen) com chave API criptografada, listagem de modelos disponíveis direto no modal (/models), normalização automática de endpoints OpenAI-compatíveis e mensagens detalhadas de erro HTTP.',
+      },
+      {
+        kind: 'fix',
+        title: 'Datas, horas e timestamps 100% compatíveis com Firebird e IBExpert',
+        description:
+          'Decodificação nativa via typeCast do node-firebird sem deslocamento UTC (+3h / T03:00:00.000Z), exibição em DD/MM/AAAA (e DD/MM/AAAA HH:MM:SS) nos grids, procedures e debugger, entrada aceitando DD/MM/AAAA, DD.MM.AAAA, AAAA-MM-DD, TODAY/YESTERDAY/TOMORROW/NOW com validação real de calendário e envio sempre inequívoco (DATE / TIME / TIMESTAMP) para o Firebird.',
+      },
+      {
+        kind: 'fix',
+        title: 'Correção do deslocamento de variáveis no Depurador PSQL',
+        description:
+          'Leitura posicional das colunas da XSQLDA (asObject: false) e correção do rewriter de aliases em SELECT ... INTO com multiplicação (*), COUNT(*), literais (0/NULL) e aliases implícitos sem AS, impedindo que variáveis recebam valores de outras colunas; SELECT ... INTO sem linhas agora preserva os valores anteriores como no Firebird.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Parâmetros estilo IBExpert no Editor SQL e Procedures + Auto-Update silencioso',
+        description:
+          'Seletor de tipo (Auto, DATE, TIMESTAMP, TIME, Número, Texto, NULL) na barra de parâmetros :PARAM do Editor SQL, checkbox NULL e validação prévia nos parâmetros IN de Procedures, filtros/FKs/BLOBs tipados e instalação silenciosa (/S) no atualizador automático NSIS.',
+      },
+    ],
+  },
+  {
     version: '1.14.0',
     date: '2026-12-14',
     headline:
