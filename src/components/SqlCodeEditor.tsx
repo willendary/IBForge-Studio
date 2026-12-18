@@ -22,6 +22,8 @@ import { EditorHistoryStack, getOrCreateDocumentHistory } from '../engine/editor
 import {
   computeLineStartOffsets,
   findAllTextMatches,
+  findSelectionOccurrences,
+  findSelectionOccurrencesByText,
   segmentLineTokensWithMatches,
 } from '../engine/findHighlight';
 import { getSqlSignatureHelp, SqlSignatureHelpResult } from '../engine/sqlSignatureHelp';
@@ -237,16 +239,28 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
   onNavigateToDefinition,
   onFormatShortcut,
 }) => {
+  const containerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const preRef = useRef<HTMLPreElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
+  const debugScrollRef = useRef<HTMLDivElement>(null);
   const activeLineRef = useRef<HTMLDivElement>(null);
+  const activeDebugFindRef = useRef<HTMLElement | null>(null);
   const charMeasureRef = useRef<HTMLSpanElement>(null);
   const acItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const findInputRef = useRef<HTMLInputElement>(null);
   const closeTipTimerRef = useRef<number | null>(null);
   const [hoverTip, setHoverTip] = useState<HoverTipState | null>(null);
   const [copiedTip, setCopiedTip] = useState(false);
+  const [selectionRange, setSelectionRange] = useState<{ start: number; end: number }>({
+    start: 0,
+    end: 0,
+  });
+  const [debugSelection, setDebugSelection] = useState<{
+    start: number;
+    end: number;
+    text: string;
+  } | null>(null);
 
   // Per-document Undo/Redo history (#23)
   const historyRef = useRef<EditorHistoryStack | null>(null);
@@ -328,11 +342,39 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
 
   const lineStartOffsets = useMemo(() => computeLineStartOffsets(value), [value]);
 
+  const isDebugView = Boolean(readOnly && (onToggleBreakpoint || activeLine !== undefined));
+
+  const occurrenceResult = useMemo(() => {
+    if (isDebugView) {
+      if (!debugSelection) return null;
+      if (debugSelection.start >= 0 && debugSelection.end > debugSelection.start) {
+        return findSelectionOccurrences(value, debugSelection.start, debugSelection.end, {
+          includeSelectedRange: false,
+        });
+      }
+      return findSelectionOccurrencesByText(value, debugSelection.text);
+    }
+    return findSelectionOccurrences(value, selectionRange.start, selectionRange.end, {
+      includeSelectedRange: false,
+    });
+  }, [isDebugView, debugSelection, value, selectionRange]);
+
+  const occurrenceMatches = occurrenceResult?.matches ?? [];
+
   useEffect(() => {
     if (activeFindIdx >= findMatches.length && findMatches.length > 0) {
       setActiveFindIdx(0);
     }
   }, [activeFindIdx, findMatches.length]);
+
+  useEffect(() => {
+    setSelectionRange((prev) => {
+      if (prev.start === prev.end && prev.start <= value.length) return prev;
+      if (prev.end > value.length) return { start: 0, end: 0 };
+      return prev;
+    });
+    setDebugSelection(null);
+  }, [value]);
 
   useEffect(() => {
     if (!acPopup) return;
@@ -500,11 +542,13 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
 
   const focusFindMatch = useCallback(
     (matchIndex: number, list = findMatches, focusTextarea = false) => {
-      const ta = textareaRef.current;
-      if (!ta || list.length === 0) return;
+      if (list.length === 0) return;
       const wrapped = ((matchIndex % list.length) + list.length) % list.length;
       const target = list[wrapped];
       setActiveFindIdx(wrapped);
+
+      const ta = textareaRef.current;
+      if (!ta) return;
 
       const beforeTarget = value.slice(0, target.start);
       const lastNl = beforeTarget.lastIndexOf('\n');
@@ -524,6 +568,7 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
 
       syncScrollPositions();
       ta.setSelectionRange(target.start, target.end);
+      setSelectionRange({ start: target.start, end: target.end });
       onSelectionChange?.({ start: target.start, end: target.end });
       if (focusTextarea) {
         ta.focus();
@@ -536,20 +581,46 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
     (withReplace: boolean) => {
       setAcPopup(null);
       setGotoChip(null);
+      setHoverTip(null);
       const ta = textareaRef.current;
       let initialQuery = findQuery;
+      let caretPos = 0;
+
       if (ta) {
         const s = ta.selectionStart ?? 0;
         const e = ta.selectionEnd ?? 0;
+        caretPos = s;
         if (e > s) {
           const selected = value.slice(s, e);
-          if (!selected.includes('\n') && selected.length <= 120) {
+          if (!selected.includes('\n') && !selected.includes('\r') && selected.length <= 120) {
             initialQuery = selected;
             setFindQuery(selected);
             setActiveFindIdx(0);
           }
         }
+      } else {
+        let selected = debugSelection?.text ?? '';
+        caretPos = debugSelection && debugSelection.start >= 0 ? debugSelection.start : 0;
+        if (!selected && debugScrollRef.current) {
+          const sel = window.getSelection();
+          if (
+            sel &&
+            !sel.isCollapsed &&
+            sel.anchorNode &&
+            sel.focusNode &&
+            debugScrollRef.current.contains(sel.anchorNode) &&
+            debugScrollRef.current.contains(sel.focusNode)
+          ) {
+            selected = sel.toString();
+          }
+        }
+        if (selected && !selected.includes('\n') && !selected.includes('\r') && selected.length <= 120) {
+          initialQuery = selected;
+          setFindQuery(selected);
+          setActiveFindIdx(0);
+        }
       }
+
       setFindOpen(true);
       setReplaceOpen(withReplace && !readOnly);
       if (initialQuery) {
@@ -558,8 +629,7 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
           wholeWord: findWholeWord,
         });
         if (initialMatches.length > 0) {
-          const caret = ta?.selectionStart ?? 0;
-          const nearest = initialMatches.findIndex((m) => m.start >= caret);
+          const nearest = initialMatches.findIndex((m) => m.start >= caretPos);
           focusFindMatch(nearest >= 0 ? nearest : 0, initialMatches, false);
         }
       }
@@ -568,13 +638,17 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
         findInputRef.current?.select();
       });
     },
-    [value, readOnly, findQuery, findCaseSensitive, findWholeWord, focusFindMatch]
+    [value, readOnly, findQuery, findCaseSensitive, findWholeWord, focusFindMatch, debugSelection]
   );
 
   const closeFindBar = useCallback(() => {
     setFindOpen(false);
     setReplaceOpen(false);
-    textareaRef.current?.focus();
+    if (textareaRef.current) {
+      textareaRef.current.focus();
+    } else {
+      containerRef.current?.focus();
+    }
   }, []);
 
   const handleReplaceCurrent = useCallback(() => {
@@ -627,7 +701,6 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
   }, [readOnly, onChange, findMatches, value, replaceQuery, applyInternalEdit]);
 
   const tokenizedLines = useMemo(() => tokenizeSqlByLine(value), [value]);
-  const isDebugView = Boolean(readOnly && (onToggleBreakpoint || activeLine !== undefined));
 
   const varLookup = useMemo(() => {
     const map = new Map<string, { displayName: string; meta: DebugVariableMeta }>();
@@ -643,6 +716,130 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
       activeLineRef.current.scrollIntoView({ block: 'center', behavior: 'smooth' });
     }
   }, [isDebugView, activeLine]);
+
+  // Smoothly scroll the active Ctrl+F match into view in Debug mode
+  useEffect(() => {
+    if (!isDebugView || !findOpen || findMatches.length === 0) return;
+    const frameId = requestAnimationFrame(() => {
+      activeDebugFindRef.current?.scrollIntoView({
+        block: 'center',
+        inline: 'nearest',
+        behavior: 'smooth',
+      });
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [isDebugView, findOpen, activeFindIdx, findQuery, findMatches.length]);
+
+  // Track text selection inside Debug view to highlight all matching occurrences
+  useEffect(() => {
+    if (!isDebugView) return;
+    const syncDebugSelection = () => {
+      const container = debugScrollRef.current;
+      const sel = window.getSelection();
+      if (
+        !container ||
+        !sel ||
+        sel.rangeCount === 0 ||
+        sel.isCollapsed ||
+        !sel.anchorNode ||
+        !sel.focusNode ||
+        !container.contains(sel.anchorNode) ||
+        !container.contains(sel.focusNode)
+      ) {
+        setDebugSelection((prev) => (prev === null ? prev : null));
+        return;
+      }
+
+      const range = sel.getRangeAt(0);
+      const rawText = range.toString();
+      if (!rawText || rawText.includes('\n') || rawText.includes('\r')) {
+        setDebugSelection((prev) => (prev === null ? prev : null));
+        return;
+      }
+
+      const startEl = (
+        range.startContainer.nodeType === Node.ELEMENT_NODE
+          ? (range.startContainer as Element)
+          : range.startContainer.parentElement
+      )?.closest('[data-debug-line]');
+      const endEl = (
+        range.endContainer.nodeType === Node.ELEMENT_NODE
+          ? (range.endContainer as Element)
+          : range.endContainer.parentElement
+      )?.closest('[data-debug-line]');
+
+      if (startEl && endEl && startEl === endEl) {
+        const lineIdx = Number(startEl.getAttribute('data-debug-line'));
+        const lineOffset = lineStartOffsets[lineIdx];
+        if (Number.isInteger(lineIdx) && lineOffset !== undefined) {
+          try {
+            const preRange = document.createRange();
+            preRange.selectNodeContents(startEl);
+            preRange.setEnd(range.startContainer, range.startOffset);
+            const colStart = preRange.toString().length;
+            const absStart = lineOffset + colStart;
+            const absEnd = absStart + rawText.length;
+            if (value.slice(absStart, absEnd) === rawText) {
+              setDebugSelection((prev) =>
+                prev && prev.start === absStart && prev.end === absEnd && prev.text === rawText
+                  ? prev
+                  : { start: absStart, end: absEnd, text: rawText }
+              );
+              return;
+            }
+          } catch {
+            // Fall through to text-only matching
+          }
+        }
+      }
+
+      setDebugSelection((prev) =>
+        prev && prev.start === -1 && prev.text === rawText
+          ? prev
+          : { start: -1, end: -1, text: rawText }
+      );
+    };
+
+    document.addEventListener('selectionchange', syncDebugSelection);
+    return () => document.removeEventListener('selectionchange', syncDebugSelection);
+  }, [isDebugView, lineStartOffsets, value]);
+
+  // Global Ctrl+F / Escape handler when PSQL Debug view is visible
+  useEffect(() => {
+    if (!isDebugView) return;
+    const onWinKeyDown = (e: KeyboardEvent) => {
+      const lower = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && lower === 'f') {
+        const el = containerRef.current;
+        if (!el || el.offsetParent === null) return;
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) return;
+        const activeEl = document.activeElement;
+        if (activeEl === findInputRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+          findInputRef.current?.select();
+          return;
+        }
+        if (activeEl?.closest('[role="dialog"]')) return;
+        const otherEditor = activeEl?.closest('[data-sql-code-editor="true"]');
+        if (otherEditor && otherEditor !== el) return;
+        e.preventDefault();
+        e.stopPropagation();
+        openFindBar(false);
+      } else if (e.key === 'Escape' && findOpen) {
+        const el = containerRef.current;
+        if (!el || el.offsetParent === null) return;
+        const activeEl = document.activeElement;
+        if (activeEl?.closest('[role="dialog"]')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        closeFindBar();
+      }
+    };
+    window.addEventListener('keydown', onWinKeyDown, true);
+    return () => window.removeEventListener('keydown', onWinKeyDown, true);
+  }, [isDebugView, findOpen, openFindBar, closeFindBar]);
 
   useEffect(() => {
     return () => {
@@ -695,6 +892,7 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
       const start = el.selectionStart ?? 0;
       const end = el.selectionEnd ?? 0;
       getHistory().updateSelection(start, end);
+      setSelectionRange((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
       onSelectionChange?.({ start, end });
     },
     [getHistory, onSelectionChange]
@@ -859,7 +1057,7 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
     }
 
     // Ctrl+F / Ctrl+H: Built-in Find & Replace (#25)
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && lowerKey === 'f') {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && lowerKey === 'f') {
       e.preventDefault();
       e.stopPropagation();
       openFindBar(false);
@@ -1000,19 +1198,221 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
     });
   };
 
+  const hasZeroFindMatches = Boolean(findOpen && findQuery && findMatches.length === 0);
+
+  const renderFindBar = () =>
+    findOpen ? (
+      <div
+        data-testid="sql-find-bar"
+        className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 bg-slate-100 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-xs shrink-0"
+      >
+        <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+        <input
+          ref={findInputRef}
+          type="text"
+          value={findQuery}
+          onChange={(e) => {
+            const q = e.target.value;
+            setFindQuery(q);
+            const nextMatches = findAllTextMatches(value, q, {
+              caseSensitive: findCaseSensitive,
+              wholeWord: findWholeWord,
+            });
+            if (nextMatches.length > 0) {
+              focusFindMatch(0, nextMatches, false);
+            } else {
+              setActiveFindIdx(0);
+            }
+          }}
+          onKeyDown={(e) => {
+            if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+              e.preventDefault();
+              e.stopPropagation();
+              findInputRef.current?.select();
+            } else if (e.key === 'Enter') {
+              e.preventDefault();
+              focusFindMatch(activeFindIdx + (e.shiftKey ? -1 : 1), findMatches, false);
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              closeFindBar();
+            }
+          }}
+          placeholder={isDebugView ? 'Localizar no PSQL...' : 'Localizar no SQL...'}
+          aria-label={isDebugView ? 'Localizar no PSQL' : 'Localizar no SQL'}
+          className={`w-44 sm:w-52 px-2 py-1 font-mono text-[11px] bg-white dark:bg-slate-950 border rounded focus:outline-none focus:ring-1 ${
+            hasZeroFindMatches
+              ? 'border-red-400 dark:border-red-500 focus:ring-red-500'
+              : 'border-slate-300 dark:border-slate-700 focus:ring-blue-500'
+          }`}
+        />
+        <span
+          data-testid="sql-find-counter"
+          className={`font-mono text-[11px] min-w-[44px] text-center ${
+            hasZeroFindMatches
+              ? 'text-red-600 dark:text-red-400 font-semibold'
+              : 'text-slate-500 dark:text-slate-400'
+          }`}
+        >
+          {findQuery
+            ? findMatches.length > 0
+              ? `${Math.min(activeFindIdx + 1, findMatches.length)}/${findMatches.length}`
+              : '0/0'
+            : '—'}
+        </span>
+        <button
+          type="button"
+          onClick={() => {
+            const nextCase = !findCaseSensitive;
+            setFindCaseSensitive(nextCase);
+            const nextMatches = findAllTextMatches(value, findQuery, {
+              caseSensitive: nextCase,
+              wholeWord: findWholeWord,
+            });
+            if (nextMatches.length > 0) {
+              focusFindMatch(0, nextMatches, false);
+            } else {
+              setActiveFindIdx(0);
+            }
+          }}
+          title="Diferenciar maiúsculas/minúsculas"
+          aria-pressed={findCaseSensitive}
+          className={`px-1.5 py-0.5 font-mono text-[11px] rounded border ${
+            findCaseSensitive
+              ? 'bg-blue-100 dark:bg-blue-900/60 border-blue-400 text-blue-800 dark:text-blue-200 font-semibold'
+              : 'border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+          }`}
+        >
+          Aa
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            const nextWhole = !findWholeWord;
+            setFindWholeWord(nextWhole);
+            const nextMatches = findAllTextMatches(value, findQuery, {
+              caseSensitive: findCaseSensitive,
+              wholeWord: nextWhole,
+            });
+            if (nextMatches.length > 0) {
+              focusFindMatch(0, nextMatches, false);
+            } else {
+              setActiveFindIdx(0);
+            }
+          }}
+          title="Palavra inteira"
+          aria-pressed={findWholeWord}
+          className={`px-1.5 py-0.5 font-mono text-[11px] rounded border ${
+            findWholeWord
+              ? 'bg-blue-100 dark:bg-blue-900/60 border-blue-400 text-blue-800 dark:text-blue-200 font-semibold'
+              : 'border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+          }`}
+        >
+          \b
+        </button>
+        <button
+          type="button"
+          disabled={findMatches.length === 0}
+          onClick={() => focusFindMatch(activeFindIdx - 1, findMatches, false)}
+          title="Ocorrência anterior (Shift+Enter)"
+          aria-label="Ocorrência anterior"
+          className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 disabled:opacity-40"
+        >
+          <ChevronUp className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          disabled={findMatches.length === 0}
+          onClick={() => focusFindMatch(activeFindIdx + 1, findMatches, false)}
+          title="Próxima ocorrência (Enter)"
+          aria-label="Próxima ocorrência"
+          className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 disabled:opacity-40"
+        >
+          <ChevronDown className="w-3.5 h-3.5" />
+        </button>
+
+        {!readOnly && (
+          <button
+            type="button"
+            onClick={() => setReplaceOpen((prev) => !prev)}
+            title="Alternar substituir (Ctrl+H)"
+            className={`px-1.5 py-0.5 text-[11px] rounded border flex items-center gap-1 ${
+              replaceOpen
+                ? 'bg-blue-100 dark:bg-blue-900/60 border-blue-400 text-blue-800 dark:text-blue-200'
+                : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-slate-900'
+            }`}
+          >
+            <Replace className="w-3 h-3" />
+            Substituir
+          </button>
+        )}
+
+        {replaceOpen && !readOnly && (
+          <>
+            <input
+              type="text"
+              value={replaceQuery}
+              onChange={(e) => setReplaceQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleReplaceCurrent();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  closeFindBar();
+                }
+              }}
+              placeholder="Substituir por..."
+              className="w-40 px-2 py-1 font-mono text-[11px] bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-blue-500"
+            />
+            <button
+              type="button"
+              disabled={findMatches.length === 0}
+              onClick={handleReplaceCurrent}
+              className="px-2 py-1 text-[11px] font-medium rounded bg-blue-700 hover:bg-blue-800 text-white disabled:opacity-40"
+            >
+              Trocar
+            </button>
+            <button
+              type="button"
+              disabled={findMatches.length === 0}
+              onClick={handleReplaceAll}
+              className="px-2 py-1 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-200/70 dark:hover:bg-slate-700 disabled:opacity-40"
+            >
+              Tudo ({findMatches.length})
+            </button>
+          </>
+        )}
+
+        <button
+          type="button"
+          onClick={closeFindBar}
+          aria-label="Fechar busca"
+          className="ml-auto p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    ) : null;
+
   if (isDebugView) {
     const activeHoverEntry = hoverTip ? varLookup.get(hoverTip.key) ?? null : null;
     const formattedHover = activeHoverEntry
       ? formatDebugValue(activeHoverEntry.meta.value, activeHoverEntry.meta.dataType)
       : null;
+    activeDebugFindRef.current = null;
 
     return (
       <div
+        ref={containerRef}
+        data-sql-code-editor="true"
+        tabIndex={0}
         role="region"
         aria-label={ariaLabel}
-        className="relative flex flex-col h-full min-h-0 border border-slate-200 dark:border-slate-800 rounded-md overflow-hidden bg-white dark:bg-slate-950"
+        className="relative flex flex-col h-full min-h-0 border border-slate-200 dark:border-slate-800 rounded-md overflow-hidden bg-white dark:bg-slate-950 focus:outline-none"
       >
+        {renderFindBar()}
         <div
+          ref={debugScrollRef}
           onScroll={() => setHoverTip(null)}
           className="flex-1 min-h-0 overflow-auto font-mono text-[13px] leading-6 py-1.5"
           style={{ minHeight, tabSize: 2, fontVariantLigatures: 'none' }}
@@ -1021,6 +1421,14 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
             const lineNum = idx + 1;
             const hasBp = Boolean(breakpoints?.includes(lineNum));
             const isCurrent = activeLine === lineNum;
+            const segments = segmentLineTokensWithMatches(
+              lineTokens,
+              lineStartOffsets[idx] ?? 0,
+              findOpen ? findMatches : [],
+              activeFindIdx,
+              null,
+              occurrenceMatches
+            );
             return (
               <div
                 key={lineNum}
@@ -1059,35 +1467,74 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
                   </span>
                   <span>{lineNum}</span>
                 </button>
-                <div className="px-3.5 whitespace-pre flex-1">
-                  {lineTokens.length === 0
+                <div data-debug-line={idx} className="px-3.5 whitespace-pre flex-1">
+                  {segments.length === 0
                     ? ' '
-                    : lineTokens.map((tok, tIdx) => {
-                        const match = resolveHoverVarKey(lineTokens, tIdx, varLookup);
-                        const baseClass = getSqlTokenClass(tok.type);
-                        if (!match) {
-                          return baseClass ? (
-                            <span key={tIdx} className={baseClass}>
-                              {tok.value}
-                            </span>
-                          ) : (
-                            <React.Fragment key={tIdx}>{tok.value}</React.Fragment>
-                          );
-                        }
-                        return (
-                          <span
-                            key={tIdx}
-                            onMouseEnter={(e) =>
-                              openTooltip(e.currentTarget, match.key, match.displayName)
-                            }
-                            onMouseLeave={scheduleCloseTooltip}
-                            className={`${baseClass} cursor-help rounded-xs underline decoration-dotted decoration-blue-500/65 dark:decoration-sky-400/65 underline-offset-2 transition-colors hover:bg-blue-500/20 dark:hover:bg-sky-400/25 ${
-                              match.meta.changed
+                    : segments.map((seg, segIdx) => {
+                        const match =
+                          seg.tokenIndex !== undefined
+                            ? resolveHoverVarKey(lineTokens, seg.tokenIndex, varLookup)
+                            : null;
+                        const baseClass = getSqlTokenClass(seg.tokenType);
+                        const hoverClass = match
+                          ? `cursor-help rounded-xs underline decoration-dotted decoration-blue-500/65 dark:decoration-sky-400/65 underline-offset-2 transition-colors hover:bg-blue-500/20 dark:hover:bg-sky-400/25 ${
+                              match.meta.changed && seg.matchKind === 'none'
                                 ? 'bg-amber-200/70 dark:bg-amber-700/40'
                                 : ''
-                            }`}
-                          >
-                            {tok.value}
+                            }`
+                          : '';
+                        const hoverHandlers = match
+                          ? {
+                              onMouseEnter: (e: React.MouseEvent<HTMLElement>) =>
+                                openTooltip(e.currentTarget, match.key, match.displayName),
+                              onMouseLeave: scheduleCloseTooltip,
+                            }
+                          : {};
+
+                        if (seg.matchKind === 'active' || seg.matchKind === 'match') {
+                          const markCls =
+                            seg.matchKind === 'active'
+                              ? 'bg-amber-400/85 dark:bg-amber-500/75 text-slate-950 dark:text-slate-950 rounded-[2px] ring-1 ring-orange-500/90 px-0'
+                              : 'bg-yellow-300/65 dark:bg-yellow-500/35 text-inherit rounded-[2px] px-0';
+                          return (
+                            <mark
+                              key={segIdx}
+                              ref={
+                                seg.matchKind === 'active' && !activeDebugFindRef.current
+                                  ? (el) => {
+                                      if (el) activeDebugFindRef.current = el;
+                                    }
+                                  : undefined
+                              }
+                              data-find-match={seg.matchKind}
+                              {...hoverHandlers}
+                              className={`${baseClass} ${markCls} ${hoverClass}`.trim()}
+                            >
+                              {seg.text}
+                            </mark>
+                          );
+                        }
+
+                        if (seg.matchKind === 'occurrence') {
+                          return (
+                            <mark
+                              key={segIdx}
+                              data-occurrence-match="true"
+                              {...hoverHandlers}
+                              className={`${baseClass} bg-sky-300/40 dark:bg-sky-500/30 text-inherit rounded-[2px] ring-1 ring-sky-500/60 dark:ring-sky-400/55 px-0 ${hoverClass}`.trim()}
+                            >
+                              {seg.text}
+                            </mark>
+                          );
+                        }
+
+                        const combined = `${baseClass} ${hoverClass}`.trim();
+                        if (!combined && !match) {
+                          return <React.Fragment key={segIdx}>{seg.text}</React.Fragment>;
+                        }
+                        return (
+                          <span key={segIdx} {...hoverHandlers} className={combined}>
+                            {seg.text}
                           </span>
                         );
                       })}
@@ -1193,199 +1640,18 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
     );
   }
 
-  const hasZeroFindMatches = Boolean(findOpen && findQuery && findMatches.length === 0);
   const underlineRange = ctrlHoverDef
     ? { start: ctrlHoverDef.def.start, end: ctrlHoverDef.def.end }
     : null;
 
   return (
-    <div className="flex flex-col h-full min-h-0 border border-slate-200 dark:border-slate-800 rounded-md overflow-hidden bg-white dark:bg-slate-950">
+    <div
+      ref={containerRef}
+      data-sql-code-editor="true"
+      className="flex flex-col h-full min-h-0 border border-slate-200 dark:border-slate-800 rounded-md overflow-hidden bg-white dark:bg-slate-950"
+    >
       {/* Compact Find & Replace Toolbar (Ctrl+F / Ctrl+H) (#25) */}
-      {findOpen && (
-        <div
-          data-testid="sql-find-bar"
-          className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 bg-slate-100 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-xs shrink-0"
-        >
-          <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-          <input
-            ref={findInputRef}
-            type="text"
-            value={findQuery}
-            onChange={(e) => {
-              const q = e.target.value;
-              setFindQuery(q);
-              const nextMatches = findAllTextMatches(value, q, {
-                caseSensitive: findCaseSensitive,
-                wholeWord: findWholeWord,
-              });
-              if (nextMatches.length > 0) {
-                focusFindMatch(0, nextMatches, false);
-              } else {
-                setActiveFindIdx(0);
-              }
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                focusFindMatch(activeFindIdx + (e.shiftKey ? -1 : 1), findMatches, false);
-              } else if (e.key === 'Escape') {
-                e.preventDefault();
-                closeFindBar();
-              }
-            }}
-            placeholder="Localizar no SQL..."
-            className={`w-44 sm:w-52 px-2 py-1 font-mono text-[11px] bg-white dark:bg-slate-950 border rounded focus:outline-none focus:ring-1 ${
-              hasZeroFindMatches
-                ? 'border-red-400 dark:border-red-500 focus:ring-red-500'
-                : 'border-slate-300 dark:border-slate-700 focus:ring-blue-500'
-            }`}
-          />
-          <span
-            data-testid="sql-find-counter"
-            className={`font-mono text-[11px] min-w-[44px] text-center ${
-              hasZeroFindMatches
-                ? 'text-red-600 dark:text-red-400 font-semibold'
-                : 'text-slate-500 dark:text-slate-400'
-            }`}
-          >
-            {findQuery
-              ? findMatches.length > 0
-                ? `${Math.min(activeFindIdx + 1, findMatches.length)}/${findMatches.length}`
-                : '0/0'
-              : '—'}
-          </span>
-          <button
-            type="button"
-            onClick={() => {
-              const nextCase = !findCaseSensitive;
-              setFindCaseSensitive(nextCase);
-              const nextMatches = findAllTextMatches(value, findQuery, {
-                caseSensitive: nextCase,
-                wholeWord: findWholeWord,
-              });
-              if (nextMatches.length > 0) {
-                focusFindMatch(0, nextMatches, false);
-              } else {
-                setActiveFindIdx(0);
-              }
-            }}
-            title="Diferenciar maiúsculas/minúsculas"
-            aria-pressed={findCaseSensitive}
-            className={`px-1.5 py-0.5 font-mono text-[11px] rounded border ${
-              findCaseSensitive
-                ? 'bg-blue-100 dark:bg-blue-900/60 border-blue-400 text-blue-800 dark:text-blue-200 font-semibold'
-                : 'border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-            }`}
-          >
-            Aa
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              const nextWhole = !findWholeWord;
-              setFindWholeWord(nextWhole);
-              const nextMatches = findAllTextMatches(value, findQuery, {
-                caseSensitive: findCaseSensitive,
-                wholeWord: nextWhole,
-              });
-              if (nextMatches.length > 0) {
-                focusFindMatch(0, nextMatches, false);
-              } else {
-                setActiveFindIdx(0);
-              }
-            }}
-            title="Palavra inteira"
-            aria-pressed={findWholeWord}
-            className={`px-1.5 py-0.5 font-mono text-[11px] rounded border ${
-              findWholeWord
-                ? 'bg-blue-100 dark:bg-blue-900/60 border-blue-400 text-blue-800 dark:text-blue-200 font-semibold'
-                : 'border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-            }`}
-          >
-            \b
-          </button>
-          <button
-            type="button"
-            disabled={findMatches.length === 0}
-            onClick={() => focusFindMatch(activeFindIdx - 1, findMatches, false)}
-            title="Ocorrência anterior (Shift+Enter)"
-            className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 disabled:opacity-40"
-          >
-            <ChevronUp className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            disabled={findMatches.length === 0}
-            onClick={() => focusFindMatch(activeFindIdx + 1, findMatches, false)}
-            title="Próxima ocorrência (Enter)"
-            className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 disabled:opacity-40"
-          >
-            <ChevronDown className="w-3.5 h-3.5" />
-          </button>
-
-          {!readOnly && (
-            <button
-              type="button"
-              onClick={() => setReplaceOpen((prev) => !prev)}
-              title="Alternar substituir (Ctrl+H)"
-              className={`px-1.5 py-0.5 text-[11px] rounded border flex items-center gap-1 ${
-                replaceOpen
-                  ? 'bg-blue-100 dark:bg-blue-900/60 border-blue-400 text-blue-800 dark:text-blue-200'
-                  : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-slate-900'
-              }`}
-            >
-              <Replace className="w-3 h-3" />
-              Substituir
-            </button>
-          )}
-
-          {replaceOpen && !readOnly && (
-            <>
-              <input
-                type="text"
-                value={replaceQuery}
-                onChange={(e) => setReplaceQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    handleReplaceCurrent();
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    closeFindBar();
-                  }
-                }}
-                placeholder="Substituir por..."
-                className="w-40 px-2 py-1 font-mono text-[11px] bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-blue-500"
-              />
-              <button
-                type="button"
-                disabled={findMatches.length === 0}
-                onClick={handleReplaceCurrent}
-                className="px-2 py-1 text-[11px] font-medium rounded bg-blue-700 hover:bg-blue-800 text-white disabled:opacity-40"
-              >
-                Trocar
-              </button>
-              <button
-                type="button"
-                disabled={findMatches.length === 0}
-                onClick={handleReplaceAll}
-                className="px-2 py-1 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-200/70 dark:hover:bg-slate-700 disabled:opacity-40"
-              >
-                Tudo ({findMatches.length})
-              </button>
-            </>
-          )}
-
-          <button
-            type="button"
-            onClick={closeFindBar}
-            aria-label="Fechar busca"
-            className="ml-auto p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
+      {renderFindBar()}
 
       <div className="relative flex flex-1 min-h-0 overflow-hidden" style={{ minHeight }}>
         {/* Line Numbers / Breakpoint Gutter */}
@@ -1454,7 +1720,8 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
                     lineStartOffsets[lineIdx] ?? 0,
                     findOpen ? findMatches : [],
                     activeFindIdx,
-                    underlineRange
+                    underlineRange,
+                    occurrenceMatches
                   );
                   return (
                     <React.Fragment key={lineIdx}>
@@ -1463,7 +1730,7 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
                         const linkCls = seg.isUnderline
                           ? 'underline decoration-2 decoration-blue-600 dark:decoration-sky-400 underline-offset-2 text-blue-700 dark:text-sky-300'
                           : '';
-                        if (seg.matchKind !== 'none') {
+                        if (seg.matchKind === 'active' || seg.matchKind === 'match') {
                           const markCls =
                             seg.matchKind === 'active'
                               ? 'bg-amber-400/85 dark:bg-amber-500/75 text-slate-950 dark:text-slate-950 rounded-[2px] ring-1 ring-orange-500/90 px-0'
@@ -1473,6 +1740,17 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
                               key={segIdx}
                               data-find-match={seg.matchKind}
                               className={`${baseCls} ${markCls} ${linkCls}`.trim()}
+                            >
+                              {seg.text}
+                            </mark>
+                          );
+                        }
+                        if (seg.matchKind === 'occurrence') {
+                          return (
+                            <mark
+                              key={segIdx}
+                              data-occurrence-match="true"
+                              className={`${baseCls} bg-sky-300/40 dark:bg-sky-500/30 text-inherit rounded-[2px] ring-1 ring-sky-500/60 dark:ring-sky-400/55 px-0 ${linkCls}`.trim()}
                             >
                               {seg.text}
                             </mark>
@@ -1502,6 +1780,7 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
               const nextVal = e.target.value;
               const nextPos = e.currentTarget.selectionStart ?? nextVal.length;
               setGotoChip(null);
+              setSelectionRange({ start: nextPos, end: nextPos });
               applyInternalEdit(nextVal, nextPos, nextPos, false);
               onSelectionChange?.({ start: nextPos, end: nextPos });
               triggerAutocomplete(nextVal, nextPos, false);

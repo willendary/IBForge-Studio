@@ -703,8 +703,8 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                   )}
                   <span>
                     {debugSession
-                      ? `Passo ${debugSession.currentStepIndex + 1}/${debugSession.steps.length} · Linha ${activeFrame?.lineNumber ?? '-'}${debugSession.finished ? ' (Fim)' : ''} · Passe o mouse sobre variáveis`
-                      : 'Clique na linha para breakpoint · F8/F9 inicia direto · Hover inspeciona variáveis'}
+                      ? `Passo ${debugSession.currentStepIndex + 1}/${debugSession.steps.length} · Linha ${activeFrame?.lineNumber ?? '-'}${debugSession.finished ? ' (Fim)' : ''} · Ctrl+F busca · Passe o mouse sobre variáveis`
+                      : 'Clique na linha para breakpoint · F8/F9 inicia direto · Ctrl+F busca · Hover inspeciona variáveis'}
                   </span>
                 </div>
               </div>

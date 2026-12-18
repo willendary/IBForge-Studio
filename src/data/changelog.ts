@@ -17,6 +17,26 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.17.0',
+    date: '2026-12-18',
+    headline:
+      'Busca Ctrl+F no Depurador PSQL (modo DEBUG) e destaque automático de todas as ocorrências iguais ao selecionar uma palavra em todos os editores',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Busca Ctrl+F no Depurador PSQL (modo DEBUG)',
+        description:
+          'Agora é possível pressionar Ctrl+F diretamente no modo DEBUG para localizar variáveis, colunas, comandos ou trechos no código PSQL, com contagem de ocorrências, navegação por Enter/Shift+Enter, opções Aa e palavra inteira (\\b), rolagem automática até a ocorrência ativa e pré-preenchimento a partir da seleção — sem interferir nos atalhos F8/F9 ou nos tooltips de variáveis.',
+      },
+      {
+        kind: 'feature',
+        title: 'Destaque automático de ocorrências iguais ao selecionar uma palavra',
+        description:
+          'Ao selecionar qualquer palavra, variável, tabela ou alias (por duplo clique ou arraste) no Depurador PSQL ou em qualquer editor SQL/PSQL/DDL (Editor SQL, Procedures, Triggers, Views, Functions, Packages, Script Executive, IBEBlock, Query Builder, Comparador e Extração de Metadados), todas as demais ocorrências correspondentes no documento são destacadas instantaneamente em azul-celeste.',
+      },
+    ],
+  },
+  {
     version: '1.16.2',
     date: '2026-12-15',
     headline:
