@@ -1623,7 +1623,8 @@ function sortByName(items, key = 'name') {
 
 function cleanDefault(value) {
   const text = cleanName(value);
-  return text.replace(/^DEFAULT\s+/i, '');
+  const cleaned = text.replace(/^(?:DEFAULT\s+|=\s*)/i, '').trim();
+  return cleaned || undefined;
 }
 
 async function readRows(connection, sql) {
@@ -1732,17 +1733,36 @@ async function loadMetadata(id) {
          FROM RDB$PROCEDURES p
          WHERE COALESCE(p.RDB$SYSTEM_FLAG, 0) = 0`
       ),
-      readOptional(
-        connection,
-        `SELECT TRIM(pp.RDB$PROCEDURE_NAME) AS PROCEDURE_NAME, TRIM(pp.RDB$PARAMETER_NAME) AS NAME,
-                pp.RDB$PARAMETER_TYPE AS PARAMETER_TYPE, pp.RDB$PARAMETER_NUMBER AS PARAMETER_POSITION,
-                f.RDB$FIELD_TYPE, f.RDB$FIELD_SUB_TYPE, f.RDB$FIELD_LENGTH,
-                f.RDB$CHARACTER_LENGTH, f.RDB$FIELD_PRECISION, f.RDB$FIELD_SCALE
-         FROM RDB$PROCEDURE_PARAMETERS pp
-         JOIN RDB$FIELDS f ON f.RDB$FIELD_NAME = pp.RDB$FIELD_SOURCE
-         WHERE COALESCE(pp.RDB$SYSTEM_FLAG, 0) = 0
-         ORDER BY pp.RDB$PROCEDURE_NAME, pp.RDB$PARAMETER_TYPE, pp.RDB$PARAMETER_NUMBER`
-      ),
+      (async () => {
+        try {
+          return await readRows(
+            connection,
+            `SELECT TRIM(pp.RDB$PROCEDURE_NAME) AS PROCEDURE_NAME, TRIM(pp.RDB$PARAMETER_NAME) AS NAME,
+                    pp.RDB$PARAMETER_TYPE AS PARAMETER_TYPE, pp.RDB$PARAMETER_NUMBER AS PARAMETER_POSITION,
+                    pp.RDB$DEFAULT_SOURCE AS PARAM_DEFAULT_SOURCE,
+                    f.RDB$DEFAULT_SOURCE AS FIELD_DEFAULT_SOURCE,
+                    f.RDB$FIELD_TYPE, f.RDB$FIELD_SUB_TYPE, f.RDB$FIELD_LENGTH,
+                    f.RDB$CHARACTER_LENGTH, f.RDB$FIELD_PRECISION, f.RDB$FIELD_SCALE
+             FROM RDB$PROCEDURE_PARAMETERS pp
+             JOIN RDB$FIELDS f ON f.RDB$FIELD_NAME = pp.RDB$FIELD_SOURCE
+             WHERE COALESCE(pp.RDB$SYSTEM_FLAG, 0) = 0
+             ORDER BY pp.RDB$PROCEDURE_NAME, pp.RDB$PARAMETER_TYPE, pp.RDB$PARAMETER_NUMBER`
+          );
+        } catch {
+          return readOptional(
+            connection,
+            `SELECT TRIM(pp.RDB$PROCEDURE_NAME) AS PROCEDURE_NAME, TRIM(pp.RDB$PARAMETER_NAME) AS NAME,
+                    pp.RDB$PARAMETER_TYPE AS PARAMETER_TYPE, pp.RDB$PARAMETER_NUMBER AS PARAMETER_POSITION,
+                    f.RDB$DEFAULT_SOURCE AS FIELD_DEFAULT_SOURCE,
+                    f.RDB$FIELD_TYPE, f.RDB$FIELD_SUB_TYPE, f.RDB$FIELD_LENGTH,
+                    f.RDB$CHARACTER_LENGTH, f.RDB$FIELD_PRECISION, f.RDB$FIELD_SCALE
+             FROM RDB$PROCEDURE_PARAMETERS pp
+             JOIN RDB$FIELDS f ON f.RDB$FIELD_NAME = pp.RDB$FIELD_SOURCE
+             WHERE COALESCE(pp.RDB$SYSTEM_FLAG, 0) = 0
+             ORDER BY pp.RDB$PROCEDURE_NAME, pp.RDB$PARAMETER_TYPE, pp.RDB$PARAMETER_NUMBER`
+          );
+        }
+      })(),
       readOptional(
         connection,
         `SELECT TRIM(t.RDB$TRIGGER_NAME) AS NAME, TRIM(t.RDB$RELATION_NAME) AS TABLE_NAME,
@@ -1928,11 +1948,13 @@ async function loadMetadata(id) {
     for (const row of procedureParamRows) {
       const procName = cleanName(row.PROCEDURE_NAME);
       if (!paramMap.has(procName)) paramMap.set(procName, []);
+      const rawDefault = row.PARAM_DEFAULT_SOURCE || row.FIELD_DEFAULT_SOURCE;
+      const cleanedDefault = rawDefault ? cleanDefault(rawDefault) : '';
       paramMap.get(procName).push({
         name: cleanName(row.NAME),
         dataType: typeNameFromField(row),
         direction: Number(row.PARAMETER_TYPE) === 1 ? 'OUT' : 'IN',
-        defaultValue: undefined,
+        defaultValue: cleanedDefault || undefined,
       });
     }
 
@@ -2359,6 +2381,7 @@ module.exports = {
   // Exported for tests.
   splitFirebirdScript,
   typeNameFromField,
+  cleanDefault,
   sqlLiteral,
   quoteIdentifier,
   makeError,

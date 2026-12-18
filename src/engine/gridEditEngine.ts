@@ -293,27 +293,61 @@ export function getLocalFirebirdTimestamp(now: Date = new Date()): string {
   return `${getLocalFirebirdDate(0, now)} ${getLocalFirebirdTime(now)}`;
 }
 
+export function stripFirebirdTypeQualifiers(dataType: string | undefined): string {
+  return String(dataType || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\s+COLLATE\s+[A-Za-z0-9_$"]+/gi, '')
+    .replace(/\s+CHARACTER\s+SET\s+[A-Za-z0-9_$"]+/gi, '')
+    .replace(/\s+NOT\s+NULL\b/gi, '')
+    .trim();
+}
+
 export function resolveDomainDataType(
   dataType: string | undefined,
-  db?: Pick<FirebirdDatabase, 'domains'>
+  db?: Pick<FirebirdDatabase, 'domains'> & { tables?: FirebirdDatabase['tables'] }
 ): string {
-  const raw = String(dataType || '').trim();
-  if (!raw || !db?.domains?.length) return raw;
-  const upper = raw.replace(/^"|"$/g, '').toUpperCase();
+  const cleaned = stripFirebirdTypeQualifiers(dataType);
+  if (!cleaned) return '';
+
+  // TYPE OF COLUMN <TABLE>.<COLUMN>
+  const typeOfCol = cleaned.match(/^TYPE\s+OF\s+COLUMN\s+([A-Za-z0-9_$"]+)\.([A-Za-z0-9_$"]+)$/i);
+  if (typeOfCol && db?.tables?.length) {
+    const tblName = typeOfCol[1].replace(/^"|"$/g, '').toUpperCase();
+    const colName = typeOfCol[2].replace(/^"|"$/g, '').toUpperCase();
+    const tbl = db.tables.find((t) => t.name.toUpperCase() === tblName);
+    const col = tbl?.columns.find((c) => c.name.toUpperCase() === colName);
+    if (col) {
+      const colType = col.dataType || col.domain;
+      return colType ? resolveDomainDataType(colType, db) : cleaned;
+    }
+  }
+
+  // TYPE OF <DOMAIN>
+  const typeOfDom = cleaned.match(/^TYPE\s+OF\s+([A-Za-z0-9_$"]+)$/i);
+  if (typeOfDom) {
+    const domName = typeOfDom[1].replace(/^"|"$/g, '').toUpperCase();
+    const domain = db?.domains?.find((d) => d.name.toUpperCase() === domName);
+    return domain?.dataType ? stripFirebirdTypeQualifiers(domain.dataType) : cleaned;
+  }
+
+  if (!db?.domains?.length) return cleaned;
+  const upper = cleaned.replace(/^"|"$/g, '').toUpperCase();
   const domain = db.domains.find((d) => d.name.toUpperCase() === upper);
-  return domain?.dataType ? domain.dataType.trim() : raw;
+  return domain?.dataType ? stripFirebirdTypeQualifiers(domain.dataType) : cleaned;
 }
 
 export function isDateType(dataType: string): boolean {
-  return /^DATE$/i.test(dataType.trim());
+  return /^DATE$/i.test(stripFirebirdTypeQualifiers(dataType));
 }
 
 export function isTimestampType(dataType: string): boolean {
-  return /^TIMESTAMP/i.test(dataType.trim());
+  return /^TIMESTAMP\b/i.test(stripFirebirdTypeQualifiers(dataType));
 }
 
 export function isTimeType(dataType: string): boolean {
-  return /^TIME(\s|$)/i.test(dataType.trim()) && !isTimestampType(dataType);
+  const clean = stripFirebirdTypeQualifiers(dataType);
+  return /^TIME\b/i.test(clean) && !isTimestampType(clean);
 }
 
 export function isTemporalType(dataType: string): boolean {
@@ -322,16 +356,109 @@ export function isTemporalType(dataType: string): boolean {
 
 export function isNumericType(dataType: string): boolean {
   return /^(SMALLINT|SHORT|INTEGER|INT|LONG|BIGINT|INT64|INT128|NUMERIC|DECIMAL|DECFLOAT|FLOAT|DOUBLE|REAL)\b/i.test(
-    dataType.trim()
+    stripFirebirdTypeQualifiers(dataType)
   );
 }
 
+export function isIntegerType(dataType: string): boolean {
+  return /^(SMALLINT|SHORT|INTEGER|INT|LONG|BIGINT|INT64|INT128)$/i.test(
+    stripFirebirdTypeQualifiers(dataType)
+  );
+}
+
+export function getNumericTypeScale(dataType: string | undefined): number | null {
+  const clean = stripFirebirdTypeQualifiers(dataType);
+  if (!clean) return null;
+  if (isIntegerType(clean)) return 0;
+  const numMatch = clean.match(/^(?:NUMERIC|DECIMAL)\s*\(\s*\d+(?:\s*,\s*(\d+))?\s*\)$/i);
+  if (numMatch) {
+    return numMatch[1] !== undefined ? Number(numMatch[1]) : 0;
+  }
+  return null;
+}
+
+export function roundFirebirdHalfAwayFromZero(value: number, scale: number): number {
+  if (!Number.isFinite(value)) return value;
+  const s = Math.max(0, Math.min(10, Math.floor(scale)));
+  const factor = Math.pow(10, s);
+  const absScaled = Math.abs(value) * factor;
+  // Tiny epsilon compensates for binary float representation (e.g. 1.005 * 100 = 100.49999999999999)
+  const rounded = Math.floor(absScaled + 0.5 + 1e-12) / factor;
+  const signed = value < 0 ? -rounded : rounded;
+  return Object.is(signed, -0) ? 0 : signed;
+}
+
+export function cleanFloatNoise(value: number): number {
+  if (!Number.isFinite(value)) return value;
+  if (Number.isInteger(value)) return Object.is(value, -0) ? 0 : value;
+  const cleaned = Number(value.toPrecision(14));
+  return Object.is(cleaned, -0) ? 0 : cleaned;
+}
+
+export function coerceValueToFirebirdType(val: SqlValue, dataType?: string): SqlValue {
+  if (val === null || val === undefined) return null;
+  const cleanType = stripFirebirdTypeQualifiers(dataType);
+  if (!cleanType) {
+    return typeof val === 'number' ? cleanFloatNoise(val) : val;
+  }
+
+  if (isTemporalType(cleanType)) {
+    const formatted = formatTemporalValue(val, cleanType);
+    return formatted || val;
+  }
+
+  if (isNumericType(cleanType)) {
+    let num: number;
+    if (typeof val === 'number') {
+      num = val;
+    } else if (typeof val === 'boolean') {
+      num = val ? 1 : 0;
+    } else {
+      const s = String(val).trim();
+      if (!s) return null;
+      num = Number(s.includes(',') && !s.includes('.') ? s.replace(',', '.') : s);
+    }
+    if (!Number.isFinite(num)) return val;
+    const scale = getNumericTypeScale(cleanType);
+    if (scale !== null) {
+      return roundFirebirdHalfAwayFromZero(num, scale);
+    }
+    return cleanFloatNoise(num);
+  }
+
+  if (isBooleanType(cleanType)) {
+    if (typeof val === 'boolean') return val;
+    if (typeof val === 'number') return val !== 0;
+    const up = String(val).trim().toUpperCase();
+    if (up === 'TRUE' || up === '1' || up === 'T') return true;
+    if (up === 'FALSE' || up === '0' || up === 'F') return false;
+  }
+
+  return val;
+}
+
+export function formatDebugVariableDisplay(val: SqlValue, dataType?: string): string | null {
+  if (val === null || val === undefined) return null;
+  const cleanType = stripFirebirdTypeQualifiers(dataType);
+  if (cleanType && isTemporalType(cleanType)) {
+    return formatTemporalDisplay(val, cleanType);
+  }
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    const scale = getNumericTypeScale(cleanType);
+    if (scale !== null && scale > 0) {
+      return roundFirebirdHalfAwayFromZero(val, scale).toFixed(scale);
+    }
+    return String(cleanFloatNoise(val));
+  }
+  return String(val);
+}
+
 export function isBooleanType(dataType: string): boolean {
-  return /^BOOLEAN$/i.test(dataType.trim());
+  return /^BOOLEAN$/i.test(stripFirebirdTypeQualifiers(dataType));
 }
 
 function isStringType(dataType: string): boolean {
-  return /^(VAR)?CHAR|CSTRING|BLOB/i.test(dataType.trim());
+  return /^(VAR)?CHAR|CSTRING|BLOB/i.test(stripFirebirdTypeQualifiers(dataType));
 }
 
 function parseTimePart(rawTime: string): { value: string } | { error: string } {

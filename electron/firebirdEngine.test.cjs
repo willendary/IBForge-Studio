@@ -404,3 +404,15 @@ test('parseExplainPlanBuffer & parseFirebirdPlan extract NATURAL/INDEX/ORDER/SOR
   assert.ok(plan.hints.some((h) => /PLAN NATURAL/i.test(h)));
   assert.ok(plan.hints.some((h) => /PLAN SORT/i.test(h)));
 });
+
+test('cleanDefault strips both DEFAULT and = prefixes from Firebird RDB$PROCEDURE_PARAMETERS defaults', () => {
+  assert.equal(engine.cleanDefault("DEFAULT 'T'"), "'T'");
+  assert.equal(engine.cleanDefault("= 'T'"), "'T'");
+  assert.equal(engine.cleanDefault('= CURRENT_DATE'), 'CURRENT_DATE');
+  assert.equal(engine.cleanDefault('DEFAULT 0'), '0');
+  assert.equal(engine.cleanDefault('= 0'), '0');
+  assert.equal(engine.cleanDefault('= NULL'), 'NULL');
+  assert.equal(engine.cleanDefault('   '), undefined);
+  assert.equal(engine.cleanDefault(null), undefined);
+});
+

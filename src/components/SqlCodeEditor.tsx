@@ -29,7 +29,7 @@ import {
 import { getSqlSignatureHelp, SqlSignatureHelpResult } from '../engine/sqlSignatureHelp';
 import { ResolvedSqlDefinition, resolveSqlDefinition } from '../engine/sqlGoToDefinition';
 import { FirebirdDatabase, SqlValue } from '../engine/types';
-import { formatTemporalDisplay, isTemporalType } from '../engine/gridEditEngine';
+import { formatDebugVariableDisplay, formatTemporalDisplay, isTemporalType } from '../engine/gridEditEngine';
 
 export interface DebugVariableMeta {
   value: unknown;
@@ -152,7 +152,8 @@ function formatDebugValue(
     return { text: formatted, kind: 'other', rawCopy: formatted };
   }
   if (typeof val === 'number') {
-    return { text: String(val), kind: 'number', rawCopy: String(val) };
+    const formatted = formatDebugVariableDisplay(val, dataType) ?? String(val);
+    return { text: formatted, kind: 'number', rawCopy: formatted };
   }
   if (typeof val === 'boolean') {
     const label = val ? 'TRUE' : 'FALSE';

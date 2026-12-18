@@ -17,6 +17,38 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.18.0',
+    date: '2026-12-18',
+    headline:
+      'Revisão completa do Depurador PSQL (paridade com IBExpert): valores padrão de parâmetros IN, EXECUTE PROCEDURE, EXECUTE STATEMENT, lógica NULL de 3 valores e coerção exata de tipos Firebird',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Leitura e pré-preenchimento automático de valores padrão de parâmetros IN',
+        description:
+          'Os metadados de RDB$PROCEDURE_PARAMETERS agora carregam RDB$DEFAULT_SOURCE (suportando DEFAULT e =, inclusive CURRENT_DATE e domínios). Parâmetros com valor padrão já aparecem preenchidos no Depurador e na aba Executar, respeitando NULL explícito quando o checkbox NULL é marcado.',
+      },
+      {
+        kind: 'fix',
+        title: 'Avaliador de expressões e condições PSQL reescrito com lógica SQL de 3 valores',
+        description:
+          'Corrigido o bug que descartava parcelas em expressões encadeadas como COALESCE(a, 0) + COALESCE(b, 0). Adicionado suporte completo a precedência esquerda-direita, unário negativo, propagação de NULL em aritmética/concatenação, NOT (NULL = x), IS [NOT] DISTINCT FROM, IN/NOT IN, BETWEEN, LIKE, CONTAINING, STARTING WITH, CASE/IIF/DECODE/NULLIF, CAST, EXTRACT, SUBSTRING, TRIM, DATEADD/DATEDIFF, ROUND meio-para-fora e delegação automática ao Firebird para UDFs desconhecidas e EXISTS.',
+      },
+      {
+        kind: 'feature',
+        title: 'Execução real de EXECUTE PROCEDURE (... RETURNING_VALUES) e [FOR] EXECUTE STATEMENT',
+        description:
+          'Chamadas EXECUTE PROCEDURE com RETURNING_VALUES agora são interpretadas recursivamente em modo seguro (sem aplicar DML), e consultas dinâmicas em EXECUTE STATEMENT / FOR EXECUTE STATEMENT (inclusive com parâmetros nomeados :=) são avaliadas e executadas ao vivo no Firebird.',
+      },
+      {
+        kind: 'fix',
+        title: 'Variáveis sem dois-pontos (:), ROW_COUNT, AS CURSOR, labels e escala NUMERIC no Watch',
+        description:
+          'O depurador agora resolve automaticamente variáveis PSQL referenciadas sem ":" quando o Firebird retorna Column unknown, rastreia ROW_COUNT/SQLCODE/GDSCODE, remove AS CURSOR em FOR SELECT, ignora DECLARE FUNCTION/PROCEDURE do Firebird 3+ antes do BEGIN principal, suporta LEAVE/CONTINUE com rótulos e formata variáveis no Watch e no hover com a escala exata de NUMERIC/DECIMAL e datas DD/MM/AAAA.',
+      },
+    ],
+  },
+  {
     version: '1.17.0',
     date: '2026-12-18',
     headline:

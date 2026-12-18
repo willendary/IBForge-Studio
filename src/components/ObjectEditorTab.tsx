@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play,
   Save,
@@ -33,13 +33,12 @@ import {
   generateTriggerDDL,
   generateViewDDL,
 } from '../engine/ddlGenerator';
-import { createPsqlDebugSessionAsync } from '../engine/psqlDebugger';
+import { createPsqlDebugSessionAsync, formatParamDefaultForInput } from '../engine/psqlDebugger';
 import { trackTelemetryEvent } from '../engine/telemetry';
 import { quoteSqlIdentifier } from '../engine/databaseProfile';
 import {
-  formatTemporalDisplay,
+  formatDebugVariableDisplay,
   isDateType,
-  isTemporalType,
   isTimestampType,
   isTimeType,
   parseEditedCellInput,
@@ -54,23 +53,54 @@ import { ResolvedSqlDefinition } from '../engine/sqlGoToDefinition';
 function extractDeclaredVarTypes(body: string): Record<string, string> {
   const map: Record<string, string> = {};
   const cleanBody = stripSqlComments(body);
-  const regex = /\bDECLARE\s+(?:VARIABLE\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s+([^;=]+?)(?=\s*(?:=|DEFAULT|;))/gi;
+  // Stop at the main BEGIN while skipping Firebird 3+ DECLARE FUNCTION/PROCEDURE blocks
+  let headerPart = cleanBody;
+  const mainBeginMatch = cleanBody.match(/\bBEGIN\b/i);
+  if (mainBeginMatch && mainBeginMatch.index !== undefined && !/\bDECLARE\s+(?:FUNCTION|PROCEDURE)\b/i.test(cleanBody.slice(0, mainBeginMatch.index))) {
+    headerPart = cleanBody.slice(0, mainBeginMatch.index);
+  }
+  const regex = /\bDECLARE\s+(?:VARIABLE\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s+([^;=]+?)(?=\s*(?:=|DEFAULT\b|;))/gi;
   let match: RegExpExecArray | null;
-  while ((match = regex.exec(cleanBody)) !== null) {
+  while ((match = regex.exec(headerPart)) !== null) {
     const name = match[1].toUpperCase();
+    if (name === 'FUNCTION' || name === 'PROCEDURE' || name === 'CURSOR' || name === 'EXTERNAL') {
+      continue;
+    }
     const rawType = match[2].replace(/\s+/g, ' ').trim();
-    if (name && rawType) {
+    if (name && rawType && !/\bCURSOR\s+FOR\b/i.test(rawType)) {
       map[name] = rawType;
     }
   }
   return map;
 }
 
-function getParamPlaceholder(dataType: string): string {
+function getParamPlaceholder(dataType: string, defaultValue?: string): string {
+  if (defaultValue) {
+    const cleaned = defaultValue.trim().replace(/^(?:DEFAULT\s+|=\s*)/i, '').trim();
+    if (cleaned) return `padrão: ${cleaned}`;
+  }
   if (isDateType(dataType)) return 'DD/MM/AAAA';
   if (isTimestampType(dataType)) return 'DD/MM/AAAA HH:MM:SS';
   if (isTimeType(dataType)) return 'HH:MM:SS';
   return dataType;
+}
+
+function buildInitialParamState(
+  proc: FirebirdDatabase['procedures'][number] | undefined,
+  db: FirebirdDatabase
+): { inputs: Record<string, string>; nulls: Record<string, boolean> } {
+  const inputs: Record<string, string> = {};
+  const nulls: Record<string, boolean> = {};
+  if (!proc) return { inputs, nulls };
+  for (const p of proc.params.filter((x) => x.direction === 'IN')) {
+    const resolvedType = resolveDomainDataType(p.dataType, db);
+    const formatted = formatParamDefaultForInput(p.defaultValue, resolvedType);
+    inputs[p.name] = formatted.value;
+    if (formatted.isNull) {
+      nulls[p.name] = true;
+    }
+  }
+  return { inputs, nulls };
 }
 
 interface ObjectEditorTabProps {
@@ -102,16 +132,47 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
   const proc = category === 'PROCEDURE' ? db.procedures.find((p) => p.name === objectName) : undefined;
   const [procTab, setProcTab] = useState<'SOURCE' | 'EXEC' | 'DEBUG' | 'DEPS' | 'DDL'>('SOURCE');
   const [procBody, setProcBody] = useState(proc?.body || '');
-  const [procParamInputs, setProcParamInputs] = useState<Record<string, string>>(() => {
-    const map: Record<string, string> = {};
-    proc?.params
-      .filter((p) => p.direction === 'IN')
-      .forEach((p) => {
-        map[p.name] = p.defaultValue ?? '';
-      });
-    return map;
-  });
-  const [procParamNulls, setProcParamNulls] = useState<Record<string, boolean>>({});
+  const [procParamInputs, setProcParamInputs] = useState<Record<string, string>>(
+    () => buildInitialParamState(proc, db).inputs
+  );
+  const [procParamNulls, setProcParamNulls] = useState<Record<string, boolean>>(
+    () => buildInitialParamState(proc, db).nulls
+  );
+  const lastProcKeyRef = useRef<string>(proc ? `${db.id}:${proc.name}` : '');
+  const procDefaultsSignature = proc
+    ? proc.params
+        .filter((p) => p.direction === 'IN')
+        .map((p) => `${p.name}=${p.defaultValue ?? ''}`)
+        .join('|')
+    : '';
+
+  useEffect(() => {
+    if (!proc) return;
+    const key = `${db.id}:${proc.name}`;
+    const initial = buildInitialParamState(proc, db);
+    if (lastProcKeyRef.current !== key) {
+      lastProcKeyRef.current = key;
+      setProcBody(proc.body || '');
+      setProcParamInputs(initial.inputs);
+      setProcParamNulls(initial.nulls);
+      setDebugSession(null);
+      setProcParamError(null);
+      return;
+    }
+    // Metadata refresh on same procedure: fill newly discovered defaults for untouched empty fields
+    setProcParamInputs((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [k, v] of Object.entries(initial.inputs)) {
+        if ((next[k] === undefined || next[k] === '') && v !== '') {
+          next[k] = v;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [db, proc, procDefaultsSignature]);
+
   const [procParamError, setProcParamError] = useState<string | null>(null);
   const [procResult, setProcResult] = useState<QueryResult | null>(null);
   const [debugBreakpoints, setDebugBreakpoints] = useState<number[]>([]);
@@ -202,6 +263,11 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
       const raw = procParamInputs[p.name] ?? '';
       const resolvedType = resolveDomainDataType(p.dataType, db);
       if (raw.trim() === '') {
+        // When user leaves a defaulted parameter blank without checking NULL, omit it so the
+        // debugger/Firebird evaluates the declared parameter default (e.g. CURRENT_DATE, 'T').
+        if (p.defaultValue && p.defaultValue.trim() !== '') {
+          continue;
+        }
         values[p.name] = null;
         continue;
       }
@@ -396,12 +462,16 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
       }
       setProcParamError(null);
       const args = inParams
-        .map((param) =>
-          toFirebirdSqlLiteral(
+        .map((param) => {
+          if (!(param.name in parsed.values) && param.defaultValue) {
+            const rawDef = param.defaultValue.trim().replace(/^(?:DEFAULT\s+|=\s*)/i, '').trim();
+            if (rawDef) return rawDef;
+          }
+          return toFirebirdSqlLiteral(
             parsed.values[param.name] ?? null,
             resolveDomainDataType(param.dataType, db)
-          )
-        )
+          );
+        })
         .join(', ');
       const call = outParams.length > 0
         ? `SELECT * FROM ${proc.name}(${args})`
@@ -486,6 +556,9 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                       {inParams.map((p) => (
                         <div key={p.name}>
                           {p.name} <span className="text-slate-500">{p.dataType}</span>
+                          {p.defaultValue && (
+                            <span className="text-emerald-700 dark:text-emerald-400"> = {p.defaultValue}</span>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -569,7 +642,7 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                               setProcParamError(null);
                               setProcParamInputs((prev) => ({ ...prev, [p.name]: e.target.value }));
                             }}
-                            placeholder={isNullChecked ? 'NULL' : getParamPlaceholder(resolvedType)}
+                            placeholder={isNullChecked ? 'NULL' : getParamPlaceholder(resolvedType, p.defaultValue)}
                             className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded font-mono disabled:opacity-50"
                           />
                         </div>
@@ -617,14 +690,13 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                                 const outMatch = outParams.find((op) => op.name.toUpperCase() === c.name.toUpperCase());
                                 const cellType = resolveDomainDataType(outMatch?.dataType || c.dataType, db);
                                 const cellVal = r[c.name];
+                                const formattedCell = formatDebugVariableDisplay(cellVal ?? null, cellType);
                                 return (
                                   <td key={c.name} className="px-3 py-2">
-                                    {cellVal === null || cellVal === undefined ? (
+                                    {formattedCell === null ? (
                                       <span className="italic text-slate-400">NULL</span>
-                                    ) : isTemporalType(cellType) ? (
-                                      formatTemporalDisplay(cellVal, cellType)
                                     ) : (
-                                      String(cellVal)
+                                      formattedCell
                                     )}
                                   </td>
                                 );
@@ -730,7 +802,7 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                             setProcParamError(null);
                             setProcParamInputs((prev) => ({ ...prev, [p.name]: e.target.value }));
                           }}
-                          placeholder={isNullChecked ? 'NULL' : getParamPlaceholder(resolvedType)}
+                          placeholder={isNullChecked ? 'NULL' : getParamPlaceholder(resolvedType, p.defaultValue)}
                           className="w-32 px-2 py-0.5 font-mono text-xs border border-slate-200 dark:border-slate-700 rounded bg-slate-50 dark:bg-slate-900 disabled:opacity-50"
                         />
                         <label className="inline-flex items-center gap-0.5 text-[10px] text-slate-500 cursor-pointer" title="Enviar NULL">
@@ -822,14 +894,13 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                         ) : (
                           Object.entries(activeFrame.variables).map(([k, v]) => {
                             const changed = Boolean(activeFrame.changedVars?.includes(k));
-                            const varMeta = debugHoverVariables?.[k] ?? Object.values(debugHoverVariables || {}).find((_, idx) => Object.keys(debugHoverVariables || {})[idx].toUpperCase() === k.toUpperCase());
+                            const varMeta =
+                              debugHoverVariables?.[k] ??
+                              Object.entries(debugHoverVariables || {}).find(
+                                ([key]) => key.toUpperCase() === k.toUpperCase()
+                              )?.[1];
                             const varType = resolveDomainDataType(varMeta?.dataType, db);
-                            const displayVal =
-                              v === null || v === undefined
-                                ? null
-                                : isTemporalType(varType)
-                                  ? formatTemporalDisplay(v, varType)
-                                  : String(v);
+                            const displayVal = formatDebugVariableDisplay(v ?? null, varType);
                             return (
                               <div
                                 key={k}
@@ -838,18 +909,26 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                                 }`}
                               >
                                 <span className="flex items-center gap-1.5 min-w-0">
-                                  <span className="text-blue-800 dark:text-blue-300 font-medium truncate">
+                                  <span
+                                    title={varMeta?.dataType ? `${k}: ${varMeta.dataType}` : k}
+                                    className="text-blue-800 dark:text-blue-300 font-medium truncate"
+                                  >
                                     {k}
                                   </span>
+                                  {varMeta?.dataType && (
+                                    <span className="hidden xl:inline text-[10px] text-slate-400 dark:text-slate-500 truncate max-w-[92px]">
+                                      {varMeta.dataType}
+                                    </span>
+                                  )}
                                   {changed && (
-                                    <span className="px-1 py-0.2 text-[9px] font-sans font-semibold rounded bg-amber-200/80 dark:bg-amber-800/70 text-amber-900 dark:text-amber-200">
+                                    <span className="px-1 py-0.2 text-[9px] font-sans font-semibold rounded bg-amber-200/80 dark:bg-amber-800/70 text-amber-900 dark:text-amber-200 shrink-0">
                                       alterada
                                     </span>
                                   )}
                                 </span>
                                 <span
                                   title={displayVal === null ? 'NULL' : displayVal}
-                                  className="text-slate-800 dark:text-slate-200 truncate max-w-[160px]"
+                                  className="text-slate-800 dark:text-slate-200 truncate max-w-[160px] shrink-0"
                                 >
                                   {displayVal === null ? <i className="text-slate-400">NULL</i> : displayVal}
                                 </span>
@@ -893,12 +972,7 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                                 {Object.entries(row).map(([colName, val], cIdx) => {
                                   const outParam = outParams.find((op) => op.name.toUpperCase() === colName.toUpperCase());
                                   const colType = resolveDomainDataType(outParam?.dataType, db);
-                                  const formatted =
-                                    val === null || val === undefined
-                                      ? null
-                                      : isTemporalType(colType)
-                                        ? formatTemporalDisplay(val, colType)
-                                        : String(val);
+                                  const formatted = formatDebugVariableDisplay(val ?? null, colType);
                                   return (
                                     <td key={cIdx} className="px-2 py-1 truncate max-w-[140px]">
                                       {formatted === null ? <i className="text-slate-400">NULL</i> : formatted}
