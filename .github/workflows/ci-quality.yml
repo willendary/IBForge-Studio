@@ -33,22 +33,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fb_version: ['3.0', '4.0', '5.0']
+        include:
+          - fb_version: '3.0'
+            fb_tag: '3'
+          - fb_version: '4.0'
+            fb_tag: '4'
+          - fb_version: '5.0'
+            fb_tag: '5'
     services:
       firebird:
-        image: firebirdsql/firebird:${{ matrix.fb_version }}
+        image: firebirdsql/firebird:${{ matrix.fb_tag }}
         env:
           FIREBIRD_ROOT_PASSWORD: masterkey
-          ISC_PASSWORD: masterkey
-          FIREBIRD_DATABASE: ibforge_ci.fdb
-          ENABLE_LEGACY_CLIENT_AUTH: 'true'
+          FIREBIRD_DATABASE: /var/lib/firebird/data/ibforge_ci.fdb
+          FIREBIRD_DATABASE_DEFAULT_CHARSET: UTF8
+          FIREBIRD_USE_LEGACY_AUTH: 'true'
         ports:
           - 3050:3050
         options: >-
-          --health-cmd="sh -c 'echo \"SHOW VERSION;\" | isql -q -u SYSDBA -p masterkey localhost:/var/lib/firebird/data/ibforge_ci.fdb'"
+          --health-cmd="/opt/firebird/bin/isql -b -q -u SYSDBA -p masterkey localhost:/var/lib/firebird/data/ibforge_ci.fdb -i /dev/null"
           --health-interval=10s
           --health-timeout=5s
-          --health-retries=10
+          --health-retries=12
           --health-start-period=10s
     steps:
       - uses: actions/checkout@v4
