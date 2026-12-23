@@ -59,7 +59,7 @@ jobs:
       - name: Check if GitHub Release should be published
         id: release-check
         if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const fs = require('fs');
@@ -109,7 +109,7 @@ jobs:
 
       - name: Keep only the 3 newest development artifacts
         if: steps.upload-artifact.outcome == 'success'
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const { owner, repo } = context.repo;
