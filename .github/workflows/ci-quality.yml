@@ -38,16 +38,18 @@ jobs:
       firebird:
         image: firebirdsql/firebird:${{ matrix.fb_version }}
         env:
+          FIREBIRD_ROOT_PASSWORD: masterkey
           ISC_PASSWORD: masterkey
           FIREBIRD_DATABASE: ibforge_ci.fdb
           ENABLE_LEGACY_CLIENT_AUTH: 'true'
         ports:
           - 3050:3050
         options: >-
-          --health-cmd="isql-fb -user SYSDBA -password masterkey -q /var/lib/firebird/data/ibforge_ci.fdb <<< 'SELECT 1 FROM RDB$DATABASE;' || exit 1"
+          --health-cmd="sh -c 'echo \"SHOW VERSION;\" | isql -q -u SYSDBA -p masterkey localhost:/var/lib/firebird/data/ibforge_ci.fdb'"
           --health-interval=10s
           --health-timeout=5s
           --health-retries=10
+          --health-start-period=10s
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

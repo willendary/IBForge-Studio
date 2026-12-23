@@ -700,8 +700,8 @@ END`,
     [],
     {
       runQuery: async (sql) => {
-        if (/SELECT CURRENT_DATE FROM RDB\$DATABASE/i.test(sql)) {
-          return makeQueryResult([{ EXPR_RESULT: '2026-12-18' }]);
+        if (/SELECT\s*\(?\s*CURRENT_DATE\s*\)?(?:\s+AS\s+\w+)?\s+FROM\s+RDB\$DATABASE/i.test(sql)) {
+          return makeQueryResult([{ VAL: '2026-12-18' }]);
         }
         if (/FROM ENCAMINHARECIBOS WHERE NUMEROENCAMINHARECIBO IN \(445110\)/i.test(sql)) {
           return makeQueryResult([
