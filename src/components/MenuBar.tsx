@@ -79,7 +79,8 @@ export type IdeToolAction =
   | 'toggle-zen-mode'
   | 'logs-diagnostics'
   | 'keybindings-config'
-  | 'ai-assistant-config';
+  | 'ai-assistant-config'
+  | 'toggle-ai-panel';
 
 interface MenuBarProps {
   darkMode: boolean;
@@ -92,6 +93,7 @@ interface MenuBarProps {
   updateDownloadState?: UpdateDownloadState;
   showEnvironmentGlow?: boolean;
   zenMode?: boolean;
+  aiPanelOpen?: boolean;
 }
 
 interface MenuGroup {
@@ -163,7 +165,8 @@ const MENUS: MenuGroup[] = [
     items: [
       { label: 'Preferências, Temas e Efeitos Visuais...', action: 'system-preferences' },
       { label: 'Atalhos de Teclado Customizáveis...', action: 'keybindings-config' },
-      { label: 'Assistente IA (Opt-In / Desativado por Padrão)...', action: 'ai-assistant-config' },
+      { label: 'Painel Assistente IA (Chat DBA)', shortcut: 'Ctrl+Shift+I', action: 'toggle-ai-panel' },
+      { label: 'Configurações do Assistente IA (OpenCode)...', action: 'ai-assistant-config' },
       { label: 'Alternar Modo Zen (Foco Total)', shortcut: 'Ctrl+Shift+Z', action: 'toggle-zen-mode' },
       { label: 'Logs & Pacote de Diagnóstico...', action: 'logs-diagnostics', dividerBefore: true },
       { label: 'O que há de novo...', action: 'whats-new', dividerBefore: true },
@@ -185,6 +188,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   updateDownloadState,
   showEnvironmentGlow = true,
   zenMode = false,
+  aiPanelOpen = false,
 }) => {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const openMenuRef = useRef<string | null>(null);
@@ -496,6 +500,22 @@ export const MenuBar: React.FC<MenuBarProps> = ({
               <span className="hidden xl:inline">Atualizações</span>
             </button>
           )}
+
+          <button
+            type="button"
+            data-testid="toggle-ai-panel-btn"
+            onClick={() => onAction('toggle-ai-panel')}
+            title="Abrir / Ocultar Painel do Assistente IA (Ctrl+Shift+I)"
+            aria-pressed={aiPanelOpen}
+            className={`px-2.5 py-1 text-xs font-semibold rounded border flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+              aiPanelOpen
+                ? 'bg-blue-50 dark:bg-blue-950/60 border-blue-400 dark:border-blue-600 text-blue-700 dark:text-blue-300'
+                : 'bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+            <span>Assistente IA</span>
+          </button>
 
           <button
             type="button"

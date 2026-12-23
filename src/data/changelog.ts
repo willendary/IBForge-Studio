@@ -17,6 +17,38 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.19.0',
+    date: '2026-12-23',
+    headline:
+      'Evolução completa da IDE: abertura maximizada, Database Explorer compacto, editor limpo estilo IBExpert para Procedures/Triggers/Views e Agente DBA com IA (OpenCode) e proteção SQL em 3 níveis',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Painel Assistente IA sempre acessível + Agente DBA integrado ao OpenCode',
+        description:
+          'Novo painel lateral direito redimensionável (Ctrl+Shift+I) com histórico de conversas, blocos SQL com syntax highlighting (Copiar, Editor, Executar), resultados de SELECT em tabela inline e 8 ferramentas reais de inspeção do banco ativo (tabelas, FKs, procedures, triggers, views, planos e SELECTs). Funciona no Electron (.exe) e via proxy local seguro com OpenCode Zen/Console, Ollama e APIs OpenAI-compatíveis.',
+      },
+      {
+        kind: 'feature',
+        title: 'Sistema independente de segurança SQL em 3 níveis + Auditoria completa',
+        description:
+          'Classificador determinístico no código valida todo SQL antes da execução: Categoria 1 (SELECT/WITH somente leitura) pode executar automaticamente; Categoria 2 (INSERT/UPDATE/DELETE com WHERE/DDL) exige card explícito de aprovação; Categoria 3 (DROP/TRUNCATE/DELETE ou UPDATE sem WHERE) exige digitar o nome exato do objeto afetado, verifica integridade (fingerprint) do comando e registra tudo no histórico de Auditoria.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Editor SQL limpo estilo IBExpert para Procedures, Triggers e Views',
+        description:
+          'Abrir uma Procedure, Trigger ou View agora exibe diretamente o editor de código completo (CREATE OR ALTER ...) ocupando toda a área útil, com atalhos Ctrl+S/F9 para compilar, painel organizado de erros com linha/coluna, busca/substituição (Ctrl+F/Ctrl+H) e preservação automática de alterações não salvas ao alternar entre abas.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Inicialização maximizada e barra lateral esquerda (Explorer) otimizada',
+        description:
+          'A janela principal agora inicia sempre maximizada respeitando a área útil do monitor. O Database Explorer recebeu tipografia compacta, ícones semânticos por tipo de objeto, subtítulo com caminho do .FDB, tooltips completos e botões de ação revelados ao passar o mouse para maximizar a leitura de nomes longos.',
+      },
+    ],
+  },
+  {
     version: '1.18.0',
     date: '2026-12-18',
     headline:

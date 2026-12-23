@@ -2,15 +2,19 @@ import express from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const require = createRequire(import.meta.url);
+const { createAiProvider } = require('./electron/aiProvider.cjs');
 const DATA_DIR = process.env.IBFORGE_DATA_DIR
   ? path.resolve(process.env.IBFORGE_DATA_DIR)
   : path.resolve(__dirname, '.local');
 const WORKSPACE_FILE = path.join(DATA_DIR, 'workspace.json');
+const AI_CONFIG_FILE = path.join(DATA_DIR, 'ai-config.json');
 
 const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const LOCAL_TOKEN_COOKIE = 'ibforge_local_token';
@@ -143,6 +147,63 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Erro ao consultar atualizações.' });
     }
+  });
+
+  // Real OpenCode / Ollama / OpenAI-compatible AI Assistant proxy routes
+  const aiProvider = createAiProvider({
+    configFile: AI_CONFIG_FILE,
+    allowLocalCipher: true,
+    env: process.env,
+  });
+
+  app.get('/api/ai/config', (_req, res) => {
+    try {
+      res.json({ ok: true, config: aiProvider.getConfig() });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Erro ao ler configuração IA.' });
+    }
+  });
+
+  app.post('/api/ai/config', (req, res) => {
+    try {
+      ensureDataDir();
+      const result = aiProvider.setConfig(req.body || {});
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Erro ao salvar configuração IA.' });
+    }
+  });
+
+  app.post('/api/ai/test', async (req, res) => {
+    try {
+      const result = await aiProvider.testConnection(req.body || {});
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Erro ao testar conexão IA.' });
+    }
+  });
+
+  app.post('/api/ai/models', async (req, res) => {
+    try {
+      const result = await aiProvider.listModels(req.body || {});
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Erro ao listar modelos IA.' });
+    }
+  });
+
+  app.post('/api/ai/chat', async (req, res) => {
+    try {
+      const result = await aiProvider.chat(req.body || {});
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Erro na requisição de chat IA.' });
+    }
+  });
+
+  app.post('/api/ai/cancel', (req, res) => {
+    const requestId = req.body && typeof req.body.requestId === 'string' ? req.body.requestId : '';
+    res.json(aiProvider.cancelRequest(requestId));
   });
 
   if (process.env.NODE_ENV === 'production') {

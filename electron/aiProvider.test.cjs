@@ -94,4 +94,130 @@ describe('electron/aiProvider OpenCode Zen provider', () => {
     assert.match(msg, /Free usage limit reached/);
     assert.match(extractErrorMessage(401, '<html>'), /Chave API inválida/);
   });
+
+  it('supports OPENCODE_API_KEY env fallback and persists tuning parameters', () => {
+    const configFile = tempConfigFile();
+    const ai = createAiProvider({
+      configFile,
+      safeStorage: fakeSafeStorage,
+      env: { OPENCODE_API_KEY: 'oc_env_secret_key' },
+    });
+    const res = ai.setConfig({
+      enabled: true,
+      provider: 'opencode',
+      temperature: 0.35,
+      maxTokens: 2048,
+      timeoutMs: 45000,
+      autoExecuteReadOnly: false,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.config.hasApiKey, true);
+    assert.equal(res.config.apiKeySource, 'env');
+    assert.equal(res.config.temperature, 0.35);
+    assert.equal(res.config.maxTokens, 2048);
+    assert.equal(res.config.timeoutMs, 45000);
+    assert.equal(res.config.autoExecuteReadOnly, false);
+  });
+
+  it('supports multi-turn chat with tool_calls, testConnection, and request cancellation over local HTTP mock', async () => {
+    const http = require('http');
+    let lastReqBody = null;
+    const server = http.createServer((req, res) => {
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'deepseek-v4.1-flash', type: 'chat' }] }));
+        return;
+      }
+      if (req.url === '/v1/chat/completions') {
+        let raw = '';
+        req.on('data', (c) => (raw += c));
+        req.on('end', () => {
+          lastReqBody = JSON.parse(raw);
+          if (lastReqBody.messages.some((m) => String(m.content || '').includes('SLOW_CANCEL'))) {
+            setTimeout(() => {
+              if (!res.writableEnded) {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'late' } }] }));
+              }
+            }, 3000);
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              model: 'deepseek-v4.1-flash',
+              choices: [
+                {
+                  finish_reason: 'tool_calls',
+                  message: {
+                    role: 'assistant',
+                    content: '',
+                    tool_calls: [
+                      {
+                        id: 'call_1',
+                        type: 'function',
+                        function: { name: 'list_objects', arguments: '{"category":"TABLE"}' },
+                      },
+                    ],
+                  },
+                },
+              ],
+            })
+          );
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+
+    try {
+      const ai = createAiProvider({
+        configFile: tempConfigFile(),
+        safeStorage: fakeSafeStorage,
+      });
+      ai.setConfig({
+        enabled: true,
+        provider: 'ollama',
+        endpoint: `http://127.0.0.1:${port}/v1/chat/completions`,
+        model: 'deepseek-v4.1-flash',
+      });
+
+      const testRes = await ai.testConnection();
+      assert.equal(testRes.ok, true);
+      assert.equal(testRes.modelCount, 1);
+
+      const chatRes = await ai.chat({
+        requestId: 'req-tool-1',
+        messages: [{ role: 'user', content: 'Liste as tabelas password=supersecret' }],
+        tools: [
+          {
+            type: 'function',
+            function: { name: 'list_objects', description: 'List objects', parameters: { type: 'object' } },
+          },
+        ],
+      });
+      assert.equal(chatRes.ok, true);
+      assert.equal(chatRes.message.tool_calls.length, 1);
+      assert.equal(chatRes.message.tool_calls[0].function.name, 'list_objects');
+      assert.ok(!JSON.stringify(lastReqBody).includes('supersecret'));
+
+      // Verify in-flight cancellation
+      const slowPromise = ai.chat({
+        requestId: 'req-cancel-1',
+        messages: [{ role: 'user', content: 'SLOW_CANCEL' }],
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const cancelRes = ai.cancelRequest('req-cancel-1');
+      assert.equal(cancelRes.canceled, true);
+      const slowOutcome = await slowPromise;
+      assert.equal(slowOutcome.ok, false);
+      assert.equal(slowOutcome.canceled, true);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
 });

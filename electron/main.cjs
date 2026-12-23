@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, nativeImage, safeStorage, dialog, shell } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, nativeImage, safeStorage, dialog, shell, screen } = require('electron');
 const http = require('http');
 const https = require('https');
 const fs = require('fs');
@@ -1352,10 +1352,14 @@ function startEmbeddedServer() {
 function createWindow(url) {
   const minSplashVisibleMs = 2400;
   const appIcon = getAppIcon();
+  const display = screen.getPrimaryDisplay();
+  const workArea = display && display.workArea ? display.workArea : { x: 0, y: 0, width: 1440, height: 900 };
 
   mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 900,
+    x: workArea.x,
+    y: workArea.y,
+    width: workArea.width,
+    height: workArea.height,
     minWidth: 1024,
     minHeight: 680,
     show: false,
@@ -1405,23 +1409,28 @@ function createWindow(url) {
     const elapsedVisible = splashShownAt ? Date.now() - splashShownAt : 0;
     const waitMs = Math.max(0, minSplashVisibleMs - elapsedVisible);
 
+    const showMaximizedMain = () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (appIcon) mainWindow.setIcon(appIcon);
+      mainWindow.maximize();
+      mainWindow.show();
+      if (!mainWindow.isMaximized()) {
+        mainWindow.maximize();
+      }
+      mainWindow.focus();
+    };
+
     setTimeout(() => {
       if (splashWindow && !splashWindow.isDestroyed()) {
         splashWindow.webContents.executeJavaScript('window.__closeSplash && window.__closeSplash()').catch(() => {});
         setTimeout(() => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            if (appIcon) mainWindow.setIcon(appIcon);
-            mainWindow.show();
-            mainWindow.focus();
-          }
+          showMaximizedMain();
           if (splashWindow && !splashWindow.isDestroyed()) {
             splashWindow.close();
           }
         }, 320);
-      } else if (mainWindow && !mainWindow.isDestroyed()) {
-        if (appIcon) mainWindow.setIcon(appIcon);
-        mainWindow.show();
-        mainWindow.focus();
+      } else {
+        showMaximizedMain();
       }
     }, waitMs);
   };
@@ -1573,6 +1582,18 @@ function registerLoggerAndAiIpc() {
 
   ipcMain.handle('ibforge:ai-analyze', async (_event, payload) => {
     return aiProvider.analyze(payload || {});
+  });
+
+  ipcMain.handle('ibforge:ai-chat', async (_event, payload) => {
+    return aiProvider.chat(payload || {});
+  });
+
+  ipcMain.handle('ibforge:ai-cancel', (_event, requestId) => {
+    return aiProvider.cancelRequest(requestId);
+  });
+
+  ipcMain.handle('ibforge:ai-test', async (_event, draft) => {
+    return aiProvider.testConnection(draft || {});
   });
 
   ipcMain.handle('ibforge:ai-list-models', async (_event, draft) => {

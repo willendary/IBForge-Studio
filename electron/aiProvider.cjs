@@ -2,11 +2,12 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const https = require('https');
+const crypto = require('crypto');
 
 const AI_PROVIDERS = ['ollama', 'openai-compatible', 'opencode'];
 
-// Defaults per provider. OpenCode Zen is an OpenAI-compatible gateway
-// (https://opencode.ai/zen) authenticated with an OpenCode API key.
+// Defaults per provider. OpenCode Zen / Console are OpenAI-compatible gateways
+// authenticated with an OpenCode API key (Bearer token).
 const PROVIDER_PRESETS = {
   ollama: {
     endpoint: 'http://127.0.0.1:11434/v1/chat/completions',
@@ -24,17 +25,27 @@ const PROVIDER_PRESETS = {
 
 const DEFAULT_CONFIG = {
   enabled: false,
-  provider: 'ollama', // 'ollama' | 'openai-compatible' | 'opencode'
-  endpoint: PROVIDER_PRESETS.ollama.endpoint,
-  model: PROVIDER_PRESETS.ollama.model,
+  provider: 'opencode', // 'opencode' | 'ollama' | 'openai-compatible'
+  endpoint: PROVIDER_PRESETS.opencode.endpoint,
+  model: PROVIDER_PRESETS.opencode.model,
   sendSchemaContext: false,
   hasApiKey: false,
+  temperature: 0.2,
+  maxTokens: 4096,
+  timeoutMs: 60000,
+  autoExecuteReadOnly: true,
 };
 
 const REQUEST_TIMEOUT_MS = 60000;
 
 function normalizeProvider(value) {
-  return AI_PROVIDERS.includes(value) ? value : 'ollama';
+  return AI_PROVIDERS.includes(value) ? value : 'opencode';
+}
+
+function clampNumber(val, min, max, fallback) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, num));
 }
 
 /**
@@ -135,26 +146,90 @@ function isAllowedAiEndpoint(rawUrl) {
   return { ok: true, parsed };
 }
 
-function sanitizePromptContext(payload = {}) {
-  const cleanText = (v, maxLen = 6000) =>
-    String(v || '')
-      .replace(/(password\s*[:=]\s*)(['"]?)[^'"\s,;)]+\2/gi, '$1[REDACTED]')
-      .replace(/(api[_-]?key\s*[:=]\s*)(['"]?)[^'"\s,;)]+\2/gi, '$1[REDACTED]')
-      .slice(0, maxLen);
+function redactSecrets(text, maxLen = 16000) {
+  return String(text || '')
+    .replace(/(password\s*[:=]\s*)(['"]?)[^'"\s,;)]+\2/gi, '$1[REDACTED]')
+    .replace(/(api[_-]?key\s*[:=]\s*)(['"]?)[^'"\s,;)]+\2/gi, '$1[REDACTED]')
+    .slice(0, maxLen);
+}
 
+function sanitizePromptContext(payload = {}) {
   return {
     task: String(payload.task || 'diagnose_error'),
-    sql: cleanText(payload.sql, 6000),
-    errorText: cleanText(payload.errorText, 2000),
-    planText: cleanText(payload.planText, 2000),
-    firebirdVersion: cleanText(payload.firebirdVersion, 60),
-    schemaSummary: payload.includeSchema ? cleanText(payload.schemaSummary, 4000) : '',
+    sql: redactSecrets(payload.sql, 6000),
+    errorText: redactSecrets(payload.errorText, 2000),
+    planText: redactSecrets(payload.planText, 2000),
+    firebirdVersion: redactSecrets(payload.firebirdVersion, 60),
+    schemaSummary: payload.includeSchema ? redactSecrets(payload.schemaSummary, 4000) : '',
   };
 }
 
-function createAiProvider({ configFile, safeStorage }) {
+/**
+ * Local AES-256-GCM fallback encryption for non-Electron server mode (e.g. local
+ * Express server.ts). Keys are stored with 0600 permissions in a local data file.
+ */
+function createLocalCipher(configFile) {
+  if (!configFile) return null;
+  const keyFile = path.join(path.dirname(configFile), '.ai-local.key');
+  const getKey = () => {
+    fs.mkdirSync(path.dirname(keyFile), { recursive: true });
+    if (fs.existsSync(keyFile)) {
+      const hex = fs.readFileSync(keyFile, 'utf-8').trim();
+      const buf = Buffer.from(hex, 'hex');
+      if (buf.length === 32) return buf;
+    }
+    const fresh = crypto.randomBytes(32);
+    fs.writeFileSync(keyFile, fresh.toString('hex'), { encoding: 'utf-8', mode: 0o600 });
+    return fresh;
+  };
+  return {
+    isEncryptionAvailable: () => true,
+    encryptString: (plaintext) => {
+      const key = getKey();
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+      const enc = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      return Buffer.concat([iv, tag, enc]);
+    },
+    decryptString: (buf) => {
+      if (!Buffer.isBuffer(buf) || buf.length < 29) return '';
+      const key = getKey();
+      const iv = buf.subarray(0, 12);
+      const tag = buf.subarray(12, 28);
+      const enc = buf.subarray(28);
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
+    },
+  };
+}
+
+function createAiProvider({ configFile, safeStorage, allowLocalCipher = false, env = process.env }) {
+  const effectiveStorage = safeStorage || (allowLocalCipher ? createLocalCipher(configFile) : null);
+  const activeRequests = new Map();
+
+  function getEnvApiKey(provider) {
+    if (provider === 'opencode') {
+      return String((env && env.OPENCODE_API_KEY) || '').trim();
+    }
+    return '';
+  }
+
   function readRaw() {
     if (!configFile || !fs.existsSync(configFile)) {
+      const envOpenCodeKey = getEnvApiKey('opencode');
+      if (envOpenCodeKey && allowLocalCipher) {
+        return {
+          ...DEFAULT_CONFIG,
+          enabled: true,
+          provider: 'opencode',
+          endpoint: PROVIDER_PRESETS.opencode.endpoint,
+          model: PROVIDER_PRESETS.opencode.model,
+          sendSchemaContext: true,
+          encryptedApiKey: '',
+        };
+      }
       return { ...DEFAULT_CONFIG, encryptedApiKey: '' };
     }
     try {
@@ -164,35 +239,50 @@ function createAiProvider({ configFile, safeStorage }) {
         ...parsed,
         enabled: Boolean(parsed.enabled),
         sendSchemaContext: Boolean(parsed.sendSchemaContext),
+        temperature: clampNumber(parsed.temperature, 0, 1.5, DEFAULT_CONFIG.temperature),
+        maxTokens: Math.round(clampNumber(parsed.maxTokens, 256, 16384, DEFAULT_CONFIG.maxTokens)),
+        timeoutMs: Math.round(clampNumber(parsed.timeoutMs, 5000, 180000, DEFAULT_CONFIG.timeoutMs)),
+        autoExecuteReadOnly:
+          parsed.autoExecuteReadOnly !== undefined ? Boolean(parsed.autoExecuteReadOnly) : true,
       };
     } catch {
       return { ...DEFAULT_CONFIG, encryptedApiKey: '' };
     }
   }
 
-  function decryptKey(raw) {
-    if (!raw.encryptedApiKey) return '';
-    try {
-      const buf = Buffer.from(raw.encryptedApiKey, 'base64');
-      if (safeStorage && safeStorage.isEncryptionAvailable && safeStorage.isEncryptionAvailable()) {
-        return safeStorage.decryptString(buf);
+  function decryptKey(raw, providerOverride) {
+    const prov = normalizeProvider(providerOverride || raw.provider);
+    if (raw.encryptedApiKey) {
+      try {
+        const buf = Buffer.from(raw.encryptedApiKey, 'base64');
+        if (effectiveStorage && effectiveStorage.isEncryptionAvailable && effectiveStorage.isEncryptionAvailable()) {
+          const decrypted = effectiveStorage.decryptString(buf);
+          if (decrypted) return decrypted;
+        }
+      } catch {
+        // fall through to env fallback
       }
-      return '';
-    } catch {
-      return '';
     }
+    return getEnvApiKey(prov);
   }
 
   function getConfig() {
     const raw = readRaw();
     const provider = normalizeProvider(raw.provider);
+    const hasEnvKey = Boolean(getEnvApiKey(provider));
     return {
       enabled: Boolean(raw.enabled),
       provider,
       endpoint: raw.endpoint || PROVIDER_PRESETS[provider].endpoint,
       model: raw.model || PROVIDER_PRESETS[provider].model,
       sendSchemaContext: Boolean(raw.sendSchemaContext),
-      hasApiKey: Boolean(raw.encryptedApiKey),
+      hasApiKey: Boolean(raw.encryptedApiKey) || hasEnvKey,
+      apiKeySource: raw.encryptedApiKey ? 'stored' : hasEnvKey ? 'env' : 'none',
+      temperature: clampNumber(raw.temperature, 0, 1.5, DEFAULT_CONFIG.temperature),
+      maxTokens: Math.round(clampNumber(raw.maxTokens, 256, 16384, DEFAULT_CONFIG.maxTokens)),
+      timeoutMs: Math.round(clampNumber(raw.timeoutMs, 5000, 180000, DEFAULT_CONFIG.timeoutMs)),
+      autoExecuteReadOnly:
+        raw.autoExecuteReadOnly !== undefined ? Boolean(raw.autoExecuteReadOnly) : true,
     };
   }
 
@@ -216,8 +306,8 @@ function createAiProvider({ configFile, safeStorage }) {
     if (update.clearApiKey) {
       encryptedApiKey = '';
     } else if (typeof update.apiKey === 'string' && update.apiKey.trim()) {
-      if (safeStorage && safeStorage.isEncryptionAvailable && safeStorage.isEncryptionAvailable()) {
-        encryptedApiKey = safeStorage.encryptString(update.apiKey.trim()).toString('base64');
+      if (effectiveStorage && effectiveStorage.isEncryptionAvailable && effectiveStorage.isEncryptionAvailable()) {
+        encryptedApiKey = effectiveStorage.encryptString(update.apiKey.trim()).toString('base64');
       } else {
         return { ok: false, error: 'Criptografia do sistema indisponível para armazenar a chave de API com segurança.' };
       }
@@ -232,6 +322,24 @@ function createAiProvider({ configFile, safeStorage }) {
       ).trim(),
       sendSchemaContext:
         update.sendSchemaContext !== undefined ? Boolean(update.sendSchemaContext) : Boolean(prev.sendSchemaContext),
+      temperature:
+        update.temperature !== undefined
+          ? clampNumber(update.temperature, 0, 1.5, DEFAULT_CONFIG.temperature)
+          : clampNumber(prev.temperature, 0, 1.5, DEFAULT_CONFIG.temperature),
+      maxTokens:
+        update.maxTokens !== undefined
+          ? Math.round(clampNumber(update.maxTokens, 256, 16384, DEFAULT_CONFIG.maxTokens))
+          : Math.round(clampNumber(prev.maxTokens, 256, 16384, DEFAULT_CONFIG.maxTokens)),
+      timeoutMs:
+        update.timeoutMs !== undefined
+          ? Math.round(clampNumber(update.timeoutMs, 5000, 180000, DEFAULT_CONFIG.timeoutMs))
+          : Math.round(clampNumber(prev.timeoutMs, 5000, 180000, DEFAULT_CONFIG.timeoutMs)),
+      autoExecuteReadOnly:
+        update.autoExecuteReadOnly !== undefined
+          ? Boolean(update.autoExecuteReadOnly)
+          : prev.autoExecuteReadOnly !== undefined
+            ? Boolean(prev.autoExecuteReadOnly)
+            : true,
       encryptedApiKey,
     };
 
@@ -242,11 +350,20 @@ function createAiProvider({ configFile, safeStorage }) {
     return { ok: true, config: getConfig() };
   }
 
-  function sendJson(urlObj, { method, headers, body, timeoutMs }) {
+  function sendJson(urlObj, { method, headers, body, timeoutMs, requestId }) {
     return new Promise((resolve) => {
+      let settled = false;
+      const done = (result) => {
+        if (settled) return;
+        settled = true;
+        if (requestId) activeRequests.delete(requestId);
+        resolve(result);
+      };
+
       const client = urlObj.protocol === 'https:' ? https : http;
       const finalHeaders = { Accept: 'application/json', ...headers };
       if (body !== undefined) finalHeaders['Content-Length'] = Buffer.byteLength(body);
+
       const req = client.request(
         {
           hostname: urlObj.hostname,
@@ -262,19 +379,37 @@ function createAiProvider({ configFile, safeStorage }) {
           res.on('data', (chunk) => {
             data += chunk;
           });
-          res.on('end', () => resolve({ statusCode: res.statusCode || 0, data }));
+          res.on('end', () => done({ statusCode: res.statusCode || 0, data }));
         }
       );
+
+      if (requestId) {
+        activeRequests.set(requestId, {
+          cancel: () => {
+            req.destroy();
+            done({ canceled: true, error: 'Requisição cancelada pelo usuário.' });
+          },
+        });
+      }
+
       req.on('timeout', () => {
         req.destroy();
-        resolve({ error: `Tempo esgotado (${Math.round(timeoutMs / 1000)}s) aguardando resposta do provedor de IA.` });
+        done({ error: `Tempo esgotado (${Math.round(timeoutMs / 1000)}s) aguardando resposta do provedor de IA.` });
       });
       req.on('error', (err) => {
-        resolve({ error: `Falha ao conectar ao provedor de IA: ${err.message}` });
+        done({ error: `Falha ao conectar ao provedor de IA: ${err.message}` });
       });
       if (body !== undefined) req.write(body);
       req.end();
     });
+  }
+
+  function cancelRequest(requestId) {
+    if (!requestId) return { ok: false, canceled: false };
+    const entry = activeRequests.get(String(requestId));
+    if (!entry) return { ok: true, canceled: false };
+    entry.cancel();
+    return { ok: true, canceled: true };
   }
 
   function buildAuthHeaders(apiKey) {
@@ -295,7 +430,9 @@ function createAiProvider({ configFile, safeStorage }) {
     if (!check.ok) return { ok: false, error: check.reason };
 
     const apiKey =
-      typeof draft.apiKey === 'string' && draft.apiKey.trim() ? draft.apiKey.trim() : decryptKey(raw);
+      typeof draft.apiKey === 'string' && draft.apiKey.trim()
+        ? draft.apiKey.trim()
+        : decryptKey(raw, provider);
     const res = await sendJson(check.parsed, {
       method: 'GET',
       headers: buildAuthHeaders(apiKey),
@@ -308,7 +445,6 @@ function createAiProvider({ configFile, safeStorage }) {
       const list = Array.isArray(json && json.data) ? json.data : Array.isArray(json && json.models) ? json.models : [];
       const models = list
         .filter((m) => m && (m.id || m.name || m.model))
-        // Only chat models are useful here (skip embeddings, image, tts...).
         .filter((m) => !m.type || String(m.type).toLowerCase() === 'chat')
         .map((m) => ({
           id: String(m.id || m.model || m.name),
@@ -318,6 +454,169 @@ function createAiProvider({ configFile, safeStorage }) {
       return { ok: true, models };
     } catch {
       return { ok: false, error: 'Resposta inválida (JSON) ao listar modelos.' };
+    }
+  }
+
+  /**
+   * Tests connectivity and authentication with the configured or draft AI provider.
+   */
+  async function testConnection(draft = {}) {
+    const started = Date.now();
+    const raw = readRaw();
+    const provider = normalizeProvider(draft.provider !== undefined ? draft.provider : raw.provider);
+    const endpoint = resolveChatCompletionsUrl(
+      String(draft.endpoint || raw.endpoint || PROVIDER_PRESETS[provider].endpoint).trim()
+    );
+    const check = isAllowedAiEndpoint(endpoint);
+    if (!check.ok) return { ok: false, error: check.reason };
+
+    const apiKey =
+      typeof draft.apiKey === 'string' && draft.apiKey.trim()
+        ? draft.apiKey.trim()
+        : decryptKey(raw, provider);
+    if (provider === 'opencode' && !apiKey) {
+      return {
+        ok: false,
+        error: 'Informe a chave API do OpenCode (https://opencode.ai/auth) para testar a conexão.',
+      };
+    }
+
+    const modelsRes = await listModels({ provider, endpoint, apiKey });
+    const latencyMs = Date.now() - started;
+    if (modelsRes.ok) {
+      return {
+        ok: true,
+        provider,
+        endpoint,
+        latencyMs,
+        modelCount: (modelsRes.models || []).length,
+        models: modelsRes.models || [],
+        message: `Conexão validada (${latencyMs} ms · ${(modelsRes.models || []).length} modelos disponíveis).`,
+      };
+    }
+    return { ok: false, latencyMs, error: modelsRes.error || 'Falha ao testar conexão com a API de IA.' };
+  }
+
+  /**
+   * Multi-turn chat completion with OpenAI-compatible function/tool calling and cancellation.
+   */
+  async function chat(payload = {}) {
+    const raw = readRaw();
+    if (!raw.enabled) {
+      return {
+        ok: false,
+        error: 'Assistente IA desativado. Ative e configure sua chave API nas Configurações de IA.',
+      };
+    }
+
+    const provider = normalizeProvider(raw.provider);
+    const endpoint = resolveChatCompletionsUrl(raw.endpoint || PROVIDER_PRESETS[provider].endpoint);
+    const check = isAllowedAiEndpoint(endpoint);
+    if (!check.ok) {
+      return { ok: false, error: check.reason };
+    }
+
+    const apiKey = decryptKey(raw, provider);
+    if (provider === 'opencode' && !apiKey) {
+      return {
+        ok: false,
+        error: 'Informe a chave API do OpenCode (https://opencode.ai/auth) nas Configurações de IA.',
+      };
+    }
+
+    const rawMessages = Array.isArray(payload.messages) ? payload.messages : [];
+    if (rawMessages.length === 0) {
+      return { ok: false, error: 'Nenhuma mensagem informada para o assistente IA.' };
+    }
+
+    const sanitizedMessages = rawMessages.map((msg) => {
+      const clean = {
+        role: String(msg.role || 'user'),
+      };
+      if (msg.content !== undefined && msg.content !== null) {
+        clean.content = typeof msg.content === 'string' ? redactSecrets(msg.content, 32000) : msg.content;
+      } else {
+        clean.content = null;
+      }
+      if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+        clean.tool_calls = msg.tool_calls;
+      }
+      if (msg.tool_call_id) clean.tool_call_id = String(msg.tool_call_id);
+      if (msg.name) clean.name = String(msg.name);
+      return clean;
+    });
+
+    const requestBody = {
+      model: String(payload.model || raw.model || PROVIDER_PRESETS[provider].model).trim(),
+      temperature: clampNumber(
+        payload.temperature !== undefined ? payload.temperature : raw.temperature,
+        0,
+        1.5,
+        DEFAULT_CONFIG.temperature
+      ),
+      max_tokens: Math.round(
+        clampNumber(
+          payload.maxTokens !== undefined ? payload.maxTokens : raw.maxTokens,
+          256,
+          16384,
+          DEFAULT_CONFIG.maxTokens
+        )
+      ),
+      messages: sanitizedMessages,
+    };
+
+    if (Array.isArray(payload.tools) && payload.tools.length > 0) {
+      requestBody.tools = payload.tools;
+      requestBody.tool_choice = payload.toolChoice || 'auto';
+    }
+
+    const timeoutMs = Math.round(
+      clampNumber(
+        payload.timeoutMs !== undefined ? payload.timeoutMs : raw.timeoutMs,
+        5000,
+        180000,
+        REQUEST_TIMEOUT_MS
+      )
+    );
+
+    const res = await sendJson(check.parsed, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...buildAuthHeaders(apiKey) },
+      body: JSON.stringify(requestBody),
+      timeoutMs,
+      requestId: payload.requestId ? String(payload.requestId) : undefined,
+    });
+
+    if (res.canceled) return { ok: false, canceled: true, error: res.error };
+    if (res.error) return { ok: false, error: res.error };
+    if (res.statusCode >= 400) {
+      return { ok: false, error: extractErrorMessage(res.statusCode, res.data) };
+    }
+
+    try {
+      const json = JSON.parse(res.data);
+      const choice = json && Array.isArray(json.choices) ? json.choices[0] : null;
+      const msg = (choice && choice.message) || json.message || {};
+      const content = stripReasoning(msg.content || json.response || '');
+      const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+
+      if (!content && toolCalls.length === 0) {
+        return { ok: false, error: 'Resposta vazia recebida do provedor de IA.' };
+      }
+
+      return {
+        ok: true,
+        model: json.model || requestBody.model,
+        finishReason: (choice && choice.finish_reason) || 'stop',
+        usage: json.usage || undefined,
+        message: {
+          role: 'assistant',
+          content,
+          tool_calls: toolCalls,
+        },
+      };
+    } catch {
+      return { ok: false, error: 'Resposta inválida (JSON) recebida do provedor de IA.' };
     }
   }
 
@@ -336,7 +635,7 @@ function createAiProvider({ configFile, safeStorage }) {
       return { ok: false, error: check.reason };
     }
 
-    const apiKey = decryptKey(raw);
+    const apiKey = decryptKey(raw, provider);
     if (provider === 'opencode' && !apiKey) {
       return {
         ok: false,
@@ -374,7 +673,7 @@ function createAiProvider({ configFile, safeStorage }) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...buildAuthHeaders(apiKey) },
       body: bodyStr,
-      timeoutMs: REQUEST_TIMEOUT_MS,
+      timeoutMs: clampNumber(raw.timeoutMs, 5000, 180000, REQUEST_TIMEOUT_MS),
     });
     if (res.error) return { ok: false, error: res.error };
     if (res.statusCode >= 400) {
@@ -398,6 +697,9 @@ function createAiProvider({ configFile, safeStorage }) {
     getConfig,
     setConfig,
     analyze,
+    chat,
+    cancelRequest,
+    testConnection,
     listModels,
   };
 }

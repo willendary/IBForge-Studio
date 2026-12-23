@@ -14,6 +14,10 @@ import {
   ListTree,
   Table2,
   Variable,
+  AlertCircle,
+  CheckCircle2,
+  X,
+  Sparkles,
 } from 'lucide-react';
 import {
   DebugSession,
@@ -103,10 +107,60 @@ function buildInitialParamState(
   return { inputs, nulls };
 }
 
+function buildEditableProcedureSource(proc: FirebirdDatabase['procedures'][number]): string {
+  return generateProcedureDDL(proc, true).replace(/\^\s*$/, '').trim();
+}
+
+function buildEditableTriggerSource(trg: FirebirdDatabase['triggers'][number]): string {
+  return generateTriggerDDL(trg, true).replace(/\^\s*$/, '').trim();
+}
+
+function buildEditableViewSource(view: FirebirdDatabase['views'][number]): string {
+  return generateViewDDL(view).trim();
+}
+
+/**
+ * Extracts the PSQL body (from first DECLARE/BEGIN after top-level AS) from a full
+ * CREATE [OR ALTER] PROCEDURE / TRIGGER script so the PSQL debugger and metadata
+ * cache stay synchronized even when the user edits the complete DDL in IBExpert mode.
+ */
+function extractBodyFromDdlSource(source: string, fallbackBody: string): string {
+  const trimmed = source.trim().replace(/\^\s*$/, '').trim();
+  if (!/^\s*(?:CREATE(?:\s+OR\s+ALTER)?|ALTER|RECREATE)\s+(?:PROCEDURE|TRIGGER)\b/i.test(trimmed)) {
+    return trimmed;
+  }
+  const asMatch = trimmed.match(/\bAS\b\s*([\s\S]*)$/i);
+  if (asMatch && asMatch[1]) {
+    return asMatch[1].trim();
+  }
+  return fallbackBody;
+}
+
+function extractViewSelectFromDdl(source: string, fallbackSql: string): string {
+  const trimmed = source.trim().replace(/;\s*$/, '').trim();
+  if (!/^\s*(?:CREATE(?:\s+OR\s+ALTER)?|ALTER|RECREATE)\s+VIEW\b/i.test(trimmed)) {
+    return trimmed;
+  }
+  const asMatch = trimmed.match(/\bAS\b\s*([\s\S]*)$/i);
+  if (asMatch && asMatch[1]) {
+    return asMatch[1].trim().replace(/;\s*$/, '').trim();
+  }
+  return fallbackSql;
+}
+
+function parseFirebirdErrorLocation(errorText: string): { line?: number; column?: number } {
+  const match = errorText.match(/\bline\s+(\d+)\s*,\s*column\s+(\d+)/i);
+  if (!match) return {};
+  return { line: Number(match[1]), column: Number(match[2]) };
+}
+
 interface ObjectEditorTabProps {
   db: FirebirdDatabase;
   category: ObjectCategory;
   objectName: string;
+  draftSource?: string;
+  onDraftChange?: (draft: string, isDirty: boolean) => void;
+  onAskAiAboutCode?: (prompt: string) => void;
   onUpdateDb: (updater: (db: FirebirdDatabase) => FirebirdDatabase, traceMsg: string) => void;
   onOpenInSql: (sql: string) => void;
   onRunSql: (sql: string) => Promise<QueryResult>;
@@ -117,21 +171,42 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
   db,
   category,
   objectName,
+  draftSource,
+  onDraftChange,
+  onAskAiAboutCode,
   onUpdateDb,
   onOpenInSql,
   onRunSql,
   onNavigateToDefinition,
 }) => {
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [compileError, setCompileError] = useState<string | null>(null);
+  const [compiling, setCompiling] = useState(false);
   const flashSaved = (msg: string) => {
     setSavedNotice(msg);
-    setTimeout(() => setSavedNotice(null), 2400);
+    setTimeout(() => setSavedNotice(null), 3200);
   };
 
   // --- PROCEDURE EDITOR + PSQL DEBUGGER ---
   const proc = category === 'PROCEDURE' ? db.procedures.find((p) => p.name === objectName) : undefined;
+  const baselineProcSource = useMemo(() => (proc ? buildEditableProcedureSource(proc) : ''), [proc]);
   const [procTab, setProcTab] = useState<'SOURCE' | 'EXEC' | 'DEBUG' | 'DEPS' | 'DDL'>('SOURCE');
-  const [procBody, setProcBody] = useState(proc?.body || '');
+  const [procSource, setProcSource] = useState<string>(() =>
+    draftSource !== undefined ? draftSource : baselineProcSource
+  );
+  const procBody = useMemo(
+    () => extractBodyFromDdlSource(procSource, proc?.body || ''),
+    [procSource, proc?.body]
+  );
+  const isProcDirty = proc ? procSource !== baselineProcSource : false;
+  const handleProcSourceChange = useCallback(
+    (next: string) => {
+      setProcSource(next);
+      setCompileError(null);
+      onDraftChange?.(next, next !== baselineProcSource);
+    },
+    [baselineProcSource, onDraftChange]
+  );
   const [procParamInputs, setProcParamInputs] = useState<Record<string, string>>(
     () => buildInitialParamState(proc, db).inputs
   );
@@ -152,11 +227,12 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
     const initial = buildInitialParamState(proc, db);
     if (lastProcKeyRef.current !== key) {
       lastProcKeyRef.current = key;
-      setProcBody(proc.body || '');
+      setProcSource(draftSource !== undefined ? draftSource : buildEditableProcedureSource(proc));
       setProcParamInputs(initial.inputs);
       setProcParamNulls(initial.nulls);
       setDebugSession(null);
       setProcParamError(null);
+      setCompileError(null);
       return;
     }
     // Metadata refresh on same procedure: fill newly discovered defaults for untouched empty fields
@@ -171,7 +247,7 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
       }
       return changed ? next : prev;
     });
-  }, [db, proc, procDefaultsSignature]);
+  }, [db, draftSource, proc, procDefaultsSignature]);
 
   const [procParamError, setProcParamError] = useState<string | null>(null);
   const [procResult, setProcResult] = useState<QueryResult | null>(null);
@@ -182,8 +258,24 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
 
   // --- VIEW EDITOR ---
   const view = category === 'VIEW' ? db.views.find((v) => v.name === objectName) : undefined;
+  const baselineViewSource = useMemo(() => (view ? buildEditableViewSource(view) : ''), [view]);
   const [viewTab, setViewTab] = useState<'SOURCE' | 'DATA' | 'DEPS' | 'DDL'>('SOURCE');
-  const [viewSql, setViewSql] = useState(view?.sql || '');
+  const [viewSource, setViewSource] = useState<string>(() =>
+    draftSource !== undefined ? draftSource : baselineViewSource
+  );
+  const viewSql = useMemo(
+    () => extractViewSelectFromDdl(viewSource, view?.sql || ''),
+    [viewSource, view?.sql]
+  );
+  const isViewDirty = view ? viewSource !== baselineViewSource : false;
+  const handleViewSourceChange = useCallback(
+    (next: string) => {
+      setViewSource(next);
+      setCompileError(null);
+      onDraftChange?.(next, next !== baselineViewSource);
+    },
+    [baselineViewSource, onDraftChange]
+  );
   const [viewData, setViewData] = useState<QueryResult | null>(null);
 
   // Live RDB$DEPENDENCIES for Procedure / View (#65)
@@ -222,9 +314,26 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
 
   // --- TRIGGER EDITOR ---
   const trigger = category === 'TRIGGER' ? db.triggers.find((t) => t.name === objectName) : undefined;
-  const [trgBody, setTrgBody] = useState(trigger?.body || '');
+  const baselineTrgSource = useMemo(() => (trigger ? buildEditableTriggerSource(trigger) : ''), [trigger]);
+  const [trgTab, setTrgTab] = useState<'SOURCE' | 'DDL'>('SOURCE');
+  const [trgSource, setTrgSource] = useState<string>(() =>
+    draftSource !== undefined ? draftSource : baselineTrgSource
+  );
+  const trgBody = useMemo(
+    () => extractBodyFromDdlSource(trgSource, trigger?.body || ''),
+    [trgSource, trigger?.body]
+  );
+  const isTrgDirty = trigger ? trgSource !== baselineTrgSource : false;
   const [trgActive, setTrgActive] = useState(trigger?.active ?? true);
   const [trgPosition, setTrgPosition] = useState(trigger?.position ?? 0);
+  const handleTrgSourceChange = useCallback(
+    (next: string) => {
+      setTrgSource(next);
+      setCompileError(null);
+      onDraftChange?.(next, next !== baselineTrgSource);
+    },
+    [baselineTrgSource, onDraftChange]
+  );
 
   // --- DOMAIN EDITOR ---
   const domain = category === 'DOMAIN' ? db.domains.find((d) => d.name === objectName) : undefined;
@@ -432,26 +541,39 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
     return result;
   }, [category, db, proc, procBody, debugSession, parseProcParams]);
 
-  // RENDER PROCEDURE
+  // RENDER PROCEDURE (IBExpert-style clean full-screen SQL editor)
   if (category === 'PROCEDURE' && proc) {
     const inParams = proc.params.filter((p) => p.direction === 'IN');
     const outParams = proc.params.filter((p) => p.direction === 'OUT');
     const activeFrame = debugSession ? debugSession.steps[debugSession.currentStepIndex] : null;
+    const errLoc = compileError ? parseFirebirdErrorLocation(compileError) : {};
 
     const handleCompileProc = async () => {
-      const ddl = generateProcedureDDL({ ...proc, body: procBody });
-      const result = await onRunSql(ddl);
-      if (!result.success) {
-        flashSaved(`Erro ao compilar: ${result.error || 'falha no Firebird'}`);
-        return;
+      if (compiling) return;
+      setCompiling(true);
+      setCompileError(null);
+      try {
+        const trimmed = procSource.trim().replace(/\^\s*$/, '').trim();
+        const ddlToRun = /^\s*(?:CREATE(?:\s+OR\s+ALTER)?|ALTER|RECREATE)\s+PROCEDURE\b/i.test(trimmed)
+          ? trimmed
+          : generateProcedureDDL({ ...proc, body: trimmed }, true).replace(/\^\s*$/, '').trim();
+        const result = await onRunSql(ddlToRun);
+        if (!result.success) {
+          setCompileError(result.error || 'Falha ao compilar procedure no Firebird.');
+          return;
+        }
+        const nextBody = extractBodyFromDdlSource(ddlToRun, procBody);
+        onUpdateDb((prev) => {
+          const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
+          const target = next.procedures.find((p) => p.name === proc.name);
+          if (target) target.body = nextBody;
+          return next;
+        }, `CREATE OR ALTER PROCEDURE ${proc.name}`);
+        onDraftChange?.(procSource, false);
+        flashSaved(`Compilada às ${new Date().toLocaleTimeString('pt-BR')}`);
+      } finally {
+        setCompiling(false);
       }
-      onUpdateDb((prev) => {
-        const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
-        const target = next.procedures.find((p) => p.name === proc.name);
-        if (target) target.body = procBody;
-        return next;
-      }, `CREATE OR ALTER PROCEDURE ${proc.name}`);
-      flashSaved(`Procedure ${proc.name} compilada com sucesso.`);
     };
 
     const handleRunProc = async () => {
@@ -484,108 +606,130 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
     };
 
     return (
-      <div className="flex flex-col h-full min-h-0">
-        <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <div className="flex items-center gap-2">
-              <h2 className="font-display font-bold text-sm font-mono text-slate-900 dark:text-slate-100">
-                {proc.name}
-              </h2>
-              <span className="text-xs text-slate-500">
-                Stored Procedure · {inParams.length} IN · {outParams.length} OUT
+      <div
+        className="flex flex-col h-full min-h-0 bg-white dark:bg-slate-950"
+        onKeyDown={(e) => {
+          if (procTab === 'SOURCE' && ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's')) {
+            e.preventDefault();
+            void handleCompileProc();
+          }
+        }}
+      >
+        {/* Single compact IBExpert-style toolbar & mode bar */}
+        <div className="px-2.5 h-9 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0 overflow-hidden">
+          <div className="flex items-center gap-1.5 flex-1 min-w-0 overflow-x-auto">
+            <span className="font-mono font-bold text-xs text-slate-900 dark:text-slate-100 truncate max-w-[160px] shrink-0" title={proc.name}>
+              {proc.name}
+            </span>
+            <span className="text-[10.5px] font-mono text-slate-400 hidden 2xl:inline shrink-0">
+              {inParams.length} IN / {outParams.length} OUT
+            </span>
+            {isProcDirty && (
+              <span
+                data-testid="object-dirty-indicator"
+                className="text-[10px] font-medium text-amber-700 dark:text-amber-400 shrink-0 whitespace-nowrap"
+              >
+                ● Alterado
               </span>
-            </div>
-            {proc.description && <p className="text-xs text-slate-500 mt-0.5">{proc.description}</p>}
-          </div>
-          <div className="flex items-center gap-2">
-            {savedNotice && <span className="text-xs text-emerald-700 dark:text-emerald-400 font-medium">{savedNotice}</span>}
-            <button
-              type="button"
-              onClick={handleCompileProc}
-              className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded flex items-center gap-1.5"
+            )}
+            <div
+              role="tablist"
+              aria-label="Modos da procedure"
+              className="flex items-center gap-0.5 ml-1 pl-2 border-l border-slate-200 dark:border-slate-800 shrink-0"
             >
-              <Save className="w-3.5 h-3.5" /> Compilar
-            </button>
+              {(
+                [
+                  { id: 'SOURCE', label: 'Código' },
+                  { id: 'EXEC', label: 'Executar' },
+                  { id: 'DEBUG', label: 'Depurar' },
+                  { id: 'DEPS', label: 'Dependências' },
+                  { id: 'DDL', label: 'DDL' },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={procTab === t.id}
+                  onClick={() => setProcTab(t.id)}
+                  className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    procTab === t.id
+                      ? 'bg-blue-100/90 dark:bg-blue-950/80 text-blue-800 dark:text-blue-300'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0 pl-1.5 border-l border-slate-200/70 dark:border-slate-800/70">
+            {savedNotice && (
+              <span className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium flex items-center gap-1 whitespace-nowrap">
+                <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                {savedNotice}
+              </span>
+            )}
+            {onAskAiAboutCode && (
+              <button
+                type="button"
+                onClick={() =>
+                  onAskAiAboutCode(
+                    `Analise a stored procedure ${proc.name} atualmente aberta no editor, identifique possíveis bugs ou gargalos de performance e sugira melhorias.`
+                  )
+                }
+                title="Analisar esta procedure com o Assistente IA"
+                className="px-2 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/50 border border-blue-200/80 dark:border-blue-800/80 rounded flex items-center gap-1 whitespace-nowrap"
+              >
+                <Sparkles className="w-3 h-3" aria-hidden="true" />
+                <span className="hidden 2xl:inline">Analisar IA</span>
+                <span className="2xl:hidden">IA</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleStartDebug}
-              className="px-3 py-1.5 text-xs font-medium text-amber-900 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 hover:bg-amber-100 rounded flex items-center gap-1.5"
+              title="Iniciar depurador PSQL passo a passo"
+              className="px-2 py-1 text-[11px] font-medium text-amber-900 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 hover:bg-amber-100 rounded flex items-center gap-1 whitespace-nowrap"
             >
-              <Bug className="w-3.5 h-3.5" /> Depurar PSQL
+              <Bug className="w-3 h-3" aria-hidden="true" /> Depurar
+            </button>
+            <button
+              type="button"
+              disabled={compiling}
+              onClick={() => void handleCompileProc()}
+              title="Compilar / Salvar alterações no Firebird (Ctrl+S ou F9)"
+              data-testid="object-compile-btn"
+              className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded flex items-center gap-1 whitespace-nowrap"
+            >
+              {compiling ? (
+                <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+              ) : (
+                <Save className="w-3 h-3" aria-hidden="true" />
+              )}
+              Compilar (F9)
             </button>
           </div>
         </div>
 
-        <div role="tablist" className="px-4 flex items-center gap-1 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
-          {(
-            [
-              { id: 'SOURCE', label: 'Código PSQL' },
-              { id: 'EXEC', label: 'Executar Procedure' },
-              { id: 'DEBUG', label: 'Depurador PSQL (Step-by-Step)' },
-              { id: 'DEPS', label: 'Dependências (RDB$)' },
-              { id: 'DDL', label: 'DDL' },
-            ] as const
-          ).map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              role="tab"
-              aria-selected={procTab === t.id}
-              onClick={() => setProcTab(t.id)}
-              className={`px-3 py-2 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
-                procTab === t.id
-                  ? 'border-blue-700 dark:border-blue-400 text-blue-800 dark:text-blue-300'
-                  : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="flex-1 min-h-0 overflow-auto p-4 bg-white dark:bg-slate-950">
+        {/* Full-area main workspace */}
+        <div
+          className={`flex-1 min-h-0 flex flex-col ${
+            procTab === 'SOURCE' || procTab === 'DDL' ? 'overflow-hidden' : 'overflow-auto p-4'
+          }`}
+        >
           {procTab === 'SOURCE' && (
-            <div className="h-full flex flex-col gap-3">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-                <div className="p-2.5 border border-slate-200 dark:border-slate-800 rounded">
-                  <div className="font-semibold text-slate-700 dark:text-slate-300 mb-1">Parâmetros de Entrada (IN)</div>
-                  {inParams.length === 0 ? (
-                    <div className="text-slate-400">Nenhum parâmetro de entrada</div>
-                  ) : (
-                    <div className="space-y-0.5 font-mono">
-                      {inParams.map((p) => (
-                        <div key={p.name}>
-                          {p.name} <span className="text-slate-500">{p.dataType}</span>
-                          {p.defaultValue && (
-                            <span className="text-emerald-700 dark:text-emerald-400"> = {p.defaultValue}</span>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                <div className="p-2.5 border border-slate-200 dark:border-slate-800 rounded">
-                  <div className="font-semibold text-slate-700 dark:text-slate-300 mb-1">Parâmetros de Retorno (OUT)</div>
-                  {outParams.length === 0 ? (
-                    <div className="text-slate-400">Nenhum parâmetro de saída</div>
-                  ) : (
-                    <div className="space-y-0.5 font-mono">
-                      {outParams.map((p) => (
-                        <div key={p.name}>
-                          {p.name} <span className="text-slate-500">{p.dataType}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-              <div className="flex-1 min-h-[260px]">
+            <div className="flex-1 min-h-0 flex flex-col">
+              <div className="flex-1 min-h-0">
                 <SqlCodeEditor
-                  value={procBody}
-                  onChange={setProcBody}
+                  value={procSource}
+                  onChange={handleProcSourceChange}
+                  onExecuteShortcut={() => void handleCompileProc()}
                   database={db}
                   documentKey={`proc:${db.id}:${proc.name}`}
                   onNavigateToDefinition={onNavigateToDefinition}
+                  minHeight="100%"
                   autocompleteVariables={[
                     ...proc.params.map((p) => ({
                       name: p.name,
@@ -598,9 +742,43 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
                       kind: 'VAR',
                     })),
                   ]}
-                  ariaLabel={`Corpo PSQL da procedure ${proc.name}`}
+                  ariaLabel={`Código SQL completo da procedure ${proc.name}`}
                 />
               </div>
+
+              {compileError && (
+                <div
+                  role="alert"
+                  data-testid="object-compile-error"
+                  className="shrink-0 max-h-36 overflow-auto px-3 py-2 bg-red-50 dark:bg-red-950/60 border-t border-red-300 dark:border-red-800 text-xs text-red-900 dark:text-red-200 flex items-start justify-between gap-3"
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-semibold flex items-center gap-2">
+                        <span>Erro de compilação em {proc.name}</span>
+                        {errLoc.line !== undefined && (
+                          <span className="font-mono text-[10.5px] text-red-700 dark:text-red-300">
+                            Linha {errLoc.line}
+                            {errLoc.column !== undefined ? `, Coluna ${errLoc.column}` : ''}
+                          </span>
+                        )}
+                      </div>
+                      <pre className="font-mono text-[11px] whitespace-pre-wrap break-words text-red-800 dark:text-red-200">
+                        {compileError}
+                      </pre>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCompileError(null)}
+                    aria-label="Fechar erro de compilação"
+                    className="p-0.5 text-red-500 hover:text-red-800 dark:hover:text-red-200 shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -1080,71 +1258,146 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
     );
   }
 
-  // RENDER VIEW
+  // RENDER VIEW (IBExpert-style clean full-screen SQL editor)
   if (category === 'VIEW' && view) {
+    const errLoc = compileError ? parseFirebirdErrorLocation(compileError) : {};
+    const handleCompileView = async () => {
+      if (compiling) return;
+      setCompiling(true);
+      setCompileError(null);
+      try {
+        const trimmed = viewSource.trim();
+        const ddlToRun = /^\s*(?:CREATE(?:\s+OR\s+ALTER)?|ALTER|RECREATE)\s+VIEW\b/i.test(trimmed)
+          ? trimmed
+          : generateViewDDL({ ...view, sql: trimmed });
+        const result = await onRunSql(ddlToRun);
+        if (!result.success) {
+          setCompileError(result.error || 'Falha ao compilar View no Firebird.');
+          return;
+        }
+        const nextSql = extractViewSelectFromDdl(ddlToRun, viewSql);
+        onUpdateDb((prev) => {
+          const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
+          const v = next.views.find((x) => x.name === view.name);
+          if (v) v.sql = nextSql;
+          return next;
+        }, `CREATE OR ALTER VIEW ${view.name}`);
+        onDraftChange?.(viewSource, false);
+        flashSaved(`Compilada às ${new Date().toLocaleTimeString('pt-BR')}`);
+      } finally {
+        setCompiling(false);
+      }
+    };
+
     return (
-      <div className="flex flex-col h-full min-h-0">
-        <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-          <div>
-            <h2 className="font-display font-bold text-sm font-mono">{view.name}</h2>
-            <p className="text-xs text-slate-500">{view.description || 'View Firebird'}</p>
+      <div
+        className="flex flex-col h-full min-h-0 bg-white dark:bg-slate-950"
+        onKeyDown={(e) => {
+          if (viewTab === 'SOURCE' && ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's')) {
+            e.preventDefault();
+            void handleCompileView();
+          }
+        }}
+      >
+        <div className="px-2.5 h-9 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0 overflow-hidden">
+          <div className="flex items-center gap-1.5 flex-1 min-w-0 overflow-x-auto">
+            <span className="font-mono font-bold text-xs text-slate-900 dark:text-slate-100 truncate max-w-[160px] shrink-0">
+              {view.name}
+            </span>
+            <span className="text-[10.5px] font-mono text-slate-400 hidden 2xl:inline shrink-0">VIEW</span>
+            {isViewDirty && (
+              <span data-testid="object-dirty-indicator" className="text-[10px] font-medium text-amber-700 dark:text-amber-400 shrink-0 whitespace-nowrap">
+                ● Alterado
+              </span>
+            )}
+            <div role="tablist" className="flex items-center gap-0.5 ml-1 pl-2 border-l border-slate-200 dark:border-slate-800 shrink-0">
+              {(['SOURCE', 'DATA', 'DEPS', 'DDL'] as const).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  role="tab"
+                  aria-selected={viewTab === t}
+                  onClick={() => setViewTab(t)}
+                  className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    viewTab === t
+                      ? 'bg-blue-100/90 dark:bg-blue-950/80 text-blue-800 dark:text-blue-300'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-slate-800/70'
+                  }`}
+                >
+                  {t === 'SOURCE' ? 'Código' : t === 'DATA' ? 'Dados' : t === 'DEPS' ? 'Dependências' : 'DDL'}
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="flex items-center gap-2">
-            {savedNotice && <span className="text-xs text-emerald-700">{savedNotice}</span>}
-            <button
-              type="button"
-              onClick={() => {
-                void onRunSql(generateViewDDL({ ...view, sql: viewSql })).then((result) => {
-                  if (!result.success) {
-                    flashSaved(`Erro ao compilar View: ${result.error || 'falha no Firebird'}`);
-                    return;
-                  }
-                  onUpdateDb((prev) => {
-                    const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
-                    const v = next.views.find((x) => x.name === view.name);
-                    if (v) v.sql = viewSql;
-                    return next;
-                  }, `CREATE OR ALTER VIEW ${view.name}`);
-                  flashSaved('View recompilada.');
-                });
-              }}
-              className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded flex items-center gap-1"
-            >
-              <Save className="w-3.5 h-3.5" /> Compilar View
-            </button>
+
+          <div className="flex items-center gap-1.5 shrink-0 pl-1.5 border-l border-slate-200/70 dark:border-slate-800/70">
+            {savedNotice && (
+              <span className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium flex items-center gap-1">
+                <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                {savedNotice}
+              </span>
+            )}
             <button
               type="button"
               onClick={() => onOpenInSql(`SELECT * FROM ${quoteSqlIdentifier(view.name)};`)}
-              className="px-3 py-1.5 text-xs border border-slate-200 dark:border-slate-700 rounded flex items-center gap-1"
+              className="px-2 py-1 text-[11px] border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded flex items-center gap-1 whitespace-nowrap"
             >
-              <Terminal className="w-3.5 h-3.5" /> Abrir no SQL
+              <Terminal className="w-3 h-3" aria-hidden="true" /> SQL
+            </button>
+            <button
+              type="button"
+              disabled={compiling}
+              onClick={() => void handleCompileView()}
+              data-testid="object-compile-btn"
+              className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded flex items-center gap-1 whitespace-nowrap"
+            >
+              {compiling ? <Loader2 className="w-3 h-3 animate-spin" /> : <Save className="w-3 h-3" />}
+              Compilar (F9)
             </button>
           </div>
         </div>
-        <div className="px-4 flex gap-1 border-b border-slate-200 dark:border-slate-800">
-          {(['SOURCE', 'DATA', 'DEPS', 'DDL'] as const).map((t) => (
-            <button
-              key={t}
-              type="button"
-              onClick={() => setViewTab(t)}
-              className={`px-3 py-2 text-xs font-medium border-b-2 ${
-                viewTab === t ? 'border-blue-700 text-blue-800 dark:text-blue-300' : 'border-transparent text-slate-500'
-              }`}
-            >
-              {t === 'SOURCE' ? 'Definição SQL' : t === 'DATA' ? 'Dados da View' : t === 'DEPS' ? 'Dependências (RDB$)' : 'DDL'}
-            </button>
-          ))}
-        </div>
-        <div className="flex-1 min-h-0 overflow-auto p-4">
+
+        <div
+          className={`flex-1 min-h-0 flex flex-col ${
+            viewTab === 'SOURCE' || viewTab === 'DDL' ? 'overflow-hidden' : 'overflow-auto p-4'
+          }`}
+        >
           {viewTab === 'SOURCE' && (
-            <SqlCodeEditor
-              value={viewSql}
-              onChange={setViewSql}
-              database={db}
-              documentKey={`view:${db.id}:${view.name}`}
-              onNavigateToDefinition={onNavigateToDefinition}
-              ariaLabel={`SQL da view ${view.name}`}
-            />
+            <div className="flex-1 min-h-0 flex flex-col">
+              <div className="flex-1 min-h-0">
+                <SqlCodeEditor
+                  value={viewSource}
+                  onChange={handleViewSourceChange}
+                  onExecuteShortcut={() => void handleCompileView()}
+                  database={db}
+                  documentKey={`view:${db.id}:${view.name}`}
+                  onNavigateToDefinition={onNavigateToDefinition}
+                  minHeight="100%"
+                  ariaLabel={`Código SQL completo da view ${view.name}`}
+                />
+              </div>
+              {compileError && (
+                <div
+                  role="alert"
+                  data-testid="object-compile-error"
+                  className="shrink-0 max-h-36 overflow-auto px-3 py-2 bg-red-50 dark:bg-red-950/60 border-t border-red-300 dark:border-red-800 text-xs text-red-900 dark:text-red-200 flex items-start justify-between gap-3"
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-semibold">
+                        Erro de compilação em {view.name}
+                        {errLoc.line !== undefined ? ` (Linha ${errLoc.line})` : ''}
+                      </div>
+                      <pre className="font-mono text-[11px] whitespace-pre-wrap break-words">{compileError}</pre>
+                    </div>
+                  </div>
+                  <button type="button" onClick={() => setCompileError(null)} aria-label="Fechar erro" className="p-0.5 text-red-500">
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
           )}
           {viewTab === 'DATA' && viewData && (
             <div className="border border-slate-200 dark:border-slate-800 rounded-md overflow-auto">
@@ -1201,88 +1454,214 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
             </div>
           )}
           {viewTab === 'DDL' && (
-            <SqlCodeEditor value={generateViewDDL({ ...view, sql: viewSql })} readOnly />
+            <div className="flex-1 min-h-0">
+              <SqlCodeEditor value={generateViewDDL({ ...view, sql: viewSql })} readOnly minHeight="100%" />
+            </div>
           )}
         </div>
       </div>
     );
   }
 
-  // RENDER TRIGGER
+  // RENDER TRIGGER (IBExpert-style clean full-screen SQL editor)
   if (category === 'TRIGGER' && trigger) {
+    const errLoc = compileError ? parseFirebirdErrorLocation(compileError) : {};
+    const handleCompileTrigger = async () => {
+      if (compiling) return;
+      setCompiling(true);
+      setCompileError(null);
+      try {
+        const trimmed = trgSource.trim().replace(/\^\s*$/, '').trim();
+        const ddlToRun = /^\s*(?:CREATE(?:\s+OR\s+ALTER)?|ALTER|RECREATE)\s+TRIGGER\b/i.test(trimmed)
+          ? trimmed
+          : generateTriggerDDL({ ...trigger, active: trgActive, position: trgPosition, body: trimmed }, true)
+              .replace(/\^\s*$/, '')
+              .trim();
+        const result = await onRunSql(ddlToRun);
+        if (!result.success) {
+          setCompileError(result.error || 'Falha ao compilar Trigger no Firebird.');
+          return;
+        }
+        const nextBody = extractBodyFromDdlSource(ddlToRun, trgBody);
+        const nextActive = /\bINACTIVE\b/i.test(ddlToRun.split(/\bAS\b/i)[0] || '') ? false : trgActive;
+        onUpdateDb((prev) => {
+          const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
+          const t = next.triggers.find((x) => x.name === trigger.name);
+          if (t) {
+            t.active = nextActive;
+            t.position = trgPosition;
+            t.body = nextBody;
+          }
+          return next;
+        }, `CREATE OR ALTER TRIGGER ${trigger.name}`);
+        onDraftChange?.(trgSource, false);
+        flashSaved(`Compilada às ${new Date().toLocaleTimeString('pt-BR')}`);
+      } finally {
+        setCompiling(false);
+      }
+    };
+
     return (
-      <div className="flex flex-col h-full min-h-0 p-4 space-y-3 overflow-auto">
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
-          <div>
-            <h2 className="font-display font-bold text-sm font-mono">{trigger.name}</h2>
-            <p className="text-xs text-slate-500">
-              {trigger.tableName ? `Tabela ${trigger.tableName}` : 'Database Trigger'} · {trigger.timing}{' '}
-              {trigger.events.join(' OR ')}
-            </p>
+      <div
+        className="flex flex-col h-full min-h-0 bg-white dark:bg-slate-950"
+        onKeyDown={(e) => {
+          if (trgTab === 'SOURCE' && ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's')) {
+            e.preventDefault();
+            void handleCompileTrigger();
+          }
+        }}
+      >
+        <div className="px-2.5 h-9 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0 overflow-hidden">
+          <div className="flex items-center gap-1.5 flex-1 min-w-0 overflow-x-auto">
+            <span className="font-mono font-bold text-xs text-slate-900 dark:text-slate-100 truncate max-w-[160px] shrink-0" title={trigger.name}>
+              {trigger.name}
+            </span>
+            <span className="text-[10.5px] font-mono text-slate-400 hidden 2xl:inline truncate">
+              {trigger.tableName ? trigger.tableName : 'DB'} · {trigger.timing} {trigger.events.join(' OR ')}
+            </span>
+            {isTrgDirty && (
+              <span data-testid="object-dirty-indicator" className="text-[10px] font-medium text-amber-700 dark:text-amber-400 shrink-0 whitespace-nowrap">
+                ● Alterado
+              </span>
+            )}
+            <div role="tablist" className="flex items-center gap-0.5 ml-1 pl-2 border-l border-slate-200 dark:border-slate-800 shrink-0">
+              {(['SOURCE', 'DDL'] as const).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  role="tab"
+                  aria-selected={trgTab === t}
+                  onClick={() => setTrgTab(t)}
+                  className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    trgTab === t
+                      ? 'bg-blue-100/90 dark:bg-blue-950/80 text-blue-800 dark:text-blue-300'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-slate-800/70'
+                  }`}
+                >
+                  {t === 'SOURCE' ? 'Código' : 'DDL'}
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="flex items-center gap-3 text-xs">
-            <label className="flex items-center gap-1.5">
-              <input type="checkbox" checked={trgActive} onChange={(e) => setTrgActive(e.target.checked)} />
+
+          <div className="flex items-center gap-2 text-[11px] shrink-0 pl-1.5 border-l border-slate-200/70 dark:border-slate-800/70">
+            {savedNotice && (
+              <span className="text-emerald-700 dark:text-emerald-400 font-medium flex items-center gap-1 whitespace-nowrap">
+                <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                {savedNotice}
+              </span>
+            )}
+            <label className="flex items-center gap-1 text-slate-600 dark:text-slate-300 cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={trgActive}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setTrgActive(checked);
+                  const updated = trgSource.replace(/\b(ACTIVE|INACTIVE)\b/i, checked ? 'ACTIVE' : 'INACTIVE');
+                  handleTrgSourceChange(updated);
+                }}
+                className="w-3 h-3"
+              />
               ACTIVE
             </label>
-            <label className="flex items-center gap-1.5">
-              Position:
+            <label className="hidden sm:flex items-center gap-1 text-slate-600 dark:text-slate-300 shrink-0">
+              Pos:
               <input
                 type="number"
                 value={trgPosition}
-                onChange={(e) => setTrgPosition(Number(e.target.value))}
-                className="w-16 px-2 py-1 border border-slate-200 dark:border-slate-700 rounded font-mono bg-white dark:bg-slate-950"
+                onChange={(e) => {
+                  const nextPos = Number(e.target.value);
+                  setTrgPosition(nextPos);
+                  const updated = trgSource.replace(/\bPOSITION\s+\d+/i, `POSITION ${nextPos}`);
+                  handleTrgSourceChange(updated);
+                }}
+                className="w-12 px-1.5 py-0.5 border border-slate-200 dark:border-slate-700 rounded font-mono text-[11px] bg-white dark:bg-slate-950"
               />
             </label>
+            {onAskAiAboutCode && (
+              <button
+                type="button"
+                onClick={() =>
+                  onAskAiAboutCode(
+                    `Analise a trigger ${trigger.name} atualmente aberta no editor, verifique riscos de recursão, performance ou integridade e sugira melhorias.`
+                  )
+                }
+                title="Analisar esta trigger com o Assistente IA"
+                className="px-2 py-1 text-[11px] font-medium text-violet-700 dark:text-violet-300 hover:bg-violet-50 dark:hover:bg-violet-950/50 border border-violet-200/80 dark:border-violet-800/80 rounded flex items-center gap-1 whitespace-nowrap"
+              >
+                <Sparkles className="w-3 h-3" aria-hidden="true" />
+                <span className="hidden lg:inline">IA</span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => {
-                const draft = { ...trigger, active: trgActive, position: trgPosition, body: trgBody };
-                void onRunSql(generateTriggerDDL(draft)).then((result) => {
-                  if (!result.success) {
-                    flashSaved(`Erro ao compilar Trigger: ${result.error || 'falha no Firebird'}`);
-                    return;
-                  }
-                  onUpdateDb((prev) => {
-                    const next: FirebirdDatabase = JSON.parse(JSON.stringify(prev));
-                    const t = next.triggers.find((x) => x.name === trigger.name);
-                    if (t) {
-                      t.active = trgActive;
-                      t.position = trgPosition;
-                      t.body = trgBody;
-                    }
-                    return next;
-                  }, `CREATE OR ALTER TRIGGER ${trigger.name}`);
-                  flashSaved('Trigger salva.');
-                });
-              }}
-              className="px-3 py-1.5 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded flex items-center gap-1"
+              disabled={compiling}
+              onClick={() => void handleCompileTrigger()}
+              data-testid="object-compile-btn"
+              title="Compilar / Salvar trigger (Ctrl+S ou F9)"
+              className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded flex items-center gap-1 whitespace-nowrap"
             >
-              <Save className="w-3.5 h-3.5" /> Compilar Trigger
+              {compiling ? <Loader2 className="w-3 h-3 animate-spin" /> : <Save className="w-3 h-3" />}
+              Compilar (F9)
             </button>
           </div>
         </div>
-        {savedNotice && <div className="text-xs text-emerald-700">{savedNotice}</div>}
-        <div className="flex-1 min-h-[240px]">
-          <SqlCodeEditor
-            value={trgBody}
-            onChange={setTrgBody}
-            database={db}
-            documentKey={`trg:${db.id}:${trigger.name}`}
-            onNavigateToDefinition={onNavigateToDefinition}
-            triggerTableName={trigger.tableName}
-            autocompleteVariables={Object.entries(extractDeclaredVarTypes(trgBody)).map(
-              ([name, dataType]) => ({
-                name,
-                dataType,
-                kind: 'VAR',
-              })
-            )}
-            ariaLabel={`Código da trigger ${trigger.name}`}
-          />
-        </div>
-        <div className="h-40">
-          <SqlCodeEditor value={generateTriggerDDL({ ...trigger, active: trgActive, position: trgPosition, body: trgBody })} readOnly />
+
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          {trgTab === 'SOURCE' ? (
+            <>
+              <div className="flex-1 min-h-0">
+                <SqlCodeEditor
+                  value={trgSource}
+                  onChange={handleTrgSourceChange}
+                  onExecuteShortcut={() => void handleCompileTrigger()}
+                  database={db}
+                  documentKey={`trg:${db.id}:${trigger.name}`}
+                  onNavigateToDefinition={onNavigateToDefinition}
+                  triggerTableName={trigger.tableName}
+                  minHeight="100%"
+                  autocompleteVariables={Object.entries(extractDeclaredVarTypes(trgBody)).map(
+                    ([name, dataType]) => ({
+                      name,
+                      dataType,
+                      kind: 'VAR',
+                    })
+                  )}
+                  ariaLabel={`Código SQL completo da trigger ${trigger.name}`}
+                />
+              </div>
+              {compileError && (
+                <div
+                  role="alert"
+                  data-testid="object-compile-error"
+                  className="shrink-0 max-h-36 overflow-auto px-3 py-2 bg-red-50 dark:bg-red-950/60 border-t border-red-300 dark:border-red-800 text-xs text-red-900 dark:text-red-200 flex items-start justify-between gap-3"
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-semibold">
+                        Erro de compilação em {trigger.name}
+                        {errLoc.line !== undefined ? ` (Linha ${errLoc.line})` : ''}
+                      </div>
+                      <pre className="font-mono text-[11px] whitespace-pre-wrap break-words">{compileError}</pre>
+                    </div>
+                  </div>
+                  <button type="button" onClick={() => setCompileError(null)} aria-label="Fechar erro" className="p-0.5 text-red-500">
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="flex-1 min-h-0">
+              <SqlCodeEditor
+                value={generateTriggerDDL({ ...trigger, active: trgActive, position: trgPosition, body: trgBody })}
+                readOnly
+                minHeight="100%"
+              />
+            </div>
+          )}
         </div>
       </div>
     );

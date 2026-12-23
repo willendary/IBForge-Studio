@@ -435,14 +435,14 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
         {
           key: 'DOMAIN',
           label: 'Domínios',
-          icon: <Layers className="w-3.5 h-3.5 text-slate-500" />,
+          icon: <Layers className="w-3 h-3 text-cyan-600 dark:text-cyan-400" />,
           items: db.domains.map((d) => ({ name: d.name, sub: d.dataType })),
           creatable: true,
         },
         {
           key: 'TABLE',
           label: 'Tabelas',
-          icon: <Table2 className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />,
+          icon: <Table2 className="w-3 h-3 text-blue-600 dark:text-blue-400" />,
           items: db.tables.map((t) => ({ name: t.name, sub: `${t.rows.length}` })),
           creatable: true,
         },
@@ -451,7 +451,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
               {
                 key: 'SYSTEM_TABLE' as ObjectCategory,
                 label: 'Tabelas de Sistema',
-                icon: <FolderCog className="w-3.5 h-3.5 text-slate-500" />,
+                icon: <FolderCog className="w-3 h-3 text-slate-500 dark:text-slate-400" />,
                 items: SYSTEM_TABLES.map((s) => ({ name: s })),
                 creatable: false,
               },
@@ -460,63 +460,63 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
         {
           key: 'VIEW',
           label: 'Views',
-          icon: <Eye className="w-3.5 h-3.5 text-slate-500" />,
+          icon: <Eye className="w-3 h-3 text-teal-600 dark:text-teal-400" />,
           items: db.views.map((v) => ({ name: v.name })),
           creatable: true,
         },
         {
           key: 'PROCEDURE',
           label: 'Procedures',
-          icon: <Cpu className="w-3.5 h-3.5 text-slate-500" />,
+          icon: <Cpu className="w-3 h-3 text-violet-600 dark:text-violet-400" />,
           items: db.procedures.map((p) => ({ name: p.name })),
           creatable: true,
         },
         {
           key: 'TRIGGER',
           label: 'Triggers',
-          icon: <Zap className="w-3.5 h-3.5 text-slate-500" />,
+          icon: <Zap className="w-3 h-3 text-amber-600 dark:text-amber-400" />,
           items: db.triggers.map((t) => ({ name: t.name, sub: t.active ? undefined : 'inativa' })),
           creatable: true,
         },
         {
           key: 'GENERATOR',
           label: 'Generators',
-          icon: <Hash className="w-3.5 h-3.5 text-slate-500" />,
+          icon: <Hash className="w-3 h-3 text-indigo-600 dark:text-indigo-400" />,
           items: db.generators.map((g) => ({ name: g.name, sub: String(g.value) })),
           creatable: true,
         },
         {
           key: 'EXCEPTION',
           label: 'Exceptions',
-          icon: <AlertTriangle className="w-3.5 h-3.5 text-slate-500" />,
+          icon: <AlertTriangle className="w-3 h-3 text-rose-600 dark:text-rose-400" />,
           items: db.exceptions.map((e) => ({ name: e.name })),
           creatable: true,
         },
         {
           key: 'FUNCTION',
           label: 'Funções & UDFs',
-          icon: <Code2 className="w-3.5 h-3.5 text-slate-500" />,
+          icon: <Code2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />,
           items: db.functions.map((f) => ({ name: f.name, sub: f.kind })),
           creatable: true,
         },
         {
           key: 'PACKAGE',
           label: 'Packages',
-          icon: <Package className="w-3.5 h-3.5 text-slate-500" />,
+          icon: <Package className="w-3 h-3 text-fuchsia-600 dark:text-fuchsia-400" />,
           items: db.packages.map((p) => ({ name: p.name })),
           creatable: true,
         },
         {
           key: 'ROLE',
           label: 'Roles',
-          icon: <Shield className="w-3.5 h-3.5 text-slate-500" />,
+          icon: <Shield className="w-3 h-3 text-slate-600 dark:text-slate-400" />,
           items: db.roles.map((r) => ({ name: r.name })),
           creatable: true,
         },
         {
           key: 'USER',
           label: 'Usuários',
-          icon: <Users className="w-3.5 h-3.5 text-slate-500" />,
+          icon: <Users className="w-3 h-3 text-sky-600 dark:text-sky-400" />,
           items: db.users.map((u) => ({ name: u.username })),
           creatable: false,
         },
@@ -845,8 +845,17 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
           ? 'bg-slate-200/75 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 font-medium'
           : 'text-slate-500 dark:text-slate-400 hover:bg-slate-200/50 dark:hover:bg-slate-800/50 hover:text-slate-700 dark:hover:text-slate-200 font-normal';
 
+    const fullDbPath = `${db.server || 'localhost'}:${db.port || 3050}/${db.filePath || db.alias}`;
+    const dbTooltip = `${db.alias}\nCaminho: ${fullDbPath}\nStatus: ${
+      isConnecting
+        ? 'Conectando...'
+        : db.connected
+          ? 'Conectado'
+          : 'Desconectado (duplo clique para conectar)'
+    }\nAmbiente: ${db.environment || 'DESENVOLVIMENTO'} · Dialect ${db.dialect} · ${db.charset}`;
+
     return (
-      <div key={db.id} className="space-y-0.5">
+      <div key={db.id} className="space-y-px">
         {/* Database Node (draggable into folders; double-click connects when disconnected) */}
         <div
           draggable
@@ -862,14 +871,8 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
           onContextMenu={(e) =>
             openPositionedMenu(e, 248, 340, (x, y) => ({ kind: 'DB', x, y, dbId: db.id }))
           }
-          title={`${db.alias} — ${
-            isConnecting
-              ? 'Conectando...'
-              : db.connected
-                ? 'Conectado'
-                : 'Desconectado (duplo clique para conectar)'
-          } · Ambiente: ${db.environment || 'DESENVOLVIMENTO'} (${db.fbClientPath || 'fbclient.dll padrão'}) · Arraste para mover`}
-          className={`group flex items-center justify-between px-1.5 py-1.5 rounded text-xs transition-colors border-l-2 select-none ${
+          title={dbTooltip}
+          className={`group flex items-center justify-between gap-0.5 px-1 py-[3px] rounded text-[11px] leading-[15px] transition-colors border-l-2 select-none ${
             draggedDbId === db.id ? 'opacity-50' : ''
           } ${envBorderClass} ${rowStateClass}`}
         >
@@ -884,13 +887,13 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
           >
             {isOpen ? (
               <ChevronDown
-                className={`w-3.5 h-3.5 shrink-0 ${
+                className={`w-3 h-3 shrink-0 ${
                   db.connected ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
                 }`}
               />
             ) : (
               <ChevronRight
-                className={`w-3.5 h-3.5 shrink-0 ${
+                className={`w-3 h-3 shrink-0 ${
                   db.connected ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
                 }`}
               />
@@ -912,14 +915,15 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                 onToggleConnect(db.id);
               }
             }}
-            className="flex items-center gap-1.5 min-w-0 flex-1 text-left pl-0.5"
+            title={dbTooltip}
+            className="flex items-center gap-1 min-w-0 flex-1 text-left"
           >
             {isConnecting || sessionHealthMap?.[db.id]?.status === 'RECONNECTING' ? (
-              <Loader2 className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400 animate-spin" />
+              <Loader2 className="w-3 h-3 shrink-0 text-blue-600 dark:text-blue-400 animate-spin" />
             ) : (
               <span className="relative shrink-0 flex items-center">
                 <Database
-                  className={`w-3.5 h-3.5 shrink-0 ${
+                  className={`w-3 h-3 shrink-0 ${
                     sessionHealthMap?.[db.id]?.status === 'DEGRADED'
                       ? 'text-amber-600 dark:text-amber-400'
                       : db.connected
@@ -939,16 +943,24 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                 )}
               </span>
             )}
-            <span className="truncate font-mono text-[12px]">
-              {renderHighlightedName(db.alias, normFilter)}
+            <span className="min-w-0 flex-1 flex flex-col">
+              <span className="truncate font-mono text-[11px] leading-tight">
+                {renderHighlightedName(db.alias, normFilter)}
+              </span>
+              {db.filePath && db.filePath !== db.alias && (
+                <span className="truncate font-mono text-[9.5px] leading-tight text-slate-400 dark:text-slate-500 font-normal">
+                  {db.server ? `${db.server}:` : ''}
+                  {db.filePath}
+                </span>
+              )}
             </span>
             {sessionHealthMap?.[db.id]?.status === 'RECONNECTING' ? (
-              <span className="text-[10px] font-sans font-medium text-amber-700 dark:text-amber-300 shrink-0">
-                Reconectando...
+              <span className="text-[9.5px] font-sans font-medium text-amber-700 dark:text-amber-300 shrink-0">
+                Reconect...
               </span>
             ) : isConnecting ? (
-              <span className="text-[10px] font-sans font-medium text-blue-600 dark:text-blue-400 shrink-0">
-                Conectando...
+              <span className="text-[9.5px] font-sans font-medium text-blue-600 dark:text-blue-400 shrink-0">
+                Conect...
               </span>
             ) : null}
           </button>
@@ -961,77 +973,79 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                 onReconnectDb(db.id);
               }}
               title={sessionHealthMap[db.id]?.reason || 'Sessão interrompida — clique para reconectar'}
-              className="px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 hover:bg-amber-200 dark:hover:bg-amber-900/70 rounded shrink-0 flex items-center gap-1"
+              className="px-1 py-0.5 text-[9.5px] font-semibold bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 hover:bg-amber-200 dark:hover:bg-amber-900/70 rounded shrink-0 flex items-center gap-0.5"
             >
               <AlertTriangle className="w-2.5 h-2.5" aria-hidden="true" />
               Reconectar
             </button>
           )}
-          {db.connected && onRefreshMetadata && (
+          <div className="flex items-center shrink-0">
+            {db.connected && onRefreshMetadata && (
+              <button
+                type="button"
+                disabled={refreshingDbId === db.id}
+                onClick={() => onRefreshMetadata(db.id)}
+                aria-label={`Atualizar metadados de ${db.alias}`}
+                title="Atualizar metadados (F5)"
+                className="hidden group-hover:inline-flex group-focus-within:inline-flex p-0.5 rounded text-emerald-700/75 dark:text-emerald-400/80 hover:text-emerald-900 dark:hover:text-emerald-200 hover:bg-emerald-200/60 dark:hover:bg-emerald-900/50 disabled:opacity-70"
+              >
+                <RefreshCw
+                  className={`w-3 h-3 ${refreshingDbId === db.id ? 'animate-spin' : ''}`}
+                />
+              </button>
+            )}
             <button
               type="button"
-              disabled={refreshingDbId === db.id}
-              onClick={() => onRefreshMetadata(db.id)}
-              aria-label={`Atualizar metadados de ${db.alias}`}
-              title="Atualizar metadados (F5)"
-              className="p-1 rounded text-emerald-700/75 dark:text-emerald-400/80 hover:text-emerald-900 dark:hover:text-emerald-200 hover:bg-emerald-200/60 dark:hover:bg-emerald-900/50 disabled:opacity-70"
+              onClick={() => onEditDb(db.id)}
+              aria-label={`Editar conexão ${db.alias}`}
+              title="Editar conexão"
+              className="hidden group-hover:inline-flex group-focus-within:inline-flex p-0.5 rounded text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-200/70 dark:hover:bg-slate-700"
             >
-              <RefreshCw
-                className={`w-3 h-3 ${refreshingDbId === db.id ? 'animate-spin' : ''}`}
-              />
+              <Pencil className="w-3 h-3" />
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => onEditDb(db.id)}
-            aria-label={`Editar conexão ${db.alias}`}
-            title="Editar conexão"
-            className="p-1 rounded text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-200/70 dark:hover:bg-slate-700"
-          >
-            <Pencil className="w-3 h-3" />
-          </button>
-          <button
-            type="button"
-            onClick={() => onDeleteDb(db.id)}
-            aria-label={`Remover conexão ${db.alias}`}
-            title="Remover conexão (não apaga o arquivo)"
-            className="p-1 rounded text-slate-400 hover:text-red-700 dark:hover:text-red-400 hover:bg-slate-200/70 dark:hover:bg-slate-700"
-          >
-            <Trash2 className="w-3 h-3" />
-          </button>
-          <button
-            type="button"
-            disabled={isConnecting}
-            onClick={() => onToggleConnect(db.id)}
-            aria-label={
-              isConnecting
-                ? `Conectando ${db.alias}`
-                : db.connected
-                  ? `Desconectar ${db.alias}`
-                  : `Conectar ${db.alias}`
-            }
-            title={
-              isConnecting
-                ? 'Conectando...'
-                : db.connected
-                  ? 'Desconectar'
-                  : 'Conectar (ou duplo clique no banco)'
-            }
-            className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700 disabled:opacity-80 disabled:cursor-wait"
-          >
-            {isConnecting ? (
-              <Loader2 className="w-3 h-3 text-blue-600 dark:text-blue-400 animate-spin" />
-            ) : db.connected ? (
-              <Plug className="w-3 h-3 text-emerald-700 dark:text-emerald-400" />
-            ) : (
-              <Unplug className="w-3 h-3" />
-            )}
-          </button>
+            <button
+              type="button"
+              onClick={() => onDeleteDb(db.id)}
+              aria-label={`Remover conexão ${db.alias}`}
+              title="Remover conexão (não apaga o arquivo)"
+              className="hidden group-hover:inline-flex group-focus-within:inline-flex p-0.5 rounded text-slate-400 hover:text-red-700 dark:hover:text-red-400 hover:bg-slate-200/70 dark:hover:bg-slate-700"
+            >
+              <Trash2 className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              disabled={isConnecting}
+              onClick={() => onToggleConnect(db.id)}
+              aria-label={
+                isConnecting
+                  ? `Conectando ${db.alias}`
+                  : db.connected
+                    ? `Desconectar ${db.alias}`
+                    : `Conectar ${db.alias}`
+              }
+              title={
+                isConnecting
+                  ? 'Conectando...'
+                  : db.connected
+                    ? 'Desconectar'
+                    : 'Conectar (ou duplo clique no banco)'
+              }
+              className="p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700 disabled:opacity-80 disabled:cursor-wait"
+            >
+              {isConnecting ? (
+                <Loader2 className="w-3 h-3 text-blue-600 dark:text-blue-400 animate-spin" />
+              ) : db.connected ? (
+                <Plug className="w-3 h-3 text-emerald-700 dark:text-emerald-400" />
+              ) : (
+                <Unplug className="w-3 h-3 opacity-60 group-hover:opacity-100" />
+              )}
+            </button>
+          </div>
         </div>
 
         {/* Object Categories */}
         {isOpen && db.connected && (
-          <div className="pl-3 space-y-0.5">
+          <div className="pl-2.5 space-y-px">
             {categories.map((cat) => {
               const filteredItems = cat.filteredItems;
               const nodeKey = `${db.id}:${cat.key}`;
@@ -1039,24 +1053,25 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
 
               return (
                 <div key={cat.key}>
-                  <div className="group flex items-center justify-between px-1.5 py-1 rounded text-xs text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/60">
+                  <div className="group flex items-center justify-between px-1 py-[2px] rounded text-[11px] leading-[15px] text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/60">
                     <button
                       type="button"
                       onClick={() => toggleNode(nodeKey)}
-                      className="flex items-center gap-1.5 flex-1 min-w-0 text-left"
+                      title={`${cat.label} (${filteredItems.length})`}
+                      className="flex items-center gap-1 flex-1 min-w-0 text-left"
                     >
                       {nodeOpen ? (
                         <ChevronDown className="w-3 h-3 shrink-0 text-slate-400" />
                       ) : (
                         <ChevronRight className="w-3 h-3 shrink-0 text-slate-400" />
                       )}
-                      <span aria-hidden="true">{cat.icon}</span>
+                      <span aria-hidden="true" className="shrink-0">{cat.icon}</span>
                       <span className="truncate font-medium">{cat.label}</span>
-                      <span className="text-[11px] font-mono text-slate-400 ml-1">
+                      <span className="text-[10px] font-mono tabular-nums text-slate-400 ml-0.5 shrink-0">
                         ({filteredItems.length})
                       </span>
                     </button>
-                    <div className="flex items-center gap-0.5">
+                    <div className="flex items-center gap-0.5 shrink-0">
                       {onRefreshCategory && cat.key !== 'SYSTEM_TABLE' && (
                         <button
                           type="button"
@@ -1073,7 +1088,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                           className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded text-slate-500 hover:text-emerald-700 dark:hover:text-emerald-400 hover:bg-slate-200 dark:hover:bg-slate-700 transition-opacity"
                         >
                           <RefreshCw
-                            className={`w-3 h-3 ${refreshingCatKey === nodeKey ? 'animate-spin' : ''}`}
+                            className={`w-2.5 h-2.5 ${refreshingCatKey === nodeKey ? 'animate-spin' : ''}`}
                           />
                         </button>
                       )}
@@ -1085,16 +1100,16 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                           onClick={() => onCreateObject(db.id, cat.key)}
                           className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded text-slate-500 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-200 dark:hover:bg-slate-700 transition-opacity"
                         >
-                          <Plus className="w-3 h-3" />
+                          <Plus className="w-2.5 h-2.5" />
                         </button>
                       )}
                     </div>
                   </div>
 
                   {nodeOpen && (
-                    <div className="pl-5 py-0.5 space-y-0.5">
+                    <div className="pl-3 py-px space-y-px border-l border-slate-200/70 dark:border-slate-800/80 ml-2">
                       {filteredItems.length === 0 ? (
-                        <div className="px-2 py-1 text-[11px] text-slate-400 italic">
+                        <div className="px-1.5 py-0.5 text-[10px] text-slate-400 italic">
                           Nenhum item
                         </div>
                       ) : (
@@ -1109,6 +1124,9 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                           const tableTriggers = isTable
                             ? db.triggers.filter((tr) => tr.tableName === it.name)
                             : [];
+                          const itemTooltip = it.sub
+                            ? `${it.name} (${cat.label} · ${it.sub}) — ${db.alias}`
+                            : `${it.name} (${cat.label}) — ${db.alias}`;
 
                           return (
                             <div key={it.name}>
@@ -1130,9 +1148,9 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                                     className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded shrink-0"
                                   >
                                     {tableExpanded ? (
-                                      <ChevronDown className="w-3 h-3" />
+                                      <ChevronDown className="w-2.5 h-2.5" />
                                     ) : (
-                                      <ChevronRight className="w-3 h-3" />
+                                      <ChevronRight className="w-2.5 h-2.5" />
                                     )}
                                   </button>
                                 )}
@@ -1142,7 +1160,9 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                                     else itemRefs.current.delete(itemKey);
                                   }}
                                   type="button"
+                                  title={itemTooltip}
                                   onClick={() => openMatchItem(db.id, cat.key, it.name)}
+                                  onDoubleClick={() => openMatchItem(db.id, cat.key, it.name)}
                                   onContextMenu={(e) =>
                                     openPositionedMenu(e, 236, 276, (x, y) => ({
                                       kind: 'OBJECT',
@@ -1153,7 +1173,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                                       objectName: it.name,
                                     }))
                                   }
-                                  className={`flex-1 min-w-0 px-2 py-1 rounded text-left text-[12px] font-mono flex items-center justify-between gap-2 transition-colors ${
+                                  className={`flex-1 min-w-0 px-1.5 py-[2px] rounded text-left text-[11px] leading-[15px] font-mono flex items-center justify-between gap-1.5 transition-colors ${
                                     isKeyboardSelected
                                       ? 'bg-blue-100 dark:bg-blue-900/70 text-blue-900 dark:text-blue-100 ring-1 ring-blue-500/60'
                                       : 'text-slate-700 dark:text-slate-300 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-800 dark:hover:text-blue-200'
@@ -1163,7 +1183,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                                     {renderHighlightedName(it.name, normFilter)}
                                   </span>
                                   {it.sub && (
-                                    <span className="text-[10px] text-slate-400 dark:text-slate-500 shrink-0">
+                                    <span className="text-[9.5px] tabular-nums text-slate-400 dark:text-slate-500 shrink-0">
                                       {it.sub}
                                     </span>
                                   )}
@@ -1297,7 +1317,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
     const folderColorCls = getFolderIconColor(folder.color);
 
     return (
-      <div key={folder.id} className="space-y-0.5">
+      <div key={folder.id} className="space-y-px">
         <div
           onDragOver={(e) => {
             if (!draggedDbId) return;
@@ -1324,7 +1344,8 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
           onContextMenu={(e) =>
             openPositionedMenu(e, 224, 240, (x, y) => ({ kind: 'FOLDER', x, y, folderId: folder.id }))
           }
-          className={`group flex items-center justify-between px-1.5 py-1 rounded text-xs transition-colors ${
+          title={`${folder.name} (${dbCount} banco${dbCount === 1 ? '' : 's'})`}
+          className={`group flex items-center justify-between px-1 py-[2px] rounded text-[11px] leading-[15px] transition-colors ${
             isDropTarget
               ? 'bg-blue-100/90 dark:bg-blue-900/60 ring-1 ring-blue-500 text-blue-900 dark:text-blue-100'
               : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800/60'
@@ -1332,7 +1353,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
         >
           {isRenaming ? (
             <div className="flex items-center gap-1 flex-1 min-w-0">
-              <FolderOpen className={`w-3.5 h-3.5 shrink-0 ${folderColorCls}`} />
+              <FolderOpen className={`w-3 h-3 shrink-0 ${folderColorCls}`} />
               <input
                 autoFocus
                 type="text"
@@ -1349,7 +1370,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                 }}
                 onBlur={commitRenameFolder}
                 aria-label="Renomear pasta"
-                className="flex-1 min-w-0 px-1 py-0.5 text-xs bg-white dark:bg-slate-950 border border-blue-500 rounded text-slate-900 dark:text-slate-100 focus:outline-none"
+                className="flex-1 min-w-0 px-1 py-0.5 text-[11px] bg-white dark:bg-slate-950 border border-blue-500 rounded text-slate-900 dark:text-slate-100 focus:outline-none"
               />
             </div>
           ) : (
@@ -1357,26 +1378,26 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
               <button
                 type="button"
                 onClick={() => toggleFolder(folder.id)}
-                className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
+                className="flex items-center gap-1 min-w-0 flex-1 text-left"
               >
                 {isOpen ? (
-                  <ChevronDown className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+                  <ChevronDown className="w-3 h-3 shrink-0 text-slate-400" />
                 ) : (
-                  <ChevronRight className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+                  <ChevronRight className="w-3 h-3 shrink-0 text-slate-400" />
                 )}
                 {isOpen ? (
-                  <FolderOpen className={`w-3.5 h-3.5 shrink-0 ${folderColorCls}`} />
+                  <FolderOpen className={`w-3 h-3 shrink-0 ${folderColorCls}`} />
                 ) : (
-                  <Folder className={`w-3.5 h-3.5 shrink-0 ${folderColorCls}`} />
+                  <Folder className={`w-3 h-3 shrink-0 ${folderColorCls}`} />
                 )}
-                <span className="truncate font-semibold text-[12px]">
+                <span className="truncate font-semibold text-[11px]">
                   {renderHighlightedName(folder.name, normFilter)}
                 </span>
-                <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                <span className="text-[9.5px] font-mono tabular-nums text-slate-400 shrink-0">
                   ({dbCount})
                 </span>
               </button>
-              <div className="flex items-center opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+              <div className="hidden group-hover:flex group-focus-within:flex items-center shrink-0">
                 <button
                   type="button"
                   onClick={() => onRegisterDb(folder.id)}
@@ -1384,7 +1405,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                   aria-label={`Registrar banco na pasta ${folder.name}`}
                   className="p-0.5 rounded text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-200 dark:hover:bg-slate-700"
                 >
-                  <Plus className="w-3 h-3" />
+                  <Plus className="w-2.5 h-2.5" />
                 </button>
                 {depth < 3 && (
                   <button
@@ -1394,7 +1415,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                     aria-label={`Criar subpasta em ${folder.name}`}
                     className="p-0.5 rounded text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-slate-200 dark:hover:bg-slate-700"
                   >
-                    <FolderPlus className="w-3 h-3" />
+                    <FolderPlus className="w-2.5 h-2.5" />
                   </button>
                 )}
                 <button
@@ -1404,7 +1425,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                   aria-label={`Renomear pasta ${folder.name}`}
                   className="p-0.5 rounded text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-200 dark:hover:bg-slate-700"
                 >
-                  <Pencil className="w-3 h-3" />
+                  <Pencil className="w-2.5 h-2.5" />
                 </button>
                 <button
                   type="button"
@@ -1413,7 +1434,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                   aria-label={`Excluir pasta ${folder.name}`}
                   className="p-0.5 rounded text-slate-400 hover:text-red-700 dark:hover:text-red-400 hover:bg-slate-200 dark:hover:bg-slate-700"
                 >
-                  <Trash2 className="w-3 h-3" />
+                  <Trash2 className="w-2.5 h-2.5" />
                 </button>
               </div>
             </>
@@ -1421,12 +1442,12 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
         </div>
 
         {isOpen && (
-          <div className="pl-3 ml-2 border-l border-slate-200/80 dark:border-slate-800 space-y-0.5">
+          <div className="pl-2 ml-1.5 border-l border-slate-200/80 dark:border-slate-800 space-y-px">
             {renderInlineFolderCreateRow(folder.id)}
             {childFolders.map((cf) => renderFolderNode(cf, depth + 1))}
             {directDbs.map((entry) => renderDatabaseEntry(entry))}
             {childFolders.length === 0 && directDbs.length === 0 && creatingFolderParent !== folder.id && (
-              <div className="px-2 py-1 text-[11px] text-slate-400 italic">
+              <div className="px-1.5 py-0.5 text-[10px] text-slate-400 italic">
                 Pasta vazia — arraste um banco ou clique em +
               </div>
             )}
@@ -1449,8 +1470,8 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
       className={`${width ? '' : 'w-64 lg:w-72 '}shrink-0 h-full flex flex-col bg-slate-50 dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 select-none focus:outline-none`}
     >
       {/* Explorer Header */}
-      <div className="px-2.5 py-2 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-1">
-        <span className="font-display text-xs font-semibold text-slate-800 dark:text-slate-200 tracking-tight truncate">
+      <div className="px-2 py-1.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-1">
+        <span className="font-display text-[11px] font-semibold text-slate-800 dark:text-slate-200 tracking-tight truncate">
           {activeSidebarView === 'FAVORITES'
             ? 'Favoritas'
             : activeSidebarView === 'HISTORY'
@@ -1466,7 +1487,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
               title="Exportar conexões e pastas em JSON (sem senhas)"
               className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded transition-colors"
             >
-              <Download className="w-3.5 h-3.5" aria-hidden="true" />
+              <Download className="w-3 h-3" aria-hidden="true" />
             </button>
           )}
           {onImportConnections && (
@@ -1477,7 +1498,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
               title="Importar conexões e pastas de JSON"
               className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded transition-colors"
             >
-              <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+              <Upload className="w-3 h-3" aria-hidden="true" />
             </button>
           )}
           {onImportIbexpert && (
@@ -1488,7 +1509,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
               title="Importar bancos cadastrados no IBExpert"
               className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded transition-colors"
             >
-              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+              <RefreshCw className="w-3 h-3" aria-hidden="true" />
             </button>
           )}
           <button
@@ -1501,7 +1522,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
             title="Nova Pasta de Bancos (Database Folder)"
             className="p-1 text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/50 rounded transition-colors"
           >
-            <FolderPlus className="w-3.5 h-3.5" aria-hidden="true" />
+            <FolderPlus className="w-3 h-3" aria-hidden="true" />
           </button>
           <button
             type="button"
@@ -1511,10 +1532,10 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
             }}
             aria-label="Registrar novo banco de dados"
             title="Registrar / Criar Banco (.FDB)"
-            className="px-1.5 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/60 rounded flex items-center gap-1 transition-colors whitespace-nowrap"
+            className="px-1.5 py-0.5 text-[10.5px] font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/60 rounded flex items-center gap-0.5 transition-colors whitespace-nowrap"
           >
             <Plus className="w-3 h-3" aria-hidden="true" />
-            Novo Banco
+            Novo
           </button>
         </div>
       </div>
@@ -1524,20 +1545,20 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
         <div
           role="tablist"
           aria-label="Visão do painel lateral"
-          className={`grid ${historyContent ? 'grid-cols-3' : 'grid-cols-2'} border-b border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/70 text-[11px] font-medium`}
+          className={`grid ${historyContent ? 'grid-cols-3' : 'grid-cols-2'} border-b border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/70 text-[10.5px] font-medium`}
         >
           <button
             type="button"
             role="tab"
             aria-selected={activeSidebarView === 'EXPLORER'}
             onClick={() => onChangeSidebarView('EXPLORER')}
-            className={`py-1.5 px-1.5 flex items-center justify-center gap-1 border-b-2 transition-colors ${
+            className={`py-1 px-1 flex items-center justify-center gap-1 border-b-2 transition-colors ${
               activeSidebarView === 'EXPLORER'
                 ? 'border-blue-600 text-blue-700 dark:text-blue-400 bg-white dark:bg-slate-950/80'
                 : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
-            <Database className="w-3 h-3 shrink-0" aria-hidden="true" />
+            <Database className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
             <span className="truncate">Conexões</span>
           </button>
           <button
@@ -1545,16 +1566,16 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
             role="tab"
             aria-selected={activeSidebarView === 'FAVORITES'}
             onClick={() => onChangeSidebarView('FAVORITES')}
-            className={`py-1.5 px-1.5 flex items-center justify-center gap-1 border-b-2 transition-colors ${
+            className={`py-1 px-1 flex items-center justify-center gap-1 border-b-2 transition-colors ${
               activeSidebarView === 'FAVORITES'
                 ? 'border-amber-500 text-amber-700 dark:text-amber-400 bg-white dark:bg-slate-950/80'
                 : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
-            <Star className="w-3 h-3 shrink-0" aria-hidden="true" />
+            <Star className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
             <span className="truncate">Favoritas</span>
             {savedQueriesCount > 0 && (
-              <span className="font-mono text-[10px] text-slate-400">({savedQueriesCount})</span>
+              <span className="font-mono text-[9.5px] tabular-nums text-slate-400">({savedQueriesCount})</span>
             )}
           </button>
           {historyContent && (
@@ -1564,16 +1585,16 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
               data-testid="sidebar-tab-history"
               aria-selected={activeSidebarView === 'HISTORY'}
               onClick={() => onChangeSidebarView('HISTORY')}
-              className={`py-1.5 px-1.5 flex items-center justify-center gap-1 border-b-2 transition-colors ${
+              className={`py-1 px-1 flex items-center justify-center gap-1 border-b-2 transition-colors ${
                 activeSidebarView === 'HISTORY'
                   ? 'border-emerald-600 text-emerald-700 dark:text-emerald-400 bg-white dark:bg-slate-950/80'
                   : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
-              <History className="w-3 h-3 shrink-0" aria-hidden="true" />
+              <History className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
               <span className="truncate">Histórico</span>
               {historyCount > 0 && (
-                <span className="font-mono text-[10px] text-slate-400">({historyCount})</span>
+                <span className="font-mono text-[9.5px] tabular-nums text-slate-400">({historyCount})</span>
               )}
             </button>
           )}
@@ -1587,10 +1608,10 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
       ) : (
         <>
       {/* Filter & System Tables Toggle */}
-      <div className="p-2.5 border-b border-slate-200 dark:border-slate-800 space-y-2">
+      <div className="p-1.5 border-b border-slate-200 dark:border-slate-800 space-y-1">
         <div className="relative">
           <Search
-            className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+            className="w-3 h-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none"
             aria-hidden="true"
           />
           <input
@@ -1602,7 +1623,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
             placeholder="Filtrar ou digite na árvore..."
             title="Digite diretamente na árvore ou pressione Ctrl+E para buscar objetos"
             aria-label="Filtrar objetos no Database Explorer"
-            className="w-full pl-8 pr-12 py-1.5 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-600"
+            className="w-full pl-6.5 pr-11 py-1 text-[11px] bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-600"
           />
           {filter ? (
             <button
@@ -1613,14 +1634,14 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
               }}
               aria-label="Limpar filtro"
               title="Limpar filtro (Esc)"
-              className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="absolute right-1 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="w-3 h-3" />
             </button>
           ) : (
             <span
               aria-hidden="true"
-              className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 px-1 py-0.5 text-[9px] font-mono text-slate-400 bg-slate-100 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700 rounded"
+              className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 px-1 py-px text-[8.5px] font-mono text-slate-400 bg-slate-100 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700 rounded"
             >
               Ctrl+E
             </span>
@@ -1636,14 +1657,14 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
             <span className="font-mono text-[9px] text-slate-400">↑↓ Enter · Esc</span>
           </div>
         )}
-        <label className="flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-400 cursor-pointer">
+        <label className="flex items-center gap-1.5 text-[10.5px] text-slate-600 dark:text-slate-400 cursor-pointer px-0.5">
           <input
             type="checkbox"
             checked={showSystemTables}
             onChange={(e) => setShowSystemTables(e.target.checked)}
-            className="rounded border-slate-300 dark:border-slate-700 text-blue-700 focus:ring-blue-600"
+            className="w-3 h-3 rounded border-slate-300 dark:border-slate-700 text-blue-700 focus:ring-blue-600"
           />
-          Exibir Tabelas de Sistema (RDB$ / MON$)
+          Tabelas de Sistema (RDB$ / MON$)
         </label>
       </div>
 
@@ -1655,7 +1676,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
             openPositionedMenu(e, 200, 100, (x, y) => ({ kind: 'ROOT', x, y }));
           }
         }}
-        className="flex-1 overflow-y-auto px-1.5 py-2 space-y-1 focus:outline-none"
+        className="flex-1 overflow-y-auto px-1 py-1 space-y-0.5 focus:outline-none"
       >
         {/* Root drop-zone banner when dragging a DB currently inside a folder */}
         {draggedDb && draggedDb.folderId && (

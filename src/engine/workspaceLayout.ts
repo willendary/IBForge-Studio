@@ -1,13 +1,19 @@
 export interface WorkspaceLayoutPrefs {
   explorerWidth: number;
   sqlEditorHeightPct: number;
+  aiPanelWidth?: number;
+  aiPanelOpen?: boolean;
 }
 
 export const LAYOUT_PREFS_STORAGE_KEY = 'ibforge_layout_prefs_v1';
 
-export const DEFAULT_EXPLORER_WIDTH = 280;
-export const MIN_EXPLORER_WIDTH = 200;
+export const DEFAULT_EXPLORER_WIDTH = 264;
+export const MIN_EXPLORER_WIDTH = 190;
 export const MAX_EXPLORER_WIDTH = 540;
+
+export const DEFAULT_AI_PANEL_WIDTH = 400;
+export const MIN_AI_PANEL_WIDTH = 310;
+export const MAX_AI_PANEL_WIDTH = 680;
 
 export const DEFAULT_SQL_EDITOR_HEIGHT_PCT = 44;
 export const MIN_SQL_EDITOR_HEIGHT_PCT = 20;
@@ -16,6 +22,11 @@ export const MAX_SQL_EDITOR_HEIGHT_PCT = 78;
 export function clampExplorerWidth(width: number): number {
   if (!Number.isFinite(width)) return DEFAULT_EXPLORER_WIDTH;
   return Math.round(Math.max(MIN_EXPLORER_WIDTH, Math.min(MAX_EXPLORER_WIDTH, width)));
+}
+
+export function clampAiPanelWidth(width: number): number {
+  if (!Number.isFinite(width)) return DEFAULT_AI_PANEL_WIDTH;
+  return Math.round(Math.max(MIN_AI_PANEL_WIDTH, Math.min(MAX_AI_PANEL_WIDTH, width)));
 }
 
 export function clampSqlEditorHeightPct(pct: number): number {
@@ -30,6 +41,8 @@ export function loadWorkspaceLayoutPrefs(): WorkspaceLayoutPrefs {
       return {
         explorerWidth: DEFAULT_EXPLORER_WIDTH,
         sqlEditorHeightPct: DEFAULT_SQL_EDITOR_HEIGHT_PCT,
+        aiPanelWidth: DEFAULT_AI_PANEL_WIDTH,
+        aiPanelOpen: false,
       };
     }
     const parsed = JSON.parse(raw) as Partial<WorkspaceLayoutPrefs>;
@@ -38,11 +51,15 @@ export function loadWorkspaceLayoutPrefs(): WorkspaceLayoutPrefs {
       sqlEditorHeightPct: clampSqlEditorHeightPct(
         Number(parsed.sqlEditorHeightPct ?? DEFAULT_SQL_EDITOR_HEIGHT_PCT)
       ),
+      aiPanelWidth: clampAiPanelWidth(Number(parsed.aiPanelWidth ?? DEFAULT_AI_PANEL_WIDTH)),
+      aiPanelOpen: Boolean(parsed.aiPanelOpen),
     };
   } catch {
     return {
       explorerWidth: DEFAULT_EXPLORER_WIDTH,
       sqlEditorHeightPct: DEFAULT_SQL_EDITOR_HEIGHT_PCT,
+      aiPanelWidth: DEFAULT_AI_PANEL_WIDTH,
+      aiPanelOpen: false,
     };
   }
 }
@@ -54,6 +71,8 @@ export function saveWorkspaceLayoutPrefs(prefs: WorkspaceLayoutPrefs): void {
       JSON.stringify({
         explorerWidth: clampExplorerWidth(prefs.explorerWidth),
         sqlEditorHeightPct: clampSqlEditorHeightPct(prefs.sqlEditorHeightPct),
+        aiPanelWidth: clampAiPanelWidth(prefs.aiPanelWidth ?? DEFAULT_AI_PANEL_WIDTH),
+        aiPanelOpen: Boolean(prefs.aiPanelOpen),
       })
     );
   } catch {

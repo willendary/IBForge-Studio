@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   X,
   Terminal,
@@ -86,6 +86,13 @@ import { GridApplyOutcome, SqlEditorTab } from './components/SqlEditorTab';
 import { GridDmlStatement } from './engine/gridEditEngine';
 import { TableEditorTab } from './components/TableEditorTab';
 import { ObjectEditorTab } from './components/ObjectEditorTab';
+import { AiChatPanel } from './components/AiChatPanel';
+import { ActiveEditorContext, ActiveWorkspaceContext } from './engine/aiDbContext';
+import {
+  generateProcedureDDL,
+  generateTriggerDDL,
+  generateViewDDL,
+} from './engine/ddlGenerator';
 import { DatabaseDesignerTab } from './components/DatabaseDesignerTab';
 import { QueryBuilderTab } from './components/QueryBuilderTab';
 import { ScriptExecutiveTab } from './components/ScriptExecutiveTab';
@@ -171,7 +178,9 @@ import {
   SavedQueryItem,
 } from './engine/savedQueries';
 import {
+  clampAiPanelWidth,
   clampExplorerWidth,
+  DEFAULT_AI_PANEL_WIDTH,
   DEFAULT_EXPLORER_WIDTH,
   getTabsToCloseOthers,
   getTabsToCloseRight,
@@ -211,7 +220,17 @@ type WorkspaceTab =
       dirty?: boolean;
     }
   | { id: string; kind: 'TABLE'; title: string; dbId: string; tableName: string; pinned?: boolean }
-  | { id: string; kind: 'OBJECT'; title: string; dbId: string; category: ObjectCategory; objectName: string; pinned?: boolean }
+  | {
+      id: string;
+      kind: 'OBJECT';
+      title: string;
+      dbId: string;
+      category: ObjectCategory;
+      objectName: string;
+      pinned?: boolean;
+      draftSource?: string;
+      dirty?: boolean;
+    }
   | { id: string; kind: 'DESIGNER'; title: string; dbId: string; pinned?: boolean }
   | { id: string; kind: 'QUERY_BUILDER'; title: string; dbId: string; pinned?: boolean }
   | { id: string; kind: 'SCRIPT_EXEC'; title: string; dbId: string; initialScript?: string; pinned?: boolean }
@@ -538,6 +557,9 @@ export default function App() {
   // Workspace layout preferences (#9), Saved Queries (#54), Advanced Tabs (#5), Local .SQL files (#17)
   const [layoutPrefs, setLayoutPrefs] = useState<WorkspaceLayoutPrefs>(() => loadWorkspaceLayoutPrefs());
   const [isResizingExplorer, setIsResizingExplorer] = useState(false);
+  const [isResizingAiPanel, setIsResizingAiPanel] = useState(false);
+  const [queuedAiPrompt, setQueuedAiPrompt] = useState<{ id: string; text: string } | null>(null);
+  const [aiConfigRevision, setAiConfigRevision] = useState(0);
   const [savedQueries, setSavedQueries] = useState<SavedQueryItem[]>(() => loadSavedQueries());
   const [sidebarView, setSidebarView] = useState<'EXPLORER' | 'FAVORITES' | 'HISTORY'>('EXPLORER');
   const [visualPrefs, setVisualPrefs] = useState<VisualPrefs>(() => loadVisualPrefs());
@@ -1304,6 +1326,23 @@ export default function App() {
     };
     const onMouseUp = () => {
       setIsResizingExplorer(false);
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+  }, []);
+
+  // Resizable AI Chat Panel vertical splitter (right side)
+  const handleAiSplitterMouseDown = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    setIsResizingAiPanel(true);
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      const nextWidth = clampAiPanelWidth(window.innerWidth - moveEvent.clientX);
+      setLayoutPrefs((prev) => ({ ...prev, aiPanelWidth: nextWidth }));
+    };
+    const onMouseUp = () => {
+      setIsResizingAiPanel(false);
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
     };
@@ -2468,6 +2507,34 @@ export default function App() {
     [databases, getTxState, markSessionDegraded, refreshMetadata]
   );
 
+  const executeAiSql = useCallback(
+    async (dbId: string, sql: string, options?: { prepareOnly?: boolean; readOnly?: boolean }) => {
+      const db = databases.find((item) => item.id === dbId);
+      if (!db?.connected) {
+        return emptyQueryResult(
+          'Conexão não está aberta. Conecte o banco no Database Explorer antes de executar consultas via IA.'
+        );
+      }
+      const tx = getTxState(dbId);
+      const result = await desktopQuery(dbId, sql, tx.autoCommit, {
+        prepareOnly: options?.prepareOnly,
+      });
+      if (!result.success) {
+        markSessionDegraded(dbId, result.error, result.iscErrorCode, result.sqlState, sql);
+      } else {
+        if (result.statementType === 'DDL') await refreshMetadata(dbId);
+        if (!tx.autoCommit && result.statementType !== 'SELECT' && !options?.prepareOnly) {
+          setTxMap((prev) => {
+            const current = prev[dbId] || tx;
+            return { ...prev, [dbId]: { ...current, pendingOps: current.pendingOps + 1 } };
+          });
+        }
+      }
+      return result;
+    },
+    [databases, getTxState, markSessionDegraded, refreshMetadata]
+  );
+
   const runScriptStatement = useCallback(
     async (dbId: string, sql: string): Promise<QueryResult> => {
       const db = databases.find((item) => item.id === dbId);
@@ -2940,6 +3007,9 @@ export default function App() {
         case 'ai-assistant-config':
           setShowAiModal(true);
           break;
+        case 'toggle-ai-panel':
+          setLayoutPrefs((prev) => ({ ...prev, aiPanelOpen: !prev.aiPanelOpen }));
+          break;
         case 'toggle-zen-mode':
           setZenMode((z) => !z);
           break;
@@ -3088,6 +3158,9 @@ export default function App() {
       } else if (mod && e.shiftKey && !e.altKey && key === 'z') {
         e.preventDefault();
         setZenMode((z) => !z);
+      } else if (mod && e.shiftKey && !e.altKey && key === 'i') {
+        e.preventDefault();
+        setLayoutPrefs((prev) => ({ ...prev, aiPanelOpen: !prev.aiPanelOpen }));
       } else if (mod && !e.shiftKey && !e.altKey && key === 'o') {
         e.preventDefault();
         void handleOpenSqlFile();
@@ -3211,6 +3284,66 @@ export default function App() {
         return <Cpu className="w-3.5 h-3.5 text-slate-500" />;
     }
   };
+
+  const aiWorkspaceContext: ActiveWorkspaceContext = useMemo(() => {
+    const validActiveDb = activeDb && !isPlaceholderDatabase(activeDb) ? activeDb : null;
+    let activeEditor: ActiveEditorContext | null = null;
+    if (activeTab) {
+      if (activeTab.kind === 'SQL') {
+        activeEditor = {
+          tabId: activeTab.id,
+          kind: 'SQL',
+          title: activeTab.title,
+          dbId: activeTab.dbId,
+          code: activeTab.sql,
+        };
+      } else if (activeTab.kind === 'OBJECT') {
+        const tabDb = databases.find((d) => d.id === activeTab.dbId) || validActiveDb;
+        let code = activeTab.draftSource;
+        if (!code && tabDb) {
+          if (activeTab.category === 'PROCEDURE') {
+            const p = tabDb.procedures.find((x) => x.name === activeTab.objectName);
+            if (p) code = generateProcedureDDL(p, true).replace(/\^\s*$/, '').trim();
+          } else if (activeTab.category === 'TRIGGER') {
+            const tr = tabDb.triggers.find((x) => x.name === activeTab.objectName);
+            if (tr) code = generateTriggerDDL(tr, true).replace(/\^\s*$/, '').trim();
+          } else if (activeTab.category === 'VIEW') {
+            const v = tabDb.views.find((x) => x.name === activeTab.objectName);
+            if (v) code = generateViewDDL(v).trim();
+          }
+        }
+        activeEditor = {
+          tabId: activeTab.id,
+          kind: 'OBJECT',
+          title: activeTab.title,
+          dbId: activeTab.dbId,
+          objectCategory: activeTab.category,
+          objectName: activeTab.objectName,
+          code,
+        };
+      } else if (activeTab.kind === 'TABLE') {
+        activeEditor = {
+          tabId: activeTab.id,
+          kind: 'TABLE',
+          title: activeTab.title,
+          dbId: activeTab.dbId,
+          tableName: activeTab.tableName,
+        };
+      } else {
+        activeEditor = {
+          tabId: activeTab.id,
+          kind: activeTab.kind,
+          title: activeTab.title,
+          dbId: 'dbId' in activeTab ? activeTab.dbId : undefined,
+        };
+      }
+    }
+    return {
+      databases,
+      activeDb: validActiveDb,
+      activeEditor,
+    };
+  }, [activeDb, activeTab, databases]);
 
   if (systemClosedScreen) {
     return (
@@ -3342,6 +3475,7 @@ export default function App() {
           updateDownloadState={updateDownload}
           showEnvironmentGlow={visualPrefs.showEnvironmentGlow}
           zenMode={zenMode}
+          aiPanelOpen={Boolean(layoutPrefs.aiPanelOpen)}
         />
       )}
 
@@ -3567,7 +3701,7 @@ export default function App() {
                     : env === 'DESENVOLVIMENTO'
                       ? 'bg-blue-100 text-blue-700 dark:bg-blue-950/80 dark:text-blue-300 border-blue-300/70 dark:border-blue-800'
                       : '';
-              const isDirtySql = tab.kind === 'SQL' && Boolean(tab.dirty);
+              const isDirtyTab = (tab.kind === 'SQL' || tab.kind === 'OBJECT') && Boolean(tab.dirty);
               const isDropTarget = dragOverTabId === tab.id && draggedTabId && draggedTabId !== tab.id;
               return (
                 <div
@@ -3630,7 +3764,7 @@ export default function App() {
                     )}
                     <span aria-hidden="true">{tabIcon(tab.kind)}</span>
                     <span className="max-w-[170px] truncate">{tab.title}</span>
-                    {isDirtySql && (
+                    {isDirtyTab && (
                       <span
                         data-testid="tab-dirty-dot"
                         title="Alterações não salvas"
@@ -3981,6 +4115,21 @@ export default function App() {
                     db={tabDb}
                     category={activeTab.category}
                     objectName={activeTab.objectName}
+                    draftSource={activeTab.draftSource}
+                    onDraftChange={(nextSrc, isDirty) => {
+                      const targetId = activeTab.id;
+                      setTabs((prev) =>
+                        prev.map((t) =>
+                          t.id === targetId && t.kind === 'OBJECT'
+                            ? { ...t, draftSource: nextSrc, dirty: isDirty }
+                            : t
+                        )
+                      );
+                    }}
+                    onAskAiAboutCode={(prompt) => {
+                      setLayoutPrefs((prev) => ({ ...prev, aiPanelOpen: true }));
+                      setQueuedAiPrompt({ id: `ask_${Date.now()}`, text: prompt });
+                    }}
                     onUpdateDb={(fn, msg) => updateDatabase(tabDb.id, fn, msg, false)}
                     onOpenInSql={(sql) => openNewSqlTab(tabDb.id, sql, true)}
                     onRunSql={(sql) => runComponentSql(tabDb.id, sql)}
@@ -4192,6 +4341,58 @@ export default function App() {
             )}
           </div>
         </main>
+
+        {/* Right Docked Resizable AI Assistant Panel */}
+        {!zenMode && layoutPrefs.aiPanelOpen && (
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Redimensionar largura do painel do Assistente IA"
+              data-testid="ai-panel-splitter"
+              onMouseDown={handleAiSplitterMouseDown}
+              onDoubleClick={() =>
+                setLayoutPrefs((prev) => ({ ...prev, aiPanelWidth: DEFAULT_AI_PANEL_WIDTH }))
+              }
+              title="Arraste para redimensionar o Assistente IA (duplo clique restaura padrão)"
+              className={`w-1.5 shrink-0 cursor-col-resize transition-colors select-none ${
+                isResizingAiPanel
+                  ? 'bg-blue-600/60'
+                  : 'bg-transparent hover:bg-blue-500/35'
+              }`}
+            />
+            <div
+              style={{ width: layoutPrefs.aiPanelWidth ?? DEFAULT_AI_PANEL_WIDTH }}
+              className="shrink-0 h-full overflow-hidden"
+            >
+              <AiChatPanel
+                context={aiWorkspaceContext}
+                executeSql={executeAiSql}
+                onApplySqlToEditor={(sql, target) => {
+                  if (target === 'active' && activeTab?.kind === 'SQL') {
+                    setTabs((prev) =>
+                      prev.map((t) => {
+                        if (t.id !== activeTab.id || t.kind !== 'SQL') return t;
+                        const nextSql = t.sql.trim() ? `${t.sql.trimEnd()}\n\n${sql}` : sql;
+                        return { ...t, sql: nextSql, dirty: true };
+                      })
+                    );
+                  } else {
+                    openNewSqlTab(activeDb.id, sql, false);
+                  }
+                }}
+                onRefreshMetadata={(dbId) => {
+                  void refreshMetadata(dbId, false);
+                }}
+                onOpenSettings={() => setShowAiModal(true)}
+                onClose={() => setLayoutPrefs((prev) => ({ ...prev, aiPanelOpen: false }))}
+                queuedPrompt={queuedAiPrompt}
+                onConsumeQueuedPrompt={() => setQueuedAiPrompt(null)}
+                configRevision={aiConfigRevision}
+              />
+            </div>
+          </>
+        )}
       </div>
 
       {/* Minimal Actionable Footer (Hidden in Zen Mode) */}
@@ -4355,7 +4556,12 @@ export default function App() {
       {showKeybindingsModal && (
         <KeybindingsModal onClose={() => setShowKeybindingsModal(false)} />
       )}
-      {showAiModal && <AiAssistantModal onClose={() => setShowAiModal(false)} />}
+      {showAiModal && (
+        <AiAssistantModal
+          onClose={() => setShowAiModal(false)}
+          onConfigSaved={() => setAiConfigRevision((r) => r + 1)}
+        />
+      )}
 
       {showSnippetsModal && (
         <SnippetsModal

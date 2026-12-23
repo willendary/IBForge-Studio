@@ -1,7 +1,7 @@
 import type { DesktopFirebirdBridge } from './desktopFirebird';
 import type { DesktopIbexpertBridge } from './ibexpertImport';
 
-export const APP_VERSION = '1.18.0';
+export const APP_VERSION = '1.19.0';
 export const DEFAULT_GITHUB_REPO = 'willendary/IBForge-Studio';
 export const UPDATER_CONFIG_KEY = 'ibforge_updater_config_v1';
 
@@ -207,12 +207,68 @@ export interface DesktopAiConfig {
   model: string;
   sendSchemaContext: boolean;
   hasApiKey: boolean;
+  apiKeySource?: 'stored' | 'env' | 'none';
+  temperature?: number;
+  maxTokens?: number;
+  timeoutMs?: number;
+  autoExecuteReadOnly?: boolean;
+}
+
+export interface AiToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+export interface AiChatMessagePayload {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string | null;
+  tool_calls?: AiToolCall[];
+  tool_call_id?: string;
+  name?: string;
+}
+
+export interface AiToolSchema {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+export interface AiChatCompletionResponse {
+  ok: boolean;
+  canceled?: boolean;
+  model?: string;
+  finishReason?: string;
+  usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+  message?: {
+    role: 'assistant';
+    content: string;
+    tool_calls?: AiToolCall[];
+  };
+  error?: string;
+}
+
+export interface AiTestConnectionResponse {
+  ok: boolean;
+  provider?: string;
+  endpoint?: string;
+  latencyMs?: number;
+  modelCount?: number;
+  models?: DesktopAiModel[];
+  message?: string;
+  error?: string;
 }
 
 export interface DesktopAiBridge {
   getConfig: () => Promise<{ ok: boolean; config?: DesktopAiConfig; error?: string }>;
   setConfig: (
-    update: Partial<Omit<DesktopAiConfig, 'hasApiKey'>> & { apiKey?: string; clearApiKey?: boolean }
+    update: Partial<Omit<DesktopAiConfig, 'hasApiKey' | 'apiKeySource'>> & { apiKey?: string; clearApiKey?: boolean }
   ) => Promise<{ ok: boolean; config?: DesktopAiConfig; error?: string }>;
   analyze: (payload: {
     task: 'explain_sql' | 'diagnose_error' | 'optimize_plan';
@@ -222,6 +278,22 @@ export interface DesktopAiBridge {
     firebirdVersion?: string;
     schemaSummary?: string;
   }) => Promise<{ ok: boolean; answer?: string; model?: string; error?: string }>;
+  chat?: (payload: {
+    requestId?: string;
+    messages: AiChatMessagePayload[];
+    tools?: AiToolSchema[];
+    toolChoice?: 'auto' | 'none';
+    model?: string;
+    temperature?: number;
+    maxTokens?: number;
+    timeoutMs?: number;
+  }) => Promise<AiChatCompletionResponse>;
+  cancelRequest?: (requestId: string) => Promise<{ ok: boolean; canceled?: boolean }>;
+  testConnection?: (draft?: {
+    provider?: DesktopAiConfig['provider'];
+    endpoint?: string;
+    apiKey?: string;
+  }) => Promise<AiTestConnectionResponse>;
   listModels?: (draft?: {
     provider?: DesktopAiConfig['provider'];
     endpoint?: string;
