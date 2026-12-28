@@ -23,6 +23,11 @@ const PROVIDER_PRESETS = {
   },
 };
 
+const MAX_USER_CONTENT_LEN = 200000;
+const MAX_TOKENS_CAP = 65536;
+const MIN_TIMEOUT_MS = 10000;
+const MAX_TIMEOUT_MS = 600000;
+
 const DEFAULT_CONFIG = {
   enabled: false,
   provider: 'opencode', // 'opencode' | 'ollama' | 'openai-compatible'
@@ -31,12 +36,12 @@ const DEFAULT_CONFIG = {
   sendSchemaContext: false,
   hasApiKey: false,
   temperature: 0.2,
-  maxTokens: 4096,
-  timeoutMs: 60000,
+  maxTokens: 0, // 0 = Automático (usa o limite padrão do modelo sem forçar max_tokens)
+  timeoutMs: 180000, // 3 minutos para comportar scripts grandes e modelos com raciocínio interno
   autoExecuteReadOnly: true,
 };
 
-const REQUEST_TIMEOUT_MS = 60000;
+const REQUEST_TIMEOUT_MS = DEFAULT_CONFIG.timeoutMs;
 
 function normalizeProvider(value) {
   return AI_PROVIDERS.includes(value) ? value : 'opencode';
@@ -46,6 +51,15 @@ function clampNumber(val, min, max, fallback) {
   const num = Number(val);
   if (!Number.isFinite(num)) return fallback;
   return Math.max(min, Math.min(max, num));
+}
+
+function normalizeMaxTokens(val, fallback = DEFAULT_CONFIG.maxTokens) {
+  if (val === undefined || val === null || val === '') return fallback;
+  if (String(val).toLowerCase() === 'auto') return 0;
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  if (num <= 0) return 0;
+  return Math.round(Math.max(256, Math.min(MAX_TOKENS_CAP, num)));
 }
 
 /**
@@ -151,15 +165,15 @@ function buildEmptyResponseError({ choice, rawText, reasoningText }) {
   );
   if (finishReason === 'length') {
     if (hasThinking) {
-      return 'O modelo atingiu o limite de tokens (maxTokens) durante o raciocínio interno antes de gerar a resposta final. Aumente "Max Tokens" nas Configurações de IA ou escolha um modelo sem raciocínio estendido.';
+      return 'O modelo atingiu o limite de tokens de resposta durante o raciocínio interno antes de gerar o texto final. Em Configurações avançadas da IA, deixe "Limite de resposta" em Automático (ou aumente o valor) ou escolha um modelo mais direto.';
     }
-    return 'O modelo atingiu o limite de tokens (maxTokens) antes de gerar uma resposta visível. Aumente "Max Tokens" nas Configurações de IA.';
+    return 'O modelo atingiu o limite de tokens de resposta antes de emitir um texto visível. Em Configurações avançadas da IA, deixe "Limite de resposta" em Automático ou aumente o valor.';
   }
   if (finishReason === 'content_filter') {
     return 'A resposta foi bloqueada pelo filtro de conteúdo do provedor de IA.';
   }
   if (hasThinking) {
-    return 'O modelo retornou apenas raciocínio interno, sem resposta final. Tente novamente ou aumente "Max Tokens" nas Configurações de IA.';
+    return 'O modelo retornou apenas raciocínio interno, sem resposta final. Tente novamente ou deixe "Limite de resposta" em Automático em Configurações avançadas.';
   }
   if (finishReason && finishReason !== 'stop') {
     return `Resposta vazia recebida do provedor de IA (finish_reason: ${finishReason}).`;
@@ -237,11 +251,11 @@ function redactSecrets(text, maxLen = 16000) {
 function sanitizePromptContext(payload = {}) {
   return {
     task: String(payload.task || 'diagnose_error'),
-    sql: redactSecrets(payload.sql, 6000),
-    errorText: redactSecrets(payload.errorText, 2000),
-    planText: redactSecrets(payload.planText, 2000),
+    sql: redactSecrets(payload.sql, 32000),
+    errorText: redactSecrets(payload.errorText, 8000),
+    planText: redactSecrets(payload.planText, 4000),
     firebirdVersion: redactSecrets(payload.firebirdVersion, 60),
-    schemaSummary: payload.includeSchema ? redactSecrets(payload.schemaSummary, 4000) : '',
+    schemaSummary: payload.includeSchema ? redactSecrets(payload.schemaSummary, 16000) : '',
   };
 }
 
@@ -321,8 +335,8 @@ function createAiProvider({ configFile, safeStorage, allowLocalCipher = false, e
         enabled: Boolean(parsed.enabled),
         sendSchemaContext: Boolean(parsed.sendSchemaContext),
         temperature: clampNumber(parsed.temperature, 0, 1.5, DEFAULT_CONFIG.temperature),
-        maxTokens: Math.round(clampNumber(parsed.maxTokens, 256, 16384, DEFAULT_CONFIG.maxTokens)),
-        timeoutMs: Math.round(clampNumber(parsed.timeoutMs, 5000, 180000, DEFAULT_CONFIG.timeoutMs)),
+        maxTokens: normalizeMaxTokens(parsed.maxTokens, DEFAULT_CONFIG.maxTokens),
+        timeoutMs: Math.round(clampNumber(parsed.timeoutMs, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS, DEFAULT_CONFIG.timeoutMs)),
         autoExecuteReadOnly:
           parsed.autoExecuteReadOnly !== undefined ? Boolean(parsed.autoExecuteReadOnly) : true,
       };
@@ -360,8 +374,8 @@ function createAiProvider({ configFile, safeStorage, allowLocalCipher = false, e
       hasApiKey: Boolean(raw.encryptedApiKey) || hasEnvKey,
       apiKeySource: raw.encryptedApiKey ? 'stored' : hasEnvKey ? 'env' : 'none',
       temperature: clampNumber(raw.temperature, 0, 1.5, DEFAULT_CONFIG.temperature),
-      maxTokens: Math.round(clampNumber(raw.maxTokens, 256, 16384, DEFAULT_CONFIG.maxTokens)),
-      timeoutMs: Math.round(clampNumber(raw.timeoutMs, 5000, 180000, DEFAULT_CONFIG.timeoutMs)),
+      maxTokens: normalizeMaxTokens(raw.maxTokens, DEFAULT_CONFIG.maxTokens),
+      timeoutMs: Math.round(clampNumber(raw.timeoutMs, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS, DEFAULT_CONFIG.timeoutMs)),
       autoExecuteReadOnly:
         raw.autoExecuteReadOnly !== undefined ? Boolean(raw.autoExecuteReadOnly) : true,
     };
@@ -409,12 +423,12 @@ function createAiProvider({ configFile, safeStorage, allowLocalCipher = false, e
           : clampNumber(prev.temperature, 0, 1.5, DEFAULT_CONFIG.temperature),
       maxTokens:
         update.maxTokens !== undefined
-          ? Math.round(clampNumber(update.maxTokens, 256, 16384, DEFAULT_CONFIG.maxTokens))
-          : Math.round(clampNumber(prev.maxTokens, 256, 16384, DEFAULT_CONFIG.maxTokens)),
+          ? normalizeMaxTokens(update.maxTokens, DEFAULT_CONFIG.maxTokens)
+          : normalizeMaxTokens(prev.maxTokens, DEFAULT_CONFIG.maxTokens),
       timeoutMs:
         update.timeoutMs !== undefined
-          ? Math.round(clampNumber(update.timeoutMs, 5000, 180000, DEFAULT_CONFIG.timeoutMs))
-          : Math.round(clampNumber(prev.timeoutMs, 5000, 180000, DEFAULT_CONFIG.timeoutMs)),
+          ? Math.round(clampNumber(update.timeoutMs, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS, DEFAULT_CONFIG.timeoutMs))
+          : Math.round(clampNumber(prev.timeoutMs, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS, DEFAULT_CONFIG.timeoutMs)),
       autoExecuteReadOnly:
         update.autoExecuteReadOnly !== undefined
           ? Boolean(update.autoExecuteReadOnly)
@@ -475,7 +489,9 @@ function createAiProvider({ configFile, safeStorage, allowLocalCipher = false, e
 
       req.on('timeout', () => {
         req.destroy();
-        done({ error: `Tempo esgotado (${Math.round(timeoutMs / 1000)}s) aguardando resposta do provedor de IA.` });
+        done({
+          error: `Tempo esgotado (${Math.round(timeoutMs / 1000)}s) aguardando resposta do provedor de IA. Para scripts grandes ou modelos com raciocínio interno, aumente o "Tempo limite" em Configurações avançadas da IA.`,
+        });
       });
       req.on('error', (err) => {
         done({ error: `Falha ao conectar ao provedor de IA: ${err.message}` });
@@ -618,7 +634,7 @@ function createAiProvider({ configFile, safeStorage, allowLocalCipher = false, e
           clean.content =
             role === 'tool'
               ? sanitizeToolContent(msg.content)
-              : redactSecrets(msg.content, 32000);
+              : redactSecrets(msg.content, MAX_USER_CONTENT_LEN);
         } else {
           clean.content = msg.content;
         }
@@ -633,6 +649,11 @@ function createAiProvider({ configFile, safeStorage, allowLocalCipher = false, e
       return clean;
     });
 
+    const resolvedMaxTokens = normalizeMaxTokens(
+      payload.maxTokens !== undefined ? payload.maxTokens : raw.maxTokens,
+      DEFAULT_CONFIG.maxTokens
+    );
+
     const requestBody = {
       model: String(payload.model || raw.model || PROVIDER_PRESETS[provider].model).trim(),
       temperature: clampNumber(
@@ -641,16 +662,14 @@ function createAiProvider({ configFile, safeStorage, allowLocalCipher = false, e
         1.5,
         DEFAULT_CONFIG.temperature
       ),
-      max_tokens: Math.round(
-        clampNumber(
-          payload.maxTokens !== undefined ? payload.maxTokens : raw.maxTokens,
-          256,
-          16384,
-          DEFAULT_CONFIG.maxTokens
-        )
-      ),
       messages: sanitizedMessages,
     };
+
+    // Only enforce max_tokens when the user explicitly sets a manual cap (> 0).
+    // When 0 (Automático), omit it so the provider applies the model's native limit.
+    if (resolvedMaxTokens > 0) {
+      requestBody.max_tokens = resolvedMaxTokens;
+    }
 
     if (Array.isArray(payload.tools) && payload.tools.length > 0) {
       requestBody.tools = payload.tools;
@@ -660,8 +679,8 @@ function createAiProvider({ configFile, safeStorage, allowLocalCipher = false, e
     const timeoutMs = Math.round(
       clampNumber(
         payload.timeoutMs !== undefined ? payload.timeoutMs : raw.timeoutMs,
-        5000,
-        180000,
+        MIN_TIMEOUT_MS,
+        MAX_TIMEOUT_MS,
         REQUEST_TIMEOUT_MS
       )
     );
@@ -771,7 +790,7 @@ function createAiProvider({ configFile, safeStorage, allowLocalCipher = false, e
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...buildAuthHeaders(apiKey) },
       body: bodyStr,
-      timeoutMs: clampNumber(raw.timeoutMs, 5000, 180000, REQUEST_TIMEOUT_MS),
+      timeoutMs: clampNumber(raw.timeoutMs, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS, REQUEST_TIMEOUT_MS),
     });
     if (res.error) return { ok: false, error: res.error };
     if (res.statusCode >= 400) {
@@ -815,7 +834,12 @@ module.exports = {
   AI_PROVIDERS,
   PROVIDER_PRESETS,
   DEFAULT_CONFIG,
+  MAX_USER_CONTENT_LEN,
   MAX_TOOL_CONTENT_LEN,
+  MAX_TOKENS_CAP,
+  MIN_TIMEOUT_MS,
+  MAX_TIMEOUT_MS,
+  normalizeMaxTokens,
   isAllowedAiEndpoint,
   resolveChatCompletionsUrl,
   resolveModelsUrl,

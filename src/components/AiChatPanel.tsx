@@ -78,8 +78,8 @@ const DEFAULT_FALLBACK_CONFIG: DesktopAiConfig = {
   hasApiKey: false,
   apiKeySource: 'none',
   temperature: 0.2,
-  maxTokens: 2048,
-  timeoutMs: 45000,
+  maxTokens: 0,
+  timeoutMs: 180000,
   autoExecuteReadOnly: true,
 };
 

@@ -14,6 +14,8 @@ const {
   stripReasoning,
   sanitizeToolContent,
   buildEmptyResponseError,
+  DEFAULT_CONFIG,
+  normalizeMaxTokens,
   PROVIDER_PRESETS,
 } = require('./aiProvider.cjs');
 
@@ -255,7 +257,7 @@ describe('electron/aiProvider OpenCode Zen provider', () => {
         rawText: '',
         reasoningText: 'Analisando colunas...',
       }),
-      /maxTokens[\s\S]*raciocínio interno/i
+      /limite de tokens[\s\S]*raciocínio interno/i
     );
     assert.match(
       buildEmptyResponseError({
@@ -263,7 +265,7 @@ describe('electron/aiProvider OpenCode Zen provider', () => {
         rawText: '<think>Analisando',
         reasoningText: '',
       }),
-      /maxTokens[\s\S]*raciocínio interno/i
+      /limite de tokens[\s\S]*raciocínio interno/i
     );
     assert.match(
       buildEmptyResponseError({
@@ -351,7 +353,7 @@ describe('electron/aiProvider OpenCode Zen provider', () => {
 
       const r1 = await ai.chat({ messages: [{ role: 'user', content: 'oi' }] });
       assert.equal(r1.ok, false);
-      assert.match(r1.error, /maxTokens[\s\S]*raciocínio interno/i);
+      assert.match(r1.error, /limite de tokens[\s\S]*raciocínio interno/i);
 
       mode = 'array-content';
       const r2 = await ai.chat({ messages: [{ role: 'user', content: 'oi' }] });
@@ -363,6 +365,57 @@ describe('electron/aiProvider OpenCode Zen provider', () => {
       assert.equal(r3.ok, true);
       assert.equal(r3.message.tool_calls.length, 1);
       assert.equal(r3.message.tool_calls[0].function.name, 'describe_table');
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('defaults to Auto maxTokens (omits max_tokens), allows 600s timeout, and preserves large SQL scripts', async () => {
+    assert.equal(DEFAULT_CONFIG.maxTokens, 0);
+    assert.equal(DEFAULT_CONFIG.timeoutMs, 180000);
+    assert.equal(DEFAULT_CONFIG.temperature, 0.2);
+    assert.equal(normalizeMaxTokens(0), 0);
+    assert.equal(normalizeMaxTokens('auto'), 0);
+    assert.equal(normalizeMaxTokens(32768), 32768);
+    assert.equal(normalizeMaxTokens(999999), 65536);
+
+    const http = require('http');
+    let capturedBody = null;
+    const server = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (c) => (raw += c));
+      req.on('end', () => {
+        capturedBody = JSON.parse(raw);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }] }));
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    try {
+      const ai = createAiProvider({ configFile: tempConfigFile(), safeStorage: fakeSafeStorage });
+      const saved = ai.setConfig({
+        enabled: true,
+        provider: 'ollama',
+        endpoint: `http://127.0.0.1:${port}/v1/chat/completions`,
+        model: 'deepseek-v4.1-flash',
+        maxTokens: 0,
+        timeoutMs: 300000,
+      });
+      assert.equal(saved.ok, true);
+      assert.equal(saved.config.maxTokens, 0);
+      assert.equal(saved.config.timeoutMs, 300000);
+
+      const largeScript = 'SELECT 1 FROM RDB$DATABASE;\n'.repeat(3000); // ~81k chars (> 32k old cap)
+      const res = await ai.chat({ messages: [{ role: 'user', content: largeScript }] });
+      assert.equal(res.ok, true);
+      assert.equal('max_tokens' in capturedBody, false);
+      assert.equal(capturedBody.messages[0].content.length, largeScript.length);
+
+      // Manual high limit above old 16384 cap is honored
+      await ai.chat({ maxTokens: 32768, messages: [{ role: 'user', content: 'oi' }] });
+      assert.equal(capturedBody.max_tokens, 32768);
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }

@@ -17,6 +17,32 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.20.2',
+    date: '2026-12-28',
+    headline:
+      'Configurações avançadas da IA simplificadas, limite de resposta Automático, suporte a scripts de até 200 mil caracteres e timeout padrão de 3 min (até 10 min)',
+    items: [
+      {
+        kind: 'improvement',
+        title: 'Configurações avançadas recolhíveis com explicações diretas',
+        description:
+          'Temperatura, Limite de resposta e Tempo limite agora ficam em um bloco opcional recolhido nas Configurações de IA, com seletor simples de temperatura para SQL (0.0, 0.2, 0.5, 0.7), textos curtos explicando cada item e botão para restaurar padrões recomendados.',
+      },
+      {
+        kind: 'improvement',
+        title: 'Limite de resposta em modo Automático e scripts maiores sem corte',
+        description:
+          'O padrão de saída agora é Automático (omite max_tokens para usar o limite nativo do modelo, com opção manual até 65.536), e o limite de entrada de mensagens/scripts subiu de 32 mil para 200 mil caracteres.',
+      },
+      {
+        kind: 'fix',
+        title: 'Timeout padrão elevado de 45s/60s para 180s (até 600s)',
+        description:
+          'Evita quedas por tempo esgotado ao analisar scripts extensos ou usar modelos com raciocínio interno, alinhando o limite entre interface e backend.',
+      },
+    ],
+  },
+  {
     version: '1.20.1',
     date: '2026-12-28',
     headline:

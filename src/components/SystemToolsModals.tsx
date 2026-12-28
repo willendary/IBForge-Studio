@@ -11,6 +11,8 @@ import {
   X,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import { AccessibleDialog } from './AccessibleDialog';
 import { DesktopAiConfig, DesktopAiModel, DesktopLogEntry } from '../engine/autoUpdater';
@@ -312,8 +314,8 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({ onClose, onC
     hasApiKey: false,
     apiKeySource: 'none',
     temperature: 0.2,
-    maxTokens: 2048,
-    timeoutMs: 45000,
+    maxTokens: 0,
+    timeoutMs: 180000,
     autoExecuteReadOnly: true,
   });
   const [apiKeyDraft, setApiKeyDraft] = useState('');
@@ -323,6 +325,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({ onClose, onC
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
   const [models, setModels] = useState<DesktopAiModel[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
 
   useEffect(() => {
     let mounted = true;
@@ -584,53 +587,135 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({ onClose, onC
             </div>
           )}
 
-          {/* Model Tuning Parameters */}
-          <div className="grid grid-cols-3 gap-3">
-            <label className="space-y-1">
-              <span className="font-medium text-slate-600 dark:text-slate-400">Temperatura</span>
-              <input
-                type="number"
-                min={0}
-                max={1.5}
-                step={0.1}
-                value={config.temperature ?? 0.2}
-                onChange={(e) =>
-                  setConfig((c) => ({ ...c, temperature: Number(e.target.value) || 0 }))
-                }
-                className="w-full px-2 py-1 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950 tabular-nums"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="font-medium text-slate-600 dark:text-slate-400">Max Tokens</span>
-              <input
-                type="number"
-                min={256}
-                max={16384}
-                step={256}
-                value={config.maxTokens ?? 2048}
-                onChange={(e) =>
-                  setConfig((c) => ({ ...c, maxTokens: Number(e.target.value) || 2048 }))
-                }
-                className="w-full px-2 py-1 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950 tabular-nums"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="font-medium text-slate-600 dark:text-slate-400">Timeout (seg)</span>
-              <input
-                type="number"
-                min={10}
-                max={120}
-                step={5}
-                value={Math.round((config.timeoutMs ?? 45000) / 1000)}
-                onChange={(e) =>
-                  setConfig((c) => ({
-                    ...c,
-                    timeoutMs: Math.max(10, Math.min(120, Number(e.target.value) || 45)) * 1000,
-                  }))
-                }
-                className="w-full px-2 py-1 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950 tabular-nums"
-              />
-            </label>
+          {/* Advanced Model Tuning (Collapsed by default) */}
+          <div className="rounded border border-slate-200 dark:border-slate-800 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setShowAdvanced((v) => !v)}
+              aria-expanded={showAdvanced}
+              className="w-full px-3 py-2 flex items-center justify-between gap-2 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-900 text-left"
+            >
+              <span className="flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-300">
+                {showAdvanced ? (
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                )}
+                Configurações avançadas (opcional)
+              </span>
+              <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                Temp {config.temperature ?? 0.2} · Resposta {(config.maxTokens ?? 0) > 0 ? config.maxTokens : 'Auto'} · {Math.round((config.timeoutMs ?? 180000) / 1000)}s
+              </span>
+            </button>
+
+            {showAdvanced && (
+              <div className="p-3 space-y-3 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <label className="space-y-1">
+                    <span className="font-medium text-slate-700 dark:text-slate-300">Temperatura</span>
+                    <select
+                      value={
+                        [0, 0.2, 0.5, 0.7].includes(Number(config.temperature ?? 0.2))
+                          ? String(Number(config.temperature ?? 0.2))
+                          : 'custom'
+                      }
+                      onChange={(e) => {
+                        if (e.target.value !== 'custom') {
+                          setConfig((c) => ({ ...c, temperature: Number(e.target.value) }));
+                        }
+                      }}
+                      className="w-full px-2 py-1 border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950"
+                    >
+                      <option value="0">0.0 — Máxima precisão</option>
+                      <option value="0.2">0.2 — Recomendado (SQL)</option>
+                      <option value="0.5">0.5 — Equilibrado</option>
+                      <option value="0.7">0.7 — Criativo</option>
+                      {![0, 0.2, 0.5, 0.7].includes(Number(config.temperature ?? 0.2)) && (
+                        <option value="custom">Personalizado ({config.temperature})</option>
+                      )}
+                    </select>
+                    <p className="text-[10px] leading-snug text-slate-500">
+                      Valores baixos evitam que a IA invente colunas ou sintaxe.
+                    </p>
+                  </label>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-medium text-slate-700 dark:text-slate-300">Limite de resposta</span>
+                      <label className="flex items-center gap-1 text-[10px] text-slate-600 dark:text-slate-400 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={(config.maxTokens ?? 0) === 0}
+                          onChange={(e) =>
+                            setConfig((c) => ({ ...c, maxTokens: e.target.checked ? 0 : 8192 }))
+                          }
+                        />
+                        Auto
+                      </label>
+                    </div>
+                    {(config.maxTokens ?? 0) === 0 ? (
+                      <div className="w-full px-2 py-1 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700 rounded bg-slate-50 dark:bg-slate-950">
+                        Automático (modelo)
+                      </div>
+                    ) : (
+                      <input
+                        type="number"
+                        min={256}
+                        max={65536}
+                        step={512}
+                        value={config.maxTokens ?? 8192}
+                        onChange={(e) =>
+                          setConfig((c) => ({ ...c, maxTokens: Number(e.target.value) || 0 }))
+                        }
+                        className="w-full px-2 py-1 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950 tabular-nums"
+                      />
+                    )}
+                    <p className="text-[10px] leading-snug text-slate-500">
+                      Limita só a <strong>saída</strong>, não o tamanho do script enviado.
+                    </p>
+                  </div>
+
+                  <label className="space-y-1">
+                    <span className="font-medium text-slate-700 dark:text-slate-300">Tempo limite (seg)</span>
+                    <input
+                      type="number"
+                      min={10}
+                      max={600}
+                      step={30}
+                      value={Math.round((config.timeoutMs ?? 180000) / 1000)}
+                      onChange={(e) =>
+                        setConfig((c) => ({
+                          ...c,
+                          timeoutMs: Math.max(10, Math.min(600, Number(e.target.value) || 180)) * 1000,
+                        }))
+                      }
+                      className="w-full px-2 py-1 font-mono border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950 tabular-nums"
+                    />
+                    <p className="text-[10px] leading-snug text-slate-500">
+                      Até 600s (10 min) para scripts grandes e modelos com raciocínio.
+                    </p>
+                  </label>
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setConfig((c) => ({
+                        ...c,
+                        temperature: 0.2,
+                        maxTokens: 0,
+                        timeoutMs: 180000,
+                      }))
+                    }
+                    className="text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:underline flex items-center gap-1"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Restaurar padrões recomendados
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Safety & Context Policies */}
