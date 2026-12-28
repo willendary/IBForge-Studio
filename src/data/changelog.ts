@@ -17,6 +17,32 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.20.1',
+    date: '2026-12-28',
+    headline:
+      'Correção do atualizador automático do Windows (in-place com reinício automático) e correção de resposta vazia da IA ao inspecionar tabelas grandes',
+    items: [
+      {
+        kind: 'fix',
+        title: 'Atualizador do Windows agora atualiza no local e reabre automaticamente',
+        description:
+          'O instalador NSIS em modo silencioso agora recebe --updated, --force-run (quando em "Reiniciar e Atualizar", mantendo fechado em "Atualizar ao Fechar") e /D=<pasta atual> sem aspas apenas em instalações reais fora da pasta temporária. Também corrigimos o registro InstallLocation no installer.nsh, alinhamos o AppUserModelID para com.ibforge.studio (preservando o ícone fixado na barra de tarefas) e aguardamos a confirmação de abertura do instalador antes de encerrar o app.',
+      },
+      {
+        kind: 'fix',
+        title: 'Fim do erro genérico "Resposta vazia recebida do provedor de IA" em tabelas largas',
+        description:
+          'O provedor de IA agora interpreta conteúdo em array de partes, remove blocos <think> incompletos, normaliza function_call legado, evita truncar JSON de ferramentas no meio (limite elevado para 96 KB com resumo JSON válido) e exibe o motivo real quando não houver resposta final (ex: limite maxTokens atingido durante raciocínio interno).',
+      },
+      {
+        kind: 'improvement',
+        title: 'Retorno compacto de describe_table para tabelas com muitas colunas',
+        description:
+          'A ferramenta describe_table agora omite campos vazios/falsos redundantes e prioriza chaves primárias e estrangeiras antes de índices/constraints secundários, reduzindo drasticamente o consumo de tokens em tabelas largas.',
+      },
+    ],
+  },
+  {
     version: '1.20.0',
     date: '2026-12-28',
     headline:
