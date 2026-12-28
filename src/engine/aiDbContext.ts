@@ -450,27 +450,69 @@ export function runMetadataInspectionTool(
         active: tr.active,
         position: tr.position,
       }));
+    const compactColumns = table.columns.map((c) => {
+      const col: Record<string, unknown> = {
+        name: c.name,
+        dataType: c.dataType,
+      };
+      if (c.domain && c.domain !== c.dataType) col.domain = c.domain;
+      if (c.notNull) col.notNull = true;
+      if (c.primaryKey) col.primaryKey = true;
+      if (c.defaultValue !== undefined && c.defaultValue !== null && String(c.defaultValue).trim() !== '') {
+        col.defaultValue = c.defaultValue;
+      }
+      if (c.computedBy !== undefined && c.computedBy !== null && String(c.computedBy).trim() !== '') {
+        col.computedBy = c.computedBy;
+      }
+      return col;
+    });
+    const prioritizedConstraints = [...table.constraints].sort((a, b) => {
+      const rank = (t?: string) => (t === 'PRIMARY KEY' ? 0 : t === 'FOREIGN KEY' ? 1 : t === 'UNIQUE' ? 2 : 3);
+      return rank(a.type) - rank(b.type);
+    });
+    const maxConstraints = 80;
+    const maxIndices = 60;
+    const compactConstraints = prioritizedConstraints.slice(0, maxConstraints).map((con) => {
+      const entry: Record<string, unknown> = {
+        name: con.name,
+        type: con.type,
+        columns: con.columns,
+      };
+      if (con.refTable) entry.refTable = con.refTable;
+      if (con.refColumns && con.refColumns.length > 0) entry.refColumns = con.refColumns;
+      if (con.onDelete) entry.onDelete = con.onDelete;
+      if (con.onUpdate) entry.onUpdate = con.onUpdate;
+      return entry;
+    });
+    const compactIndices = table.indices.slice(0, maxIndices).map((idx) => {
+      const entry: Record<string, unknown> = {
+        name: idx.name,
+        columns: idx.columns,
+      };
+      if (idx.unique) entry.unique = true;
+      if (idx.active === false) entry.active = false;
+      return entry;
+    });
+    const output: Record<string, unknown> = {
+      ok: true,
+      database: db.alias,
+      table: table.name,
+      columns: compactColumns,
+      constraints: compactConstraints,
+      indices: compactIndices,
+      triggers: tableTriggers,
+    };
+    if (table.description) output.description = table.description;
+    if (table.constraints.length > maxConstraints) {
+      output.truncatedConstraints = table.constraints.length - maxConstraints;
+    }
+    if (table.indices.length > maxIndices) {
+      output.truncatedIndices = table.indices.length - maxIndices;
+    }
     return {
       handled: true,
       stepLabel: `Analisando estrutura da tabela ${table.name}`,
-      output: {
-        ok: true,
-        database: db.alias,
-        table: table.name,
-        description: table.description,
-        columns: table.columns.map((c) => ({
-          name: c.name,
-          dataType: c.dataType,
-          domain: c.domain,
-          notNull: c.notNull,
-          primaryKey: c.primaryKey,
-          defaultValue: c.defaultValue,
-          computedBy: c.computedBy,
-        })),
-        constraints: table.constraints,
-        indices: table.indices,
-        triggers: tableTriggers,
-      },
+      output,
     };
   }
 

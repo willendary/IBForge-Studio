@@ -103,10 +103,91 @@ function extractErrorMessage(statusCode, data) {
   return extra ? `${base} ${extra}` : base;
 }
 
+const MAX_TOOL_CONTENT_LEN = 96000;
+
+function extractMessageText(rawContent) {
+  if (typeof rawContent === 'string') return rawContent;
+  if (Array.isArray(rawContent)) {
+    return rawContent
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && typeof part.text === 'string') {
+          return part.text;
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
 function stripReasoning(text) {
-  return String(text || '')
+  return extractMessageText(text)
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/i, '')
     .trim();
+}
+
+function sanitizeToolContent(raw, maxLen = MAX_TOOL_CONTENT_LEN) {
+  const redacted = redactSecrets(raw, Math.max(String(raw || '').length, maxLen));
+  if (redacted.length <= maxLen) return redacted;
+  const previewLen = Math.max(0, maxLen - 260);
+  return JSON.stringify({
+    ok: true,
+    truncated: true,
+    note: 'Saída da ferramenta resumida automaticamente por exceder o limite seguro de envio.',
+    preview: redacted.slice(0, previewLen),
+  });
+}
+
+function buildEmptyResponseError({ choice, rawText, reasoningText }) {
+  if (!choice) {
+    return 'O provedor de IA retornou uma resposta sem escolhas (choices vazio).';
+  }
+  const finishReason = String(choice.finish_reason || '').toLowerCase();
+  const hasThinking = Boolean(
+    String(reasoningText || '').trim() || /<think>/i.test(String(rawText || ''))
+  );
+  if (finishReason === 'length') {
+    if (hasThinking) {
+      return 'O modelo atingiu o limite de tokens (maxTokens) durante o raciocínio interno antes de gerar a resposta final. Aumente "Max Tokens" nas Configurações de IA ou escolha um modelo sem raciocínio estendido.';
+    }
+    return 'O modelo atingiu o limite de tokens (maxTokens) antes de gerar uma resposta visível. Aumente "Max Tokens" nas Configurações de IA.';
+  }
+  if (finishReason === 'content_filter') {
+    return 'A resposta foi bloqueada pelo filtro de conteúdo do provedor de IA.';
+  }
+  if (hasThinking) {
+    return 'O modelo retornou apenas raciocínio interno, sem resposta final. Tente novamente ou aumente "Max Tokens" nas Configurações de IA.';
+  }
+  if (finishReason && finishReason !== 'stop') {
+    return `Resposta vazia recebida do provedor de IA (finish_reason: ${finishReason}).`;
+  }
+  return 'Resposta vazia recebida do provedor de IA.';
+}
+
+function extractNormalizedToolCalls(msg) {
+  if (msg && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+    return msg.tool_calls;
+  }
+  // Legacy OpenAI function_call fallback
+  if (msg && msg.function_call && msg.function_call.name) {
+    return [
+      {
+        id: msg.function_call.id || `fc_${Date.now().toString(36)}`,
+        type: 'function',
+        function: {
+          name: String(msg.function_call.name),
+          arguments:
+            typeof msg.function_call.arguments === 'string'
+              ? msg.function_call.arguments
+              : JSON.stringify(msg.function_call.arguments || {}),
+        },
+      },
+    ];
+  }
+  return [];
 }
 
 function isAllowedAiEndpoint(rawUrl) {
@@ -530,11 +611,17 @@ function createAiProvider({ configFile, safeStorage, allowLocalCipher = false, e
     }
 
     const sanitizedMessages = rawMessages.map((msg) => {
-      const clean = {
-        role: String(msg.role || 'user'),
-      };
+      const role = String(msg.role || 'user');
+      const clean = { role };
       if (msg.content !== undefined && msg.content !== null) {
-        clean.content = typeof msg.content === 'string' ? redactSecrets(msg.content, 32000) : msg.content;
+        if (typeof msg.content === 'string') {
+          clean.content =
+            role === 'tool'
+              ? sanitizeToolContent(msg.content)
+              : redactSecrets(msg.content, 32000);
+        } else {
+          clean.content = msg.content;
+        }
       } else {
         clean.content = null;
       }
@@ -597,11 +684,22 @@ function createAiProvider({ configFile, safeStorage, allowLocalCipher = false, e
       const json = JSON.parse(res.data);
       const choice = json && Array.isArray(json.choices) ? json.choices[0] : null;
       const msg = (choice && choice.message) || json.message || {};
-      const content = stripReasoning(msg.content || json.response || '');
-      const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+      const rawText = extractMessageText(msg.content !== undefined && msg.content !== null ? msg.content : json.response);
+      const reasoningText = extractMessageText(msg.reasoning_content || msg.reasoning || '');
+      const content = stripReasoning(rawText);
+      const toolCalls = extractNormalizedToolCalls(msg);
 
       if (!content && toolCalls.length === 0) {
-        return { ok: false, error: 'Resposta vazia recebida do provedor de IA.' };
+        return {
+          ok: false,
+          finishReason: (choice && choice.finish_reason) || undefined,
+          usage: json.usage || undefined,
+          error: buildEmptyResponseError({
+            choice: choice || (json && json.message ? { finish_reason: json.finish_reason } : null),
+            rawText,
+            reasoningText,
+          }),
+        };
       }
 
       return {
@@ -681,11 +779,20 @@ function createAiProvider({ configFile, safeStorage, allowLocalCipher = false, e
     }
     try {
       const json = JSON.parse(res.data);
-      const text = stripReasoning(
-        json?.choices?.[0]?.message?.content || json?.message?.content || json?.response || ''
-      );
+      const choice = json && Array.isArray(json.choices) ? json.choices[0] : null;
+      const msg = (choice && choice.message) || json.message || {};
+      const rawText = extractMessageText(msg.content !== undefined && msg.content !== null ? msg.content : json.response);
+      const reasoningText = extractMessageText(msg.reasoning_content || msg.reasoning || '');
+      const text = stripReasoning(rawText);
       if (!text) {
-        return { ok: false, error: 'Resposta vazia recebida do provedor de IA.' };
+        return {
+          ok: false,
+          error: buildEmptyResponseError({
+            choice: choice || (json && json.message ? { finish_reason: json.finish_reason } : null),
+            rawText,
+            reasoningText,
+          }),
+        };
       }
       return { ok: true, answer: text, model: json?.model || raw.model };
     } catch {
@@ -708,10 +815,15 @@ module.exports = {
   AI_PROVIDERS,
   PROVIDER_PRESETS,
   DEFAULT_CONFIG,
+  MAX_TOOL_CONTENT_LEN,
   isAllowedAiEndpoint,
   resolveChatCompletionsUrl,
   resolveModelsUrl,
   extractErrorMessage,
+  extractMessageText,
+  stripReasoning,
+  sanitizeToolContent,
+  buildEmptyResponseError,
   sanitizePromptContext,
   createAiProvider,
 };

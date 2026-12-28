@@ -99,9 +99,86 @@ function versionFromInstallerName(fileName) {
   return match ? match[1] : '';
 }
 
+const UNINSTALLER_FILENAME = 'Uninstall IBForge Studio.exe';
+
+function isWindowsDrivePath(value) {
+  return /^[A-Za-z]:[\\/]/.test(String(value || ''));
+}
+
+function sanitizeWindowsInstallDir(rawDir) {
+  const value = String(rawDir || '').trim();
+  if (!value) return '';
+  // Reject quotes and ASCII control chars so NSIS /D=<dir> cannot be truncated or injected.
+  if (/["\x00-\x1f\x7f]/.test(value)) return '';
+  // Strip trailing separators except for a drive root like "C:\".
+  const stripped = value.replace(/[\\/]+$/, '');
+  if (!stripped || /^[A-Za-z]:$/.test(stripped)) return '';
+  return stripped;
+}
+
+function isDirInsideOrEqual(parentDir, targetDir) {
+  if (!parentDir || !targetDir) return false;
+  const useWin32 = isWindowsDrivePath(parentDir) || isWindowsDrivePath(targetDir);
+  const pathImpl = useWin32 ? path.win32 : path;
+  const parent = pathImpl.resolve(String(parentDir));
+  const target = pathImpl.resolve(String(targetDir));
+  const normalizedParent = useWin32 ? parent.toLowerCase() : parent;
+  const normalizedTarget = useWin32 ? target.toLowerCase() : target;
+  if (normalizedParent === normalizedTarget) return true;
+  const relative = pathImpl.relative(normalizedParent, normalizedTarget);
+  return relative !== '' && !relative.startsWith('..') && !pathImpl.isAbsolute(relative);
+}
+
+function resolveInstalledAppDir({ execPath, tempDir, existsSyncFn } = {}) {
+  const rawExec = String(execPath || '').trim();
+  if (!rawExec) return '';
+  const useWin32 = isWindowsDrivePath(rawExec);
+  const pathImpl = useWin32 ? path.win32 : path;
+  const baseName = pathImpl.basename(rawExec);
+  if (/portable/i.test(baseName)) return '';
+
+  const execDir = sanitizeWindowsInstallDir(pathImpl.dirname(rawExec));
+  if (!execDir) return '';
+  if (tempDir && isDirInsideOrEqual(tempDir, execDir)) return '';
+
+  const checkExists = typeof existsSyncFn === 'function' ? existsSyncFn : fs.existsSync;
+  const uninstallerPath = pathImpl.join(execDir, UNINSTALLER_FILENAME);
+  if (!checkExists(uninstallerPath)) return '';
+
+  return execDir;
+}
+
+function buildInstallerArgs({ fileName, mode, installDir } = {}) {
+  const safeName = path.basename(String(fileName || ''));
+  // Portable builds have no NSIS assisted installer switches.
+  if (!/setup/i.test(safeName)) {
+    return { args: [], windowsVerbatimArguments: false };
+  }
+
+  // NSIS assisted installer (oneClick: false):
+  // - --updated: treats this as an in-place upgrade (graceful app wait, keeps shortcuts & app data).
+  // - --force-run: required with /S + oneClick: false so installSection.nsh relaunches the app.
+  // - /S: silent install without wizard.
+  // - /D=<dir>: must be the LAST argument and unquoted per NSIS contract.
+  const args = ['--updated'];
+  if (mode !== 'quit') {
+    args.push('--force-run');
+  }
+  args.push('/S');
+
+  const safeDir = sanitizeWindowsInstallDir(installDir);
+  if (safeDir) {
+    args.push('/D=' + safeDir);
+    return { args, windowsVerbatimArguments: true };
+  }
+
+  return { args, windowsVerbatimArguments: false };
+}
+
 module.exports = {
   OFFICIAL_GITHUB_REPO,
   ALLOWED_DOWNLOAD_HOSTS,
+  UNINSTALLER_FILENAME,
   isAllowedDownloadUrl,
   isPathInside,
   sha256File,
@@ -109,4 +186,7 @@ module.exports = {
   findReleaseAsset,
   releaseMetadataUrl,
   versionFromInstallerName,
+  sanitizeWindowsInstallDir,
+  resolveInstalledAppDir,
+  buildInstallerArgs,
 };

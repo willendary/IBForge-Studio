@@ -16,6 +16,8 @@ const {
   findReleaseAsset,
   releaseMetadataUrl,
   versionFromInstallerName,
+  resolveInstalledAppDir,
+  buildInstallerArgs,
 } = require('./updateSecurity.cjs');
 const { createTelemetryClient, loadBundledTelemetryConfig } = require('./telemetry.cjs');
 const { parseFileArgFromArgv } = require('./fileAssociation.cjs');
@@ -1011,17 +1013,29 @@ function registerUpdaterIpc() {
         }
       }
 
-      // NSIS: /S = silent install; without it the installer wizard opens.
-      const installerArgs = /setup/i.test(path.basename(resolved)) ? ['/S'] : [];
-      const child = spawn(resolved, installerArgs, { detached: true, stdio: 'ignore' });
+      const installDir = resolveInstalledAppDir({
+        execPath: process.execPath,
+        tempDir: app.getPath('temp'),
+        existsSyncFn: fs.existsSync,
+      });
+      const { args: installerArgs, windowsVerbatimArguments } = buildInstallerArgs({
+        fileName: path.basename(resolved),
+        mode,
+        installDir,
+      });
+      const child = spawn(resolved, installerArgs, {
+        detached: true,
+        stdio: 'ignore',
+        ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      });
+      await new Promise((resolve, reject) => {
+        child.once('error', reject);
+        child.once('spawn', resolve);
+      });
       child.unref();
       setTimeout(() => {
-        if (mode === 'quit') {
-          app.quit();
-        } else {
-          app.exit(0);
-        }
-      }, 300);
+        app.quit();
+      }, 250);
       return { ok: true };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'Erro ao iniciar instalador.' };
@@ -1604,7 +1618,7 @@ function registerLoggerAndAiIpc() {
 app.whenReady().then(async () => {
   if (!gotSingleInstanceLock) return;
   if (process.platform === 'win32') {
-    app.setAppUserModelId('com.ibforgestudio.app');
+    app.setAppUserModelId('com.ibforge.studio');
   }
   registerCrashHandlers();
   registerLoggerAndAiIpc();

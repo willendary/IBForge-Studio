@@ -80,3 +80,126 @@ test('sha256File hashes file contents', async (t) => {
   const expected = crypto.createHash('sha256').update('conteudo do instalador').digest('hex');
   assert.equal(await security.sha256File(file), expected);
 });
+
+test('sanitizeWindowsInstallDir strips trailing slash and rejects unsafe chars', () => {
+  assert.equal(
+    security.sanitizeWindowsInstallDir('C:\\Program Files\\IBForge Studio\\'),
+    'C:\\Program Files\\IBForge Studio'
+  );
+  assert.equal(
+    security.sanitizeWindowsInstallDir('C:\\Users\\Joao\\AppData\\Local\\Programs\\IBForge Studio'),
+    'C:\\Users\\Joao\\AppData\\Local\\Programs\\IBForge Studio'
+  );
+  assert.equal(security.sanitizeWindowsInstallDir('C:\\'), '');
+  assert.equal(security.sanitizeWindowsInstallDir('C:\\Bad"Path'), '');
+  assert.equal(security.sanitizeWindowsInstallDir('C:\\Bad\nPath'), '');
+  assert.equal(security.sanitizeWindowsInstallDir(''), '');
+});
+
+test('resolveInstalledAppDir accepts only installed directories with uninstaller outside temp', () => {
+  const existing = new Set(['C:\\Program Files\\IBForge Studio\\Uninstall IBForge Studio.exe']);
+  const existsSyncFn = (p) => existing.has(p);
+
+  assert.equal(
+    security.resolveInstalledAppDir({
+      execPath: 'C:\\Program Files\\IBForge Studio\\IBForge Studio.exe',
+      tempDir: 'C:\\Users\\Dev\\AppData\\Local\\Temp',
+      existsSyncFn,
+    }),
+    'C:\\Program Files\\IBForge Studio'
+  );
+
+  // Portable exe must never trigger /D=
+  assert.equal(
+    security.resolveInstalledAppDir({
+      execPath: 'C:\\Program Files\\IBForge Studio\\IBForge-Studio-1.20.0-Portable.exe',
+      tempDir: 'C:\\Users\\Dev\\AppData\\Local\\Temp',
+      existsSyncFn,
+    }),
+    ''
+  );
+
+  // Temp directory must never trigger /D=
+  assert.equal(
+    security.resolveInstalledAppDir({
+      execPath: 'C:\\Users\\Dev\\AppData\\Local\\Temp\\ibforge\\IBForge Studio.exe',
+      tempDir: 'C:\\Users\\Dev\\AppData\\Local\\Temp',
+      existsSyncFn: () => true,
+    }),
+    ''
+  );
+
+  // Directory without uninstaller (e.g., dev Electron binary) returns ''
+  assert.equal(
+    security.resolveInstalledAppDir({
+      execPath: 'D:\\repo\\node_modules\\electron\\dist\\electron.exe',
+      tempDir: 'C:\\Temp',
+      existsSyncFn: () => false,
+    }),
+    ''
+  );
+});
+
+test('buildInstallerArgs passes --updated, --force-run, /S and unquoted trailing /D=', () => {
+  assert.deepEqual(
+    security.buildInstallerArgs({
+      fileName: 'IBForge-Studio-1.20.1-Setup.exe',
+      mode: 'restart',
+      installDir: 'C:\\Program Files\\IBForge Studio',
+    }),
+    {
+      args: ['--updated', '--force-run', '/S', '/D=C:\\Program Files\\IBForge Studio'],
+      windowsVerbatimArguments: true,
+    }
+  );
+
+  assert.deepEqual(
+    security.buildInstallerArgs({
+      fileName: 'IBForge-Studio-1.20.1-Setup.exe',
+      mode: 'quit',
+      installDir: 'C:\\Program Files\\IBForge Studio',
+    }),
+    {
+      args: ['--updated', '/S', '/D=C:\\Program Files\\IBForge Studio'],
+      windowsVerbatimArguments: true,
+    }
+  );
+
+  assert.deepEqual(
+    security.buildInstallerArgs({
+      fileName: 'IBForge-Studio-1.20.1-Setup.exe',
+      mode: 'restart',
+      installDir: '',
+    }),
+    {
+      args: ['--updated', '--force-run', '/S'],
+      windowsVerbatimArguments: false,
+    }
+  );
+
+  // Unsafe installDir is ignored cleanly
+  assert.deepEqual(
+    security.buildInstallerArgs({
+      fileName: 'IBForge-Studio-1.20.1-Setup.exe',
+      mode: 'restart',
+      installDir: 'C:\\Bad"Dir',
+    }),
+    {
+      args: ['--updated', '--force-run', '/S'],
+      windowsVerbatimArguments: false,
+    }
+  );
+
+  // Portable exe receives no NSIS args
+  assert.deepEqual(
+    security.buildInstallerArgs({
+      fileName: 'IBForge-Studio-1.20.1-Portable.exe',
+      mode: 'restart',
+      installDir: 'C:\\Program Files\\IBForge Studio',
+    }),
+    {
+      args: [],
+      windowsVerbatimArguments: false,
+    }
+  );
+});

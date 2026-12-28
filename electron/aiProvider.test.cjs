@@ -10,6 +10,10 @@ const {
   resolveChatCompletionsUrl,
   resolveModelsUrl,
   extractErrorMessage,
+  extractMessageText,
+  stripReasoning,
+  sanitizeToolContent,
+  buildEmptyResponseError,
   PROVIDER_PRESETS,
 } = require('./aiProvider.cjs');
 
@@ -216,6 +220,149 @@ describe('electron/aiProvider OpenCode Zen provider', () => {
       const slowOutcome = await slowPromise;
       assert.equal(slowOutcome.ok, false);
       assert.equal(slowOutcome.canceled, true);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('extracts array content parts, strips unclosed <think> blocks, and keeps oversized tool JSON valid', () => {
+    assert.equal(
+      extractMessageText([
+        { type: 'text', text: 'Linha 1' },
+        { type: 'text', text: 'Linha 2' },
+      ]),
+      'Linha 1\nLinha 2'
+    );
+    assert.equal(stripReasoning('<think>rascunho</think>Resposta final'), 'Resposta final');
+    assert.equal(stripReasoning('<think>cortado no meio'), '');
+
+    const hugeJson = JSON.stringify({ ok: true, columns: Array.from({ length: 120 }, (_, i) => ({ name: `COL_${i}`, pad: 'x'.repeat(300) })) });
+    const sanitized = sanitizeToolContent(hugeJson, 2000);
+    const parsed = JSON.parse(sanitized);
+    assert.equal(parsed.truncated, true);
+    assert.equal(typeof parsed.preview, 'string');
+    assert.ok(sanitized.length <= 2000);
+  });
+
+  it('returns actionable empty-response diagnostics for finish_reason=length, reasoning_content, content_filter, and missing choices', () => {
+    assert.match(
+      buildEmptyResponseError({ choice: null, rawText: '', reasoningText: '' }),
+      /choices vazio/i
+    );
+    assert.match(
+      buildEmptyResponseError({
+        choice: { finish_reason: 'length' },
+        rawText: '',
+        reasoningText: 'Analisando colunas...',
+      }),
+      /maxTokens[\s\S]*raciocínio interno/i
+    );
+    assert.match(
+      buildEmptyResponseError({
+        choice: { finish_reason: 'length' },
+        rawText: '<think>Analisando',
+        reasoningText: '',
+      }),
+      /maxTokens[\s\S]*raciocínio interno/i
+    );
+    assert.match(
+      buildEmptyResponseError({
+        choice: { finish_reason: 'stop' },
+        rawText: '',
+        reasoningText: 'Pensamento apenas',
+      }),
+      /apenas raciocínio interno/i
+    );
+    assert.match(
+      buildEmptyResponseError({
+        choice: { finish_reason: 'content_filter' },
+        rawText: '',
+        reasoningText: '',
+      }),
+      /filtro de conteúdo/i
+    );
+  });
+
+  it('surfaces finish_reason=length reasoning exhaustion and normalizes array content + legacy function_call in chat()', async () => {
+    const http = require('http');
+    let mode = 'length-reasoning';
+    const server = http.createServer((req, res) => {
+      if (req.url === '/v1/chat/completions') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (mode === 'length-reasoning') {
+          res.end(
+            JSON.stringify({
+              model: 'deepseek-v4.1-flash',
+              choices: [
+                {
+                  finish_reason: 'length',
+                  message: { role: 'assistant', content: '', reasoning_content: 'analisando 90 colunas...' },
+                },
+              ],
+            })
+          );
+          return;
+        }
+        if (mode === 'array-content') {
+          res.end(
+            JSON.stringify({
+              model: 'deepseek-v4.1-flash',
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  message: { role: 'assistant', content: [{ type: 'text', text: 'Coluna TOTALSELO está NULL.' }] },
+                },
+              ],
+            })
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            model: 'legacy-model',
+            choices: [
+              {
+                finish_reason: 'function_call',
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  function_call: { name: 'describe_table', arguments: '{"table_name":"ENCAMINHARECIBOS"}' },
+                },
+              },
+            ],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    try {
+      const ai = createAiProvider({ configFile: tempConfigFile(), safeStorage: fakeSafeStorage });
+      ai.setConfig({
+        enabled: true,
+        provider: 'ollama',
+        endpoint: `http://127.0.0.1:${port}/v1/chat/completions`,
+        model: 'deepseek-v4.1-flash',
+      });
+
+      const r1 = await ai.chat({ messages: [{ role: 'user', content: 'oi' }] });
+      assert.equal(r1.ok, false);
+      assert.match(r1.error, /maxTokens[\s\S]*raciocínio interno/i);
+
+      mode = 'array-content';
+      const r2 = await ai.chat({ messages: [{ role: 'user', content: 'oi' }] });
+      assert.equal(r2.ok, true);
+      assert.equal(r2.message.content, 'Coluna TOTALSELO está NULL.');
+
+      mode = 'legacy-fc';
+      const r3 = await ai.chat({ messages: [{ role: 'user', content: 'oi' }] });
+      assert.equal(r3.ok, true);
+      assert.equal(r3.message.tool_calls.length, 1);
+      assert.equal(r3.message.tool_calls[0].function.name, 'describe_table');
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }

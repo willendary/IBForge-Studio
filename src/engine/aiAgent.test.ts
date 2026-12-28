@@ -6,7 +6,7 @@ import {
   ExecuteDbSqlFn,
   runAiAgentTurn,
 } from './aiAgent';
-import { ActiveWorkspaceContext } from './aiDbContext';
+import { ActiveWorkspaceContext, runMetadataInspectionTool } from './aiDbContext';
 import { AiServiceClient } from './aiService';
 import { AiAuditEntry } from './aiSqlSafety';
 import { AiChatCompletionResponse, DesktopAiConfig } from './autoUpdater';
@@ -651,5 +651,41 @@ describe('AI Database Agent & 3-Tier Execution Safeguards', () => {
     });
     assert.equal(committedRes.status, 'EXECUTED');
     assert.equal(committedRes.executionResult?.txStatus, 'AUTO_COMMITTED');
+  });
+
+  it('compacts describe_table output by omitting falsy noise fields on wide tables', () => {
+    const baseDb = createSampleDb();
+    const wideTable = {
+      name: 'ENCAMINHARECIBOS',
+      columns: Array.from({ length: 90 }, (_, i) => ({
+        name: i === 31 ? 'TOTALSELO' : `COL_${i}`,
+        dataType: i === 31 ? 'NUMERIC(15,2)' : 'VARCHAR(50)',
+        domain: i === 31 ? 'NUMERIC(15,2)' : undefined,
+        notNull: i === 0 || i === 31,
+        primaryKey: i === 0,
+        defaultValue: undefined,
+        computedBy: undefined,
+      })),
+      constraints: [
+        { name: 'PK_ENC', type: 'PRIMARY KEY' as const, columns: ['COL_0'] },
+      ],
+      indices: [],
+      rows: [],
+    };
+    const db = { ...baseDb, tables: [...baseDb.tables, wideTable] };
+    const result = runMetadataInspectionTool('describe_table', { table_name: 'ENCAMINHARECIBOS' }, {
+      databases: [db],
+      activeDb: db,
+    });
+    assert.equal(result.handled, true);
+    assert.equal(result.output?.ok, true);
+    const cols = result.output?.columns as Array<Record<string, unknown>>;
+    assert.equal(cols.length, 90);
+    assert.equal(cols[31].name, 'TOTALSELO');
+    assert.equal(cols[31].notNull, true);
+    assert.equal('domain' in cols[31], false);
+    assert.equal('notNull' in cols[1], false);
+    assert.equal('primaryKey' in cols[1], false);
+    assert.equal('defaultValue' in cols[1], false);
   });
 });

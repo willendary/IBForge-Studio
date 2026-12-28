@@ -3,21 +3,35 @@
 ; and cleanly associates .sql / .fdb / .gdb files without breaking pinned shortcuts.
 
 !macro customHeader
-  !define IBFORGE_AUMID "com.ibforgestudio.app"
+  !define IBFORGE_AUMID "${APP_ID}"
+  !define IBFORGE_LEGACY_AUMID "com.ibforgestudio.app"
 !macroend
 
 !macro customInit
-  ; Ensure in-place updates reuse the existing installation directory so Windows
-  ; keeps pinned taskbar shortcuts pointing to the same executable path.
-  ReadRegStr $R0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_APP_KEY}" "InstallLocation"
-  StrCmp $R0 "" +2
-    StrCpy $INSTDIR $R0
+  ; Respect explicit /D=<dir> passed by the updater or user command line.
+  ; initMultiUser already loads ${INSTALL_REGISTRY_KEY}\InstallLocation into $INSTDIR.
+  ; Only fall back to legacy Uninstall\InstallLocation if INSTALL_REGISTRY_KEY is missing.
+  !insertmacro GetDParameter $R1
+  ${if} $R1 == ""
+    ReadRegStr $R2 SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" "InstallLocation"
+    ${if} $R2 == ""
+      ReadRegStr $R0 HKCU "${UNINSTALL_REGISTRY_KEY}" "InstallLocation"
+      ${if} $R0 == ""
+        ReadRegStr $R0 HKLM "${UNINSTALL_REGISTRY_KEY}" "InstallLocation"
+      ${endif}
+      ${if} $R0 != ""
+        StrCpy $INSTDIR $R0
+      ${endif}
+    ${endif}
+  ${endif}
 !macroend
 
 !macro customInstall
-  ; Register consistent AppUserModelID for Start Menu / Taskbar shortcuts
+  ; Register consistent AppUserModelID matching electron-builder appId & WinShell::SetLnkAUMI
   WriteRegStr HKCU "Software\Classes\AppUserModelId\${IBFORGE_AUMID}" "DisplayName" "IBForge Studio"
   WriteRegStr HKCU "Software\Classes\AppUserModelId\${IBFORGE_AUMID}" "IconUri" "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+  ; Clean legacy mismatched AppUserModelID from older versions
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\${IBFORGE_LEGACY_AUMID}"
 
   ; File associations under HKCU (no elevation required for per-user upgrades)
   WriteRegStr HKCU "Software\Classes\IBForgeStudio.SQL" "" "IBForge Studio SQL Script"
@@ -38,6 +52,7 @@
 
 !macro customUnInstall
   DeleteRegKey HKCU "Software\Classes\AppUserModelId\${IBFORGE_AUMID}"
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\${IBFORGE_LEGACY_AUMID}"
   DeleteRegKey HKCU "Software\Classes\IBForgeStudio.SQL"
   DeleteRegKey HKCU "Software\Classes\IBForgeStudio.FDB"
   DeleteRegValue HKCU "Software\Classes\.sql\OpenWithProgids" "IBForgeStudio.SQL"
