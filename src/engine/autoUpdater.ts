@@ -1,7 +1,7 @@
 import type { DesktopFirebirdBridge } from './desktopFirebird';
 import type { DesktopIbexpertBridge } from './ibexpertImport';
 
-export const APP_VERSION = '1.19.0';
+export const APP_VERSION = '1.20.0';
 export const DEFAULT_GITHUB_REPO = 'willendary/IBForge-Studio';
 export const UPDATER_CONFIG_KEY = 'ibforge_updater_config_v1';
 

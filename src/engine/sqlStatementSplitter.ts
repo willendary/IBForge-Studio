@@ -82,6 +82,24 @@ export function splitSqlStatementsWithRanges(source: string): SqlStatementRange[
   let inBlockComment = false;
   let beginDepth = 0;
   let caseDepth = 0;
+  let parenDepth = 0;
+  let inPsqlBlock = false;
+  let awaitingBodyBegin = false;
+  let localRoutineHeader = false;
+  let awaitingAsForPsql = false;
+  let lastWord = '';
+  let secondLastWord = '';
+  let stmtSawDdlPsqlPrefix = false;
+
+  const resetStatementTracking = () => {
+    inPsqlBlock = false;
+    awaitingBodyBegin = false;
+    localRoutineHeader = false;
+    awaitingAsForPsql = false;
+    lastWord = '';
+    secondLastWord = '';
+    stmtSawDdlPsqlPrefix = false;
+  };
 
   const pushRange = (rawStart: number, rawEnd: number, termEnd: number) => {
     const rawSlice = source.slice(rawStart, rawEnd);
@@ -167,8 +185,20 @@ export function splitSqlStatementsWithRanges(source: string): SqlStatementRange[
       continue;
     }
 
+    // Track parenthesis depth (so CAST(x AS y) or parameter lists never trigger PSQL AS)
+    if (ch === '(') {
+      parenDepth++;
+      i++;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth--;
+      i++;
+      continue;
+    }
+
     // SET TERM <newTerm> <oldTerm> or glued SET TERM <newTerm><oldTerm> at top level
-    if (beginDepth === 0 && caseDepth === 0 && (ch === 'S' || ch === 's')) {
+    if (!inPsqlBlock && beginDepth === 0 && caseDepth === 0 && (ch === 'S' || ch === 's')) {
       const prevCh = i > 0 ? source[i - 1] : ' ';
       if (!/[A-Za-z0-9_$]/.test(prevCh)) {
         const rest = source.slice(i);
@@ -199,6 +229,7 @@ export function splitSqlStatementsWithRanges(source: string): SqlStatementRange[
           if (newTerm) {
             terminator = newTerm;
           }
+          resetStatementTracking();
           i += consumeLen;
           stmtStart = i;
           continue;
@@ -206,32 +237,85 @@ export function splitSqlStatementsWithRanges(source: string): SqlStatementRange[
       }
     }
 
-    // Track PSQL BEGIN / CASE / END depth so internal ';' never splits a PSQL block
+    // Track PSQL headers (EXECUTE BLOCK, CREATE/RECREATE/ALTER PROCEDURE/TRIGGER/FUNCTION ... AS),
+    // local Firebird 3+ DECLARE FUNCTION/PROCEDURE sub-routines, and BEGIN / CASE / END depth
+    // so internal ';' (including DECLARE VARIABLE before BEGIN) never splits a PSQL block.
     if (/[A-Za-z_]/.test(ch)) {
       const prevCh = i > 0 ? source[i - 1] : ' ';
       if (!/[A-Za-z0-9_$]/.test(prevCh)) {
         let j = i + 1;
         while (j < len && /[A-Za-z0-9_$]/.test(source[j])) j++;
         const upper = source.slice(i, j).toUpperCase();
+
+        if (!inPsqlBlock && beginDepth === 0 && caseDepth === 0) {
+          if (parenDepth === 0 && lastWord === 'EXECUTE' && upper === 'BLOCK') {
+            inPsqlBlock = true;
+            awaitingBodyBegin = true;
+            awaitingAsForPsql = false;
+          } else if (
+            parenDepth === 0 &&
+            lastWord === '' &&
+            (upper === 'CREATE' || upper === 'RECREATE' || upper === 'ALTER')
+          ) {
+            stmtSawDdlPsqlPrefix = true;
+          } else if (
+            parenDepth === 0 &&
+            stmtSawDdlPsqlPrefix &&
+            (upper === 'PROCEDURE' || upper === 'TRIGGER' || upper === 'FUNCTION') &&
+            (lastWord === 'CREATE' ||
+              lastWord === 'RECREATE' ||
+              lastWord === 'ALTER' ||
+              (secondLastWord === 'OR' && lastWord === 'ALTER'))
+          ) {
+            awaitingAsForPsql = true;
+          } else if (parenDepth === 0 && awaitingAsForPsql && upper === 'AS') {
+            inPsqlBlock = true;
+            awaitingBodyBegin = true;
+            awaitingAsForPsql = false;
+          }
+        } else if (awaitingBodyBegin && beginDepth === 0 && parenDepth === 0) {
+          if (lastWord === 'DECLARE' && (upper === 'FUNCTION' || upper === 'PROCEDURE')) {
+            localRoutineHeader = true;
+          }
+        }
+
         if (upper === 'BEGIN') {
           beginDepth++;
+          if (awaitingBodyBegin) {
+            if (localRoutineHeader) {
+              // Sub-routine BEGIN..END inside header: keep awaitingBodyBegin until main BEGIN
+              localRoutineHeader = false;
+            } else {
+              awaitingBodyBegin = false;
+            }
+          }
         } else if (upper === 'CASE') {
           caseDepth++;
         } else if (upper === 'END') {
-          if (caseDepth > 0) caseDepth--;
-          else if (beginDepth > 0) beginDepth--;
+          if (caseDepth > 0) {
+            caseDepth--;
+          } else if (beginDepth > 0) {
+            beginDepth--;
+            if (beginDepth === 0 && inPsqlBlock && !awaitingBodyBegin) {
+              inPsqlBlock = false;
+            }
+          }
         }
+
+        secondLastWord = lastWord;
+        lastWord = upper;
         i = j;
         continue;
       }
     }
 
-    // Statement terminator at top level (when not inside BEGIN...END or CASE...END)
+    // Statement terminator at top level (when not inside PSQL block / BEGIN...END / CASE...END)
     const canSplitHere =
-      terminator !== ';' || (beginDepth === 0 && caseDepth === 0);
+      terminator !== ';' || (!inPsqlBlock && beginDepth === 0 && caseDepth === 0);
     if (canSplitHere && source.startsWith(terminator, i)) {
       const termEnd = i + terminator.length;
       pushRange(stmtStart, i, termEnd);
+      resetStatementTracking();
       i = termEnd;
       stmtStart = i;
       continue;

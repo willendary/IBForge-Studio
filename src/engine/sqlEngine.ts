@@ -8,6 +8,7 @@ import {
   TableDef,
   TablePerfStat,
 } from './types';
+import { splitSqlStatementsWithRanges } from './sqlStatementSplitter';
 
 function cloneDb(db: FirebirdDatabase): FirebirdDatabase {
   return JSON.parse(JSON.stringify(db));
@@ -60,85 +61,7 @@ export function stripSqlComments(sql: string): string {
 
 /** Split a Firebird script respecting SET TERM ^ ; directives and string literals */
 export function splitFirebirdScript(script: string): string[] {
-  const statements: string[] = [];
-  let term = ';';
-  let current = '';
-  let inSingle = false;
-  let inLineComment = false;
-  let inBlockComment = false;
-
-  let i = 0;
-  while (i < script.length) {
-    const ch = script[i];
-    const next = script[i + 1];
-
-    if (inLineComment) {
-      if (ch === '\n') {
-        inLineComment = false;
-        current += '\n';
-      }
-      i++;
-      continue;
-    }
-
-    if (inBlockComment) {
-      if (ch === '*' && next === '/') {
-        inBlockComment = false;
-        i += 2;
-      } else {
-        i++;
-      }
-      continue;
-    }
-
-    if (!inSingle && ch === '-' && next === '-') {
-      inLineComment = true;
-      i += 2;
-      continue;
-    }
-
-    if (!inSingle && ch === '/' && next === '*') {
-      inBlockComment = true;
-      i += 2;
-      continue;
-    }
-
-    if (ch === "'") {
-      if (inSingle && next === "'") {
-        current += "''";
-        i += 2;
-        continue;
-      }
-      inSingle = !inSingle;
-      current += ch;
-      i++;
-      continue;
-    }
-
-    if (!inSingle && script.slice(i, i + term.length) === term) {
-      const trimmed = current.trim();
-      if (trimmed.length > 0) {
-        const setTermMatch = trimmed.match(/^SET\s+TERM\s+(\S+)$/i);
-        if (setTermMatch) {
-          term = setTermMatch[1];
-        } else {
-          statements.push(trimmed);
-        }
-      }
-      current = '';
-      i += term.length;
-      continue;
-    }
-
-    current += ch;
-    i++;
-  }
-
-  const tail = current.trim();
-  if (tail.length > 0 && !/^SET\s+TERM\s+\S+$/i.test(tail)) {
-    statements.push(tail);
-  }
-  return statements;
+  return splitSqlStatementsWithRanges(script).map((r) => r.sql);
 }
 
 /** Split comma-separated list respecting nested parentheses and string literals */

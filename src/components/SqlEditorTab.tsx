@@ -85,6 +85,7 @@ import { DEFAULT_QUERY_FOLDER, filterSqlHistory } from '../engine/savedQueries';
 import { clampSqlEditorHeightPct, DEFAULT_SQL_EDITOR_HEIGHT_PCT } from '../engine/workspaceLayout';
 import { lintFirebirdSql } from '../engine/sqlDiagnostics';
 import { diagnoseFirebirdError } from '../engine/firebirdErrorCatalog';
+import { SqlSubTab } from '../engine/sqlSubTabs';
 
 export interface GridApplyOutcome {
   ok: boolean;
@@ -138,6 +139,11 @@ interface SqlEditorTabProps {
   onOpenSnippets?: () => void;
   onOpenAiSettings?: () => void;
   onCelebrate?: (label: string) => void;
+  subTabs?: SqlSubTab[];
+  activeSubTabId?: string;
+  onSelectSubTab?: (subTabId: string) => void;
+  onAddSubTab?: () => void;
+  onCloseSubTab?: (subTabId: string) => void;
 }
 
 const QUICK_SNIPPETS: { label: string; sql: string }[] = [
@@ -256,6 +262,11 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   onOpenSnippets,
   onOpenAiSettings,
   onCelebrate,
+  subTabs,
+  activeSubTabId,
+  onSelectSubTab,
+  onAddSubTab,
+  onCloseSubTab,
 }) => {
   const [subTab, setSubTab] = useState<SubTab>('DATA');
   const [gridFilter, setGridFilter] = useState('');
@@ -2838,6 +2849,91 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
         )}
         </div>
       </div>
+
+      {/* IBExpert-style numbered SQL sub-tabs strip (1 | 2 | 3 | +) */}
+      {subTabs && subTabs.length > 0 && onSelectSubTab && onAddSubTab && (
+        <div
+          role="tablist"
+          aria-label="Sub-abas do Editor SQL"
+          data-testid="sql-subtabs-bar"
+          className="h-7 px-2 bg-slate-100 dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex items-center gap-0.5 overflow-x-auto shrink-0 select-none"
+        >
+          {subTabs.map((sub, idx) => {
+            const isActive = sub.id === (activeSubTabId || subTabs[0].id);
+            const hasContent = Boolean(sub.sql.trim());
+            const preview = sub.fileName
+              ? sub.fileName
+              : hasContent
+                ? sub.sql.trim().replace(/\s+/g, ' ').slice(0, 80)
+                : `Sub-aba ${idx + 1} (vazia)`;
+            return (
+              <div
+                key={sub.id}
+                role="presentation"
+                onAuxClick={(e) => {
+                  if (e.button === 1 && onCloseSubTab && subTabs.length > 1) {
+                    e.preventDefault();
+                    onCloseSubTab(sub.id);
+                  }
+                }}
+                className={`group flex items-center h-[22px] rounded-t border text-[11px] font-mono transition-colors ${
+                  isActive
+                    ? 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 border-b-white dark:border-b-slate-950 text-blue-700 dark:text-blue-400 font-bold shadow-xs -mb-[1px]'
+                    : 'bg-slate-200/60 dark:bg-slate-800/60 border-transparent hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  aria-label={`Sub-aba SQL ${idx + 1}${sub.fileName ? ` (${sub.fileName})` : ''}`}
+                  data-testid={`sql-subtab-${idx + 1}`}
+                  title={preview}
+                  onClick={() => onSelectSubTab(sub.id)}
+                  className="h-full px-2.5 flex items-center gap-1 whitespace-nowrap"
+                >
+                  <span>{idx + 1}</span>
+                  {(sub.dirty || (!isActive && hasContent)) && (
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        sub.dirty
+                          ? 'bg-amber-500'
+                          : 'bg-blue-500/70 dark:bg-blue-400/70'
+                      }`}
+                    />
+                  )}
+                </button>
+                {onCloseSubTab && subTabs.length > 1 && (
+                  <button
+                    type="button"
+                    aria-label={`Fechar sub-aba SQL ${idx + 1}`}
+                    data-testid={`sql-subtab-close-${idx + 1}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onCloseSubTab(sub.id);
+                    }}
+                    className={`mr-1 p-0.5 rounded hover:bg-slate-300/70 dark:hover:bg-slate-700/80 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 ${
+                      isActive ? 'opacity-70 hover:opacity-100' : 'opacity-0 group-hover:opacity-100 focus:opacity-100'
+                    }`}
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          <button
+            type="button"
+            data-testid="sql-subtab-add-btn"
+            aria-label="Adicionar nova sub-aba SQL"
+            title="Nova sub-aba SQL neste editor"
+            onClick={onAddSubTab}
+            className="h-[22px] w-[22px] ml-0.5 rounded flex items-center justify-center text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Right-click Cell Context Menu */}
       {cellContextMenu && result && (() => {

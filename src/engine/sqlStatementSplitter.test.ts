@@ -78,4 +78,66 @@ SELECT 'a;b' FROM RDB$DATABASE;`;
     assert.ok(target.sql.startsWith('EXECUTE BLOCK'));
     assert.ok(target.sql.endsWith('END'));
   });
+
+  it('keeps EXECUTE BLOCK with DECLARE VARIABLE and INSERTs together without SET TERM (user regression)', () => {
+    const script = `execute block
+as
+declare variable NumeroEncaminhaReciboentrada integer;
+declare variable dataentrada date;
+begin
+  dataentrada = current_date;
+  NumeroEncaminhaReciboentrada = gen_id(NUMERORECIBOENCAMINHA,1);
+  INSERT INTO ENCAMINHARECIBOS (NUMEROENCAMINHARECIBO, DATACRIACAO)
+  VALUES (:NumeroEncaminhaReciboentrada, :dataentrada);
+  INSERT INTO ENCAMINHALANCAMENTOS (NUMEROENCAMINHARECIBO, NROLANCAMENTO)
+  VALUES (:NumeroEncaminhaReciboentrada, 1);
+end`;
+
+    const spans = splitSqlStatementsWithRanges(script);
+    assert.equal(spans.length, 1, 'EXECUTE BLOCK without SET TERM must stay 1 statement');
+    assert.match(spans[0].sql, /^execute block/i);
+    assert.match(spans[0].sql, /declare variable dataentrada date;/i);
+    assert.match(spans[0].sql, /INSERT INTO ENCAMINHALANCAMENTOS/i);
+    assert.match(spans[0].sql, /end$/i);
+  });
+
+  it('keeps EXECUTE BLOCK with Firebird 3+ local DECLARE FUNCTION intact and separates following SELECT', () => {
+    const script = `EXECUTE BLOCK AS
+DECLARE FUNCTION F_DOBRO(X INT) RETURNS INT AS
+BEGIN
+  RETURN X * 2;
+END
+DECLARE VARIABLE V_R INT;
+BEGIN
+  V_R = F_DOBRO(21);
+END;
+SELECT 1 FROM RDB$DATABASE;`;
+
+    const spans = splitSqlStatementsWithRanges(script);
+    assert.equal(spans.length, 2);
+    assert.match(spans[0].sql, /DECLARE VARIABLE V_R INT;/);
+    assert.match(spans[0].sql, /V_R = F_DOBRO\(21\);/);
+    assert.equal(spans[1].sql, 'SELECT 1 FROM RDB$DATABASE');
+  });
+
+  it('keeps CREATE OR ALTER PROCEDURE with DECLARE VARIABLE together without SET TERM and does not affect DROP/ALTER TABLE', () => {
+    const script = `CREATE OR ALTER PROCEDURE P_DEMO (A INT)
+RETURNS (B INT)
+AS
+DECLARE VARIABLE V_TMP INT;
+BEGIN
+  V_TMP = A + 1;
+  B = V_TMP;
+  SUSPEND;
+END;
+DROP PROCEDURE P_OLD;
+SELECT CAST(1 AS INT) FROM RDB$DATABASE;`;
+
+    const spans = splitSqlStatementsWithRanges(script);
+    assert.equal(spans.length, 3);
+    assert.match(spans[0].sql, /^CREATE OR ALTER PROCEDURE P_DEMO/);
+    assert.match(spans[0].sql, /DECLARE VARIABLE V_TMP INT;/);
+    assert.equal(spans[1].sql, 'DROP PROCEDURE P_OLD');
+    assert.equal(spans[2].sql, 'SELECT CAST(1 AS INT) FROM RDB$DATABASE');
+  });
 });

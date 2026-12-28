@@ -17,6 +17,38 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.20.0',
+    date: '2026-12-28',
+    headline:
+      'Opções clicáveis nas decisões da IA, controle de COMMIT/ROLLBACK no chat e rodapé, correção de EXECUTE BLOCK sem SET TERM e sub-abas numeradas (1 | 2 | 3) no Editor SQL estilo IBExpert',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Opções clicáveis para decisões e perguntas do Assistente IA',
+        description:
+          'Nova ferramenta interativa (ask_user_options) que exibe cards de escolha única ou múltipla diretamente no chat, com destaque para a opção recomendada e campo "Responder outra opção..." — ao clicar, sua escolha já é enviada para a IA continuar automaticamente.',
+      },
+      {
+        kind: 'feature',
+        title: 'COMMIT e ROLLBACK no Assistente IA e no rodapé principal',
+        description:
+          'Comandos DML/DDL aprovados no chat em modo de transação explícita agora mostram claramente "Aguardando COMMIT" com botões COMMIT/ROLLBACK direto no card, uma barra persistente acima do campo de mensagem sempre que houver pendências, checkbox opcional "Fazer COMMIT automático após executar" antes de aprovar e atalhos COMMIT/ROLLBACK também no rodapé da janela.',
+      },
+      {
+        kind: 'fix',
+        title: 'Correção de EXECUTE BLOCK com DECLARE VARIABLE sem SET TERM no Script Executive',
+        description:
+          'O divisor de instruções agora acompanha cabeçalhos PSQL (EXECUTE BLOCK, CREATE/RECREATE/ALTER PROCEDURE/TRIGGER/FUNCTION ... AS e rotinas locais DECLARE FUNCTION/PROCEDURE do Firebird 3+), impedindo que pontos e vírgulas dentro de DECLARE VARIABLE antes do BEGIN quebrem o bloco em múltiplos comandos.',
+      },
+      {
+        kind: 'feature',
+        title: 'Sub-abas numeradas (1 | 2 | 3 | +) no Editor SQL estilo IBExpert',
+        description:
+          'Cada aba de Editor SQL agora possui uma barra inferior compacta com sub-abas numeradas independentes (SQL, resultado e status de alteração preservados por sub-aba), criação rápida com "+", fechamento seguro (botão × ou clique do meio) e persistência automática na sessão do banco.',
+      },
+    ],
+  },
+  {
     version: '1.19.0',
     date: '2026-12-23',
     headline:

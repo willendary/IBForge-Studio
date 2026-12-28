@@ -222,6 +222,24 @@ COMMIT;`;
   assert.equal(statements[2], 'COMMIT');
 });
 
+test('splitFirebirdScript keeps EXECUTE BLOCK with local DECLARE FUNCTION together without SET TERM', () => {
+  const script = `EXECUTE BLOCK AS
+DECLARE FUNCTION F_DOBRO(X INT) RETURNS INT AS
+BEGIN
+  RETURN X * 2;
+END
+DECLARE VARIABLE V_R INT;
+BEGIN
+  V_R = F_DOBRO(21);
+END;
+SELECT 1 FROM RDB$DATABASE;`;
+  const statements = engine.splitFirebirdScript(script);
+  assert.equal(statements.length, 2);
+  assert.match(statements[0], /DECLARE VARIABLE V_R INT;/);
+  assert.match(statements[0], /V_R = F_DOBRO\(21\);/);
+  assert.equal(statements[1], 'SELECT 1 FROM RDB$DATABASE');
+});
+
 test('splitFirebirdScript handles glued SET TERM ^; / ;^ and multi-char terminators', () => {
   const glued = `set term ^;
 execute block as

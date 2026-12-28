@@ -13,6 +13,7 @@ import {
   Loader2,
   Play,
   Plus,
+  RotateCcw,
   Send,
   Settings,
   Shield,
@@ -29,6 +30,7 @@ import {
   AiChatUiMessage,
   AiConversation,
   AiInlineQueryResult,
+  AiQuestionPrompt,
   AiToolStep,
   cancelProposal,
   createEmptyConversation,
@@ -50,10 +52,14 @@ import {
 } from '../engine/aiSqlSafety';
 import { DesktopAiConfig } from '../engine/autoUpdater';
 import { getSqlTokenClass, tokenizeSqlByLine } from '../engine/sqlHighlighter';
+import { TransactionState } from '../engine/types';
 
 interface AiChatPanelProps {
   context: ActiveWorkspaceContext;
   executeSql: ExecuteDbSqlFn;
+  txState?: TransactionState;
+  onCommit?: (dbId: string) => void | Promise<void>;
+  onRollback?: (dbId: string) => void | Promise<void>;
   onApplySqlToEditor: (sql: string, target?: 'active' | 'new') => void;
   onRefreshMetadata: (dbId: string) => void;
   onOpenSettings: () => void;
@@ -382,21 +388,212 @@ function InlineQueryResultCard({
   );
 }
 
+function QuestionOptionsCard({
+  prompt,
+  onAnswer,
+  disabled,
+}: {
+  prompt: AiQuestionPrompt;
+  onAnswer: (prompt: AiQuestionPrompt, selectedIds: string[], otherText: string, formattedReply: string) => void;
+  disabled?: boolean;
+}) {
+  const [selectedIds, setSelectedIds] = useState<string[]>(() => prompt.selectedIds || []);
+  const [otherText, setOtherText] = useState<string>(() => prompt.otherText || '');
+  const [showOther, setShowOther] = useState(false);
+
+  const toggleOption = (id: string) => {
+    if (prompt.status !== 'PENDING' || disabled) return;
+    if (!prompt.allowMultiple) {
+      const opt = prompt.options.find((o) => o.id === id);
+      if (!opt) return;
+      onAnswer(prompt, [id], '', opt.label);
+      return;
+    }
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const handleSubmitMultiOrOther = () => {
+    if (prompt.status !== 'PENDING' || disabled) return;
+    const labels = prompt.options
+      .filter((o) => selectedIds.includes(o.id))
+      .map((o) => o.label);
+    const trimmedOther = otherText.trim();
+    const parts = [...labels];
+    if (trimmedOther) parts.push(trimmedOther);
+    if (parts.length === 0) return;
+    onAnswer(prompt, selectedIds, trimmedOther, parts.join('; '));
+  };
+
+  return (
+    <div
+      data-testid="ai-options-card"
+      data-status={prompt.status}
+      className="mt-2 rounded border border-blue-200 dark:border-blue-800 bg-blue-50/40 dark:bg-blue-950/25 overflow-hidden text-[11.5px]"
+    >
+      <div className="px-2.5 py-1.5 bg-blue-100/70 dark:bg-blue-950/60 border-b border-blue-200 dark:border-blue-800/80 flex items-center justify-between gap-2">
+        <span className="font-semibold text-blue-950 dark:text-blue-200">
+          Sua decisão
+        </span>
+        {prompt.allowMultiple && prompt.status === 'PENDING' && (
+          <span className="text-[10px] text-blue-700 dark:text-blue-300">
+            Múltipla escolha
+          </span>
+        )}
+      </div>
+
+      <div className="p-2.5 space-y-2">
+        <p className="font-medium text-slate-900 dark:text-slate-100 leading-snug">
+          {prompt.question}
+        </p>
+        {prompt.context && (
+          <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+            {prompt.context}
+          </p>
+        )}
+
+        {prompt.status === 'PENDING' ? (
+          <div className="space-y-1.5 pt-0.5">
+            {prompt.options.map((opt) => {
+              const checked = selectedIds.includes(opt.id);
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-testid="ai-option-btn"
+                  disabled={disabled}
+                  onClick={() => toggleOption(opt.id)}
+                  className={`w-full text-left px-2.5 py-2 rounded border transition-colors flex items-start justify-between gap-2 disabled:opacity-50 ${
+                    checked
+                      ? 'border-blue-600 bg-blue-100/80 dark:bg-blue-900/50 text-blue-950 dark:text-blue-100'
+                      : opt.recommended
+                        ? 'border-blue-400/90 dark:border-blue-600 bg-white dark:bg-slate-900 hover:bg-blue-50 dark:hover:bg-blue-950/50 text-slate-900 dark:text-slate-100'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-blue-400 hover:bg-blue-50/40 dark:hover:bg-blue-950/30 text-slate-800 dark:text-slate-200'
+                  }`}
+                >
+                  <div className="min-w-0 flex items-start gap-2">
+                    {prompt.allowMultiple && (
+                      <span
+                        className={`mt-0.5 w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 ${
+                          checked
+                            ? 'bg-blue-600 border-blue-600 text-white'
+                            : 'border-slate-400 dark:border-slate-600'
+                        }`}
+                      >
+                        {checked && <Check className="w-2.5 h-2.5" />}
+                      </span>
+                    )}
+                    <div className="min-w-0">
+                      <div className="font-medium leading-snug">{opt.label}</div>
+                      {opt.description && (
+                        <div className="text-[10.5px] text-slate-500 dark:text-slate-400 leading-snug mt-0.5">
+                          {opt.description}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  {opt.recommended && (
+                    <span className="text-[9.5px] font-semibold uppercase tracking-wide text-blue-700 dark:text-blue-300 shrink-0 mt-0.5">
+                      Recomendado
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+
+            {prompt.allowOther && (
+              <div className="pt-0.5">
+                {!showOther ? (
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => setShowOther(true)}
+                    className="text-[11px] text-blue-700 dark:text-blue-400 hover:underline font-medium"
+                  >
+                    + Responder outra opção...
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={otherText}
+                      onChange={(e) => setOtherText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && otherText.trim()) {
+                          e.preventDefault();
+                          handleSubmitMultiOrOther();
+                        }
+                      }}
+                      placeholder="Digite sua resposta..."
+                      className="flex-1 min-w-0 px-2 py-1 text-[11px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                    />
+                    <button
+                      type="button"
+                      disabled={disabled || !otherText.trim()}
+                      onClick={handleSubmitMultiOrOther}
+                      className="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-700 disabled:opacity-45 text-white text-[11px] font-medium shrink-0"
+                    >
+                      Enviar
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {prompt.allowMultiple && (
+              <div className="flex justify-end pt-1">
+                <button
+                  type="button"
+                  disabled={disabled || (selectedIds.length === 0 && !otherText.trim())}
+                  onClick={handleSubmitMultiOrOther}
+                  className="px-3 py-1 rounded bg-blue-600 hover:bg-blue-700 disabled:opacity-45 text-white text-[11px] font-semibold"
+                >
+                  Confirmar escolha
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="px-2 py-1.5 rounded bg-white/80 dark:bg-slate-900/70 border border-blue-200/80 dark:border-blue-800/60 text-slate-700 dark:text-slate-200 flex items-center gap-1.5 text-[11px]">
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span>
+              Respondido: <strong>{prompt.answeredText || 'Concluído'}</strong>
+            </span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function SqlProposalCard({
   proposal,
+  autoCommitEnabled,
   onApprove,
   onCancel,
+  onCommitTx,
+  onRollbackTx,
   onCopy,
   onApply,
 }: {
   proposal: PendingSqlProposal;
-  onApprove: (proposal: PendingSqlProposal, typedConfirmation?: string) => Promise<void>;
+  autoCommitEnabled?: boolean;
+  onApprove: (
+    proposal: PendingSqlProposal,
+    typedConfirmation?: string,
+    commitAfter?: boolean
+  ) => Promise<void>;
   onCancel: (proposal: PendingSqlProposal) => void;
+  onCommitTx?: (proposal: PendingSqlProposal) => Promise<void>;
+  onRollbackTx?: (proposal: PendingSqlProposal) => Promise<void>;
   onCopy: (text: string) => void;
   onApply: (sql: string) => void;
 }) {
   const [typedInput, setTypedInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [txBusy, setTxBusy] = useState<'commit' | 'rollback' | null>(null);
+  const [commitAfter, setCommitAfter] = useState(false);
 
   const isDestructive = proposal.classification.category === 'CATEGORY_3_DESTRUCTIVE';
   const isProd = proposal.environment === 'PRODUCAO';
@@ -412,9 +609,24 @@ function SqlProposalCard({
     if (!canApprove) return;
     setSubmitting(true);
     try {
-      await onApprove(proposal, isDestructive ? typedInput.trim() : undefined);
+      await onApprove(
+        proposal,
+        isDestructive ? typedInput.trim() : undefined,
+        commitAfter
+      );
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleTx = async (kind: 'commit' | 'rollback') => {
+    if (txBusy) return;
+    setTxBusy(kind);
+    try {
+      if (kind === 'commit' && onCommitTx) await onCommitTx(proposal);
+      if (kind === 'rollback' && onRollbackTx) await onRollbackTx(proposal);
+    } finally {
+      setTxBusy(null);
     }
   };
 
@@ -493,6 +705,19 @@ function SqlProposalCard({
               </label>
             )}
 
+            {!autoCommitEnabled && (
+              <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 select-none cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="ai-proposal-autocommit-checkbox"
+                  checked={commitAfter}
+                  onChange={(e) => setCommitAfter(e.target.checked)}
+                  className="rounded border-slate-300 dark:border-slate-600 text-blue-600 focus:ring-blue-500"
+                />
+                <span>Fazer COMMIT automático após executar</span>
+              </label>
+            )}
+
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
@@ -526,14 +751,75 @@ function SqlProposalCard({
         )}
 
         {proposal.status === 'EXECUTED' && (
-          <div className="px-2 py-1.5 rounded bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5 text-[11px]">
-            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-            <span>
-              {proposal.executionResult?.message || 'Executado com sucesso.'}
-              {typeof proposal.executionResult?.durationMs === 'number'
-                ? ` (${proposal.executionResult.durationMs}ms)`
-                : ''}
-            </span>
+          <div className="space-y-1.5">
+            <div className="px-2 py-1.5 rounded bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5 text-[11px]">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {proposal.executionResult?.message || 'Executado com sucesso.'}
+                {typeof proposal.executionResult?.durationMs === 'number'
+                  ? ` (${proposal.executionResult.durationMs}ms)`
+                  : ''}
+              </span>
+            </div>
+
+            {proposal.executionResult?.txStatus === 'PENDING_COMMIT' && (
+              <div
+                data-testid="ai-proposal-pending-tx"
+                className="px-2 py-1.5 rounded bg-amber-100/80 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-950 dark:text-amber-200 flex items-center justify-between gap-2 text-[11px]"
+              >
+                <span className="font-medium">
+                  Aguardando COMMIT
+                  {typeof proposal.executionResult?.txId === 'number'
+                    ? ` · Tx #${proposal.executionResult.txId}`
+                    : ''}
+                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  {onRollbackTx && (
+                    <button
+                      type="button"
+                      data-testid="ai-proposal-rollback-btn"
+                      disabled={txBusy !== null}
+                      onClick={() => void handleTx('rollback')}
+                      className="px-2 py-0.5 rounded border border-amber-400/80 dark:border-amber-700 bg-white dark:bg-slate-900 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/50 font-semibold text-[10.5px] flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-2.5 h-2.5" />
+                      <span>ROLLBACK</span>
+                    </button>
+                  )}
+                  {onCommitTx && (
+                    <button
+                      type="button"
+                      data-testid="ai-proposal-commit-btn"
+                      disabled={txBusy !== null}
+                      onClick={() => void handleTx('commit')}
+                      className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[10.5px] flex items-center gap-1 disabled:opacity-50"
+                    >
+                      {txBusy === 'commit' ? (
+                        <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                      ) : (
+                        <Check className="w-2.5 h-2.5" />
+                      )}
+                      <span>COMMIT</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {(proposal.executionResult?.txStatus === 'AUTO_COMMITTED' ||
+              proposal.executionResult?.txStatus === 'COMMITTED') && (
+              <div className="text-[10.5px] font-medium text-emerald-700 dark:text-emerald-400 px-1">
+                {proposal.executionResult.txStatus === 'AUTO_COMMITTED'
+                  ? 'Transação confirmada automaticamente (COMMIT).'
+                  : 'Transação confirmada (COMMIT).'}
+              </div>
+            )}
+
+            {proposal.executionResult?.txStatus === 'ROLLED_BACK' && (
+              <div className="text-[10.5px] font-medium text-slate-600 dark:text-slate-400 px-1">
+                Alteração desfeita (ROLLBACK).
+              </div>
+            )}
           </div>
         )}
 
@@ -560,6 +846,9 @@ function SqlProposalCard({
 export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   context,
   executeSql,
+  txState,
+  onCommit,
+  onRollback,
   onApplySqlToEditor,
   onRefreshMetadata,
   onOpenSettings,
@@ -878,11 +1167,113 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     [updateActiveConversation]
   );
 
+  const [txBarBusy, setTxBarBusy] = useState<'commit' | 'rollback' | null>(null);
+
+  const markPendingProposalsTxStatus = useCallback(
+    (dbId: string, nextStatus: 'COMMITTED' | 'ROLLED_BACK') => {
+      updateActiveConversation((conv) => ({
+        ...conv,
+        messages: conv.messages.map((m) =>
+          m.proposals?.some(
+            (p) =>
+              p.databaseId === dbId &&
+              p.status === 'EXECUTED' &&
+              p.executionResult?.txStatus === 'PENDING_COMMIT'
+          )
+            ? {
+                ...m,
+                proposals: m.proposals.map((p) =>
+                  p.databaseId === dbId &&
+                  p.status === 'EXECUTED' &&
+                  p.executionResult?.txStatus === 'PENDING_COMMIT'
+                    ? {
+                        ...p,
+                        executionResult: {
+                          ...p.executionResult,
+                          txStatus: nextStatus,
+                        },
+                      }
+                    : p
+                ),
+              }
+            : m
+        ),
+      }));
+    },
+    [updateActiveConversation]
+  );
+
+  const handleCommitDb = useCallback(
+    async (dbId: string) => {
+      if (!onCommit || !dbId) return;
+      setTxBarBusy('commit');
+      try {
+        await onCommit(dbId);
+        markPendingProposalsTxStatus(dbId, 'COMMITTED');
+      } finally {
+        setTxBarBusy(null);
+      }
+    },
+    [markPendingProposalsTxStatus, onCommit]
+  );
+
+  const handleRollbackDb = useCallback(
+    async (dbId: string) => {
+      if (!onRollback || !dbId) return;
+      setTxBarBusy('rollback');
+      try {
+        await onRollback(dbId);
+        markPendingProposalsTxStatus(dbId, 'ROLLED_BACK');
+      } finally {
+        setTxBarBusy(null);
+      }
+    },
+    [markPendingProposalsTxStatus, onRollback]
+  );
+
+  const handleAnswerQuestion = useCallback(
+    (
+      prompt: AiQuestionPrompt,
+      selectedIds: string[],
+      otherText: string,
+      formattedReply: string
+    ) => {
+      updateActiveConversation((conv) => ({
+        ...conv,
+        messages: conv.messages.map((m) =>
+          m.questions?.some((q) => q.id === prompt.id)
+            ? {
+                ...m,
+                questions: m.questions.map((q) =>
+                  q.id === prompt.id
+                    ? {
+                        ...q,
+                        status: 'ANSWERED',
+                        selectedIds,
+                        otherText,
+                        answeredText: formattedReply,
+                      }
+                    : q
+                ),
+              }
+            : m
+        ),
+      }));
+      void handleSendMessage(formattedReply);
+    },
+    [handleSendMessage, updateActiveConversation]
+  );
+
   const handleApproveProposal = useCallback(
-    async (proposal: PendingSqlProposal, typedConfirmation?: string) => {
+    async (
+      proposal: PendingSqlProposal,
+      typedConfirmation?: string,
+      commitAfter?: boolean
+    ) => {
       const updated = await executeApprovedProposal({
         proposal,
         typedConfirmation,
+        commitAfter,
         executeSql,
         onRefreshMetadata,
         onAuditRecorded: handleAuditRecorded,
@@ -1288,13 +1679,26 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                       />
                     ))}
 
+                    {/* Interactive decision options cards */}
+                    {msg.questions?.map((qp) => (
+                      <QuestionOptionsCard
+                        key={qp.id}
+                        prompt={qp}
+                        disabled={isSending}
+                        onAnswer={handleAnswerQuestion}
+                      />
+                    ))}
+
                     {/* Category 2 / 3 Confirmation Proposals */}
                     {msg.proposals?.map((prop) => (
                       <SqlProposalCard
                         key={prop.id}
                         proposal={prop}
+                        autoCommitEnabled={Boolean(txState?.autoCommit)}
                         onApprove={handleApproveProposal}
                         onCancel={handleCancelProposal}
+                        onCommitTx={onCommit ? (p) => handleCommitDb(p.databaseId) : undefined}
+                        onRollbackTx={onRollback ? (p) => handleRollbackDb(p.databaseId) : undefined}
                         onCopy={copyText}
                         onApply={(sql) => onApplySqlToEditor(sql, 'active')}
                       />
@@ -1351,6 +1755,45 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               </div>
             )}
           </div>
+
+          {/* Pending transaction bar (always accessible in chat whenever active DB has uncommitted ops) */}
+          {context.activeDb?.id && txState && txState.pendingOps > 0 && (onCommit || onRollback) && (
+            <div
+              data-testid="ai-pending-tx-bar"
+              className="px-2.5 py-1.5 border-t border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/60 flex items-center justify-between gap-2 text-[11px] shrink-0"
+            >
+              <div className="flex items-center gap-1.5 min-w-0 text-amber-950 dark:text-amber-200 font-medium">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                <span className="truncate">
+                  {txState.pendingOps} alteração(ões) pendente(s) · Tx #{txState.txId}
+                </span>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                {onRollback && (
+                  <button
+                    type="button"
+                    data-testid="ai-tx-bar-rollback-btn"
+                    disabled={txBarBusy !== null}
+                    onClick={() => void handleRollbackDb(context.activeDb!.id)}
+                    className="px-2 py-0.5 rounded border border-amber-400/80 dark:border-amber-700 bg-white dark:bg-slate-900 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/50 font-semibold text-[10.5px] disabled:opacity-50"
+                  >
+                    ROLLBACK
+                  </button>
+                )}
+                {onCommit && (
+                  <button
+                    type="button"
+                    data-testid="ai-tx-bar-commit-btn"
+                    disabled={txBarBusy !== null}
+                    onClick={() => void handleCommitDb(context.activeDb!.id)}
+                    className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[10.5px] disabled:opacity-50"
+                  >
+                    COMMIT
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Composer */}
           <div className="p-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 shrink-0 space-y-1.5">

@@ -321,12 +321,15 @@ function splitFirebirdScript(script) {
   let blockDepth = 0;
   let caseDepth = 0;
   let awaitingBlockBody = false;
+  let localRoutineHeader = false;
   let lastWord = '';
 
   const flush = () => {
     const sql = current.trim();
     if (sql) statements.push(sql);
     current = '';
+    lastWord = '';
+    localRoutineHeader = false;
   };
 
   while (index < script.length) {
@@ -413,12 +416,26 @@ function splitFirebirdScript(script) {
         } else if (word === 'BLOCK' && lastWord === 'EXECUTE') {
           awaitingBlockBody = true;
           lastWord = '';
+        } else if (
+          awaitingBlockBody &&
+          blockDepth === 0 &&
+          lastWord === 'DECLARE' &&
+          (word === 'FUNCTION' || word === 'PROCEDURE')
+        ) {
+          localRoutineHeader = true;
+          lastWord = word;
         } else {
-          lastWord = '';
+          lastWord = word;
         }
         if (word === 'BEGIN') {
           blockDepth += 1;
-          awaitingBlockBody = false;
+          if (awaitingBlockBody) {
+            if (localRoutineHeader) {
+              localRoutineHeader = false;
+            } else {
+              awaitingBlockBody = false;
+            }
+          }
         } else if (word === 'CASE') {
           caseDepth += 1;
         } else if (word === 'END') {

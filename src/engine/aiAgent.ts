@@ -38,6 +38,8 @@ export interface AiInlineQueryResult {
 
 export type ProposalStatus = 'PENDING' | 'EXECUTING' | 'EXECUTED' | 'CANCELLED' | 'FAILED' | 'BLOCKED';
 
+export type ProposalTxStatus = 'PENDING_COMMIT' | 'AUTO_COMMITTED' | 'COMMITTED' | 'ROLLED_BACK';
+
 export interface PendingSqlProposal {
   id: string;
   sql: string;
@@ -56,7 +58,29 @@ export interface PendingSqlProposal {
     durationMs?: number;
     columns?: string[];
     rows?: Record<string, unknown>[];
+    txStatus?: ProposalTxStatus;
+    txId?: number;
   };
+}
+
+export interface AiUserOption {
+  id: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface AiQuestionPrompt {
+  id: string;
+  question: string;
+  context?: string;
+  options: AiUserOption[];
+  allowMultiple: boolean;
+  allowOther: boolean;
+  status: 'PENDING' | 'ANSWERED' | 'DISMISSED';
+  selectedIds?: string[];
+  otherText?: string;
+  answeredText?: string;
 }
 
 export interface AiChatUiMessage {
@@ -70,6 +94,7 @@ export interface AiChatUiMessage {
   steps?: AiToolStep[];
   queryResults?: AiInlineQueryResult[];
   proposals?: PendingSqlProposal[];
+  questions?: AiQuestionPrompt[];
 }
 
 export interface AiConversation {
@@ -127,8 +152,8 @@ export function createEmptyConversation(databaseAlias?: string): AiConversation 
 export type ExecuteDbSqlFn = (
   dbId: string,
   sql: string,
-  options?: { prepareOnly?: boolean; readOnly?: boolean }
-) => Promise<QueryResult>;
+  options?: { prepareOnly?: boolean; readOnly?: boolean; commitAfter?: boolean }
+) => Promise<QueryResult & { txPending?: boolean; txId?: number; txCommitted?: boolean }>;
 
 export interface RunAiAgentTurnParams {
   history: AiChatUiMessage[];
@@ -158,6 +183,7 @@ export async function runAiAgentTurn(params: RunAiAgentTurnParams): Promise<AiCh
   const steps: AiToolStep[] = [];
   const queryResults: AiInlineQueryResult[] = [];
   const proposals: PendingSqlProposal[] = [];
+  const questions: AiQuestionPrompt[] = [];
 
   const pushStep = (step: AiToolStep) => {
     steps.push(step);
@@ -205,6 +231,7 @@ export async function runAiAgentTurn(params: RunAiAgentTurnParams): Promise<AiCh
         steps,
         queryResults,
         proposals,
+        questions,
       };
     }
 
@@ -233,6 +260,7 @@ export async function runAiAgentTurn(params: RunAiAgentTurnParams): Promise<AiCh
         steps,
         queryResults,
         proposals,
+        questions,
       };
     }
 
@@ -516,6 +544,64 @@ export async function runAiAgentTurn(params: RunAiAgentTurnParams): Promise<AiCh
         continue;
       }
 
+      // 4. Interactive decision / options prompt tool
+      if (toolName === 'ask_user_options') {
+        const questionText = String(parsedArgs.question || '').trim();
+        const rawOptions = Array.isArray(parsedArgs.options) ? parsedArgs.options : [];
+        const normalizedOptions: AiUserOption[] = rawOptions
+          .map((opt, idx): AiUserOption | null => {
+            if (typeof opt === 'string' && opt.trim()) {
+              return { id: `opt_${idx + 1}`, label: opt.trim() };
+            }
+            if (opt && typeof opt === 'object') {
+              const o = opt as Record<string, unknown>;
+              const label = String(o.label || '').trim();
+              if (!label) return null;
+              return {
+                id: String(o.id || `opt_${idx + 1}`).trim(),
+                label,
+                description: o.description ? String(o.description).trim() : undefined,
+                recommended: Boolean(o.recommended),
+              };
+            }
+            return null;
+          })
+          .filter((item): item is AiUserOption => item !== null)
+          .slice(0, 8);
+
+        if (questionText && normalizedOptions.length > 0) {
+          const promptCard: AiQuestionPrompt = {
+            id: genId('qopt'),
+            question: questionText,
+            context: parsedArgs.context ? String(parsedArgs.context).trim() : undefined,
+            options: normalizedOptions,
+            allowMultiple: Boolean(parsedArgs.allow_multiple),
+            allowOther: parsedArgs.allow_other !== false,
+            status: 'PENDING',
+          };
+          questions.push(promptCard);
+          pushStep({
+            id: genId('step'),
+            toolName,
+            label: `Aguardando decisão do usuário (${normalizedOptions.length} opções)`,
+            status: 'blocked',
+          });
+          wireMessages.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            name: toolName,
+            content: JSON.stringify({
+              ok: true,
+              displayedToUser: true,
+              awaitingUserChoice: true,
+              message:
+                'As opções clicáveis já foram exibidas ao usuário no chat. NÃO repita a lista de opções em texto — apenas aguarde a escolha do usuário.',
+            }),
+          });
+          continue;
+        }
+      }
+
       // Unknown tool fallback
       wireMessages.push({
         role: 'tool',
@@ -529,6 +615,8 @@ export async function runAiAgentTurn(params: RunAiAgentTurnParams): Promise<AiCh
   if (!finalContent && proposals.length > 0) {
     finalContent =
       'Preparei a operação SQL abaixo para sua revisão. Revise o comando e os impactos e confirme caso deseje executar.';
+  } else if (!finalContent && questions.length > 0) {
+    finalContent = 'Escolha uma das opções abaixo para continuarmos.';
   }
 
   return {
@@ -540,12 +628,14 @@ export async function runAiAgentTurn(params: RunAiAgentTurnParams): Promise<AiCh
     steps,
     queryResults,
     proposals,
+    questions,
   };
 }
 
 export interface ExecuteApprovedProposalParams {
   proposal: PendingSqlProposal;
   typedConfirmation?: string;
+  commitAfter?: boolean;
   executeSql: ExecuteDbSqlFn;
   onRefreshMetadata?: (dbId: string) => void;
   onAuditRecorded?: (entry: AiAuditEntry) => void;
@@ -554,7 +644,7 @@ export interface ExecuteApprovedProposalParams {
 export async function executeApprovedProposal(
   params: ExecuteApprovedProposalParams
 ): Promise<PendingSqlProposal> {
-  const { proposal, typedConfirmation, executeSql, onRefreshMetadata, onAuditRecorded } = params;
+  const { proposal, typedConfirmation, commitAfter, executeSql, onRefreshMetadata, onAuditRecorded } = params;
 
   const recordAudit = (status: AiAuditEntry['status'], extra?: Partial<AiAuditEntry>) => {
     const entry: AiAuditEntry = {
@@ -606,7 +696,10 @@ export async function executeApprovedProposal(
   }
 
   try {
-    const result = await executeSql(proposal.databaseId, proposal.sql, { readOnly: false });
+    const result = await executeSql(proposal.databaseId, proposal.sql, {
+      readOnly: false,
+      commitAfter: Boolean(commitAfter),
+    });
     if (!result.success) {
       recordAudit('FAILED', { durationMs: result.durationMs, error: result.error });
       return {
@@ -620,10 +713,20 @@ export async function executeApprovedProposal(
       };
     }
 
+    const txStatus: ProposalTxStatus | undefined = result.txPending
+      ? 'PENDING_COMMIT'
+      : result.txCommitted || commitAfter
+        ? 'AUTO_COMMITTED'
+        : undefined;
+
     recordAudit('APPROVED_EXECUTED', {
       rowCount: result.rows.length || result.rowsAffected,
       durationMs: result.durationMs,
-      summary: result.message || 'Executado com sucesso.',
+      summary:
+        result.message ||
+        (txStatus === 'PENDING_COMMIT'
+          ? 'Executado na transação ativa (aguardando COMMIT).'
+          : 'Executado com sucesso.'),
     });
 
     // Automatically refresh DB metadata after DDL changes so Explorer & AI stay synchronized
@@ -641,6 +744,8 @@ export async function executeApprovedProposal(
         durationMs: result.durationMs,
         columns: result.columns.map((c) => c.name),
         rows: result.rows as Record<string, unknown>[],
+        txStatus,
+        txId: result.txId,
       },
     };
   } catch (err) {

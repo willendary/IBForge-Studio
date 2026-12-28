@@ -1,6 +1,7 @@
 import { FirebirdDatabase, QueryResult } from './types';
 import type { ObjectCategory } from '../components/DatabaseExplorer';
 import { SqlFileEncoding } from './sqlFileEncoding';
+import { PersistedSqlSubTab, sanitizePersistedSubTabs } from './sqlSubTabs';
 
 export type WorkspaceTabKind =
   | 'SQL'
@@ -28,6 +29,8 @@ export type PersistedWorkspaceTab =
       filePath?: string;
       fileName?: string;
       encoding?: SqlFileEncoding;
+      subTabs?: PersistedSqlSubTab[];
+      activeSubTabId?: string;
     }
   | { id: string; kind: 'TABLE'; title: string; dbId: string; tableName: string; pinned?: boolean }
   | {
@@ -107,8 +110,13 @@ export function sanitizePersistedTab(raw: unknown): PersistedWorkspaceTab | null
   const dbId = typeof t.dbId === 'string' ? t.dbId : '';
 
   switch (t.kind) {
-    case 'SQL':
+    case 'SQL': {
       if (typeof t.sql !== 'string') return null;
+      const subTabs = sanitizePersistedSubTabs(t.subTabs);
+      const activeSubTabId =
+        subTabs && typeof t.activeSubTabId === 'string' && subTabs.some((s) => s.id === t.activeSubTabId)
+          ? t.activeSubTabId
+          : subTabs?.[0]?.id;
       return {
         id,
         kind: 'SQL',
@@ -119,7 +127,9 @@ export function sanitizePersistedTab(raw: unknown): PersistedWorkspaceTab | null
         filePath: typeof t.filePath === 'string' ? t.filePath : undefined,
         fileName: typeof t.fileName === 'string' ? t.fileName : undefined,
         encoding: t.encoding === 'WIN1252' ? 'WIN1252' : 'UTF-8',
+        ...(subTabs ? { subTabs, activeSubTabId } : {}),
       };
+    }
     case 'TABLE':
       if (!dbId || typeof t.tableName !== 'string' || !t.tableName.trim()) return null;
       return { id, kind: 'TABLE', title, dbId, tableName: t.tableName, pinned };
@@ -213,6 +223,8 @@ export function serializeRuntimeTab(tab: {
   filePath?: string;
   fileName?: string;
   encoding?: SqlFileEncoding;
+  subTabs?: PersistedSqlSubTab[];
+  activeSubTabId?: string;
   tableName?: string;
   category?: ObjectCategory;
   objectName?: string;

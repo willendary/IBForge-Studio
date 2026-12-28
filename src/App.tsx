@@ -201,6 +201,13 @@ import {
   updateSessionStoreFromWorkspace,
   WorkspaceSessionStore,
 } from './engine/workspaceSession';
+import {
+  addSqlSubTab,
+  closeSqlSubTab,
+  ensureSqlSubTabs,
+  patchSqlSubTab,
+  SqlSubTab,
+} from './engine/sqlSubTabs';
 
 type WorkspaceTab =
   | {
@@ -218,6 +225,8 @@ type WorkspaceTab =
       savedSql?: string;
       rawBase64?: string;
       dirty?: boolean;
+      subTabs?: SqlSubTab[];
+      activeSubTabId?: string;
     }
   | { id: string; kind: 'TABLE'; title: string; dbId: string; tableName: string; pinned?: boolean }
   | {
@@ -259,21 +268,39 @@ const STORAGE_KEY = 'ibforge_studio_workspace_v1';
 
 function hydratePersistedTab(t: PersistedWorkspaceTab): WorkspaceTab {
   switch (t.kind) {
-    case 'SQL':
-      return {
-        id: t.id,
-        kind: 'SQL',
-        title: t.title,
-        dbId: t.dbId,
-        sql: t.sql,
-        result: null,
-        pinned: Boolean(t.pinned),
+    case 'SQL': {
+      const hydratedSubs: SqlSubTab[] | undefined = t.subTabs?.length
+        ? t.subTabs.map((s) => ({
+            ...s,
+            result: null,
+            savedSql: s.filePath || s.fileName ? s.sql : undefined,
+            dirty: false,
+          }))
+        : undefined;
+      const ensured = ensureSqlSubTabs(t.sql, hydratedSubs, t.activeSubTabId, {
         filePath: t.filePath,
         fileName: t.fileName,
         encoding: t.encoding === 'WIN1252' ? 'WIN1252' : 'UTF-8',
         savedSql: t.filePath || t.fileName ? t.sql : undefined,
         dirty: false,
+      });
+      return {
+        id: t.id,
+        kind: 'SQL',
+        title: t.title,
+        dbId: t.dbId,
+        sql: ensured.active.sql,
+        result: null,
+        pinned: Boolean(t.pinned),
+        filePath: ensured.active.filePath,
+        fileName: ensured.active.fileName,
+        encoding: ensured.active.encoding === 'WIN1252' ? 'WIN1252' : 'UTF-8',
+        savedSql: ensured.active.savedSql,
+        dirty: false,
+        subTabs: ensured.subTabs,
+        activeSubTabId: ensured.activeSubTabId,
       };
+    }
     case 'TABLE':
       return { id: t.id, kind: 'TABLE', title: t.title, dbId: t.dbId, tableName: t.tableName, pinned: Boolean(t.pinned) };
     case 'OBJECT':
@@ -2299,9 +2326,30 @@ export default function App() {
       }
 
       setTabs((prev) =>
-        prev.map((t) =>
-          t.id === tabId && t.kind === 'SQL' ? { ...t, executedSql: sql, result: res } : t
-        )
+        prev.map((t) => {
+          if (t.id !== tabId || t.kind !== 'SQL') return t;
+          const ensured = ensureSqlSubTabs(t.sql, t.subTabs, t.activeSubTabId, {
+            executedSql: t.executedSql,
+            result: t.result,
+            filePath: t.filePath,
+            fileName: t.fileName,
+            encoding: t.encoding,
+            savedSql: t.savedSql,
+            rawBase64: t.rawBase64,
+            dirty: t.dirty,
+          });
+          const nextSubs = patchSqlSubTab(ensured.subTabs, ensured.activeSubTabId, {
+            executedSql: sql,
+            result: res,
+          });
+          return {
+            ...t,
+            executedSql: sql,
+            result: res,
+            subTabs: nextSubs,
+            activeSubTabId: ensured.activeSubTabId,
+          };
+        })
       );
 
       if (!prepareOnly) {
@@ -2508,7 +2556,11 @@ export default function App() {
   );
 
   const executeAiSql = useCallback(
-    async (dbId: string, sql: string, options?: { prepareOnly?: boolean; readOnly?: boolean }) => {
+    async (
+      dbId: string,
+      sql: string,
+      options?: { prepareOnly?: boolean; readOnly?: boolean; commitAfter?: boolean }
+    ) => {
       const db = databases.find((item) => item.id === dbId);
       if (!db?.connected) {
         return emptyQueryResult(
@@ -2521,18 +2573,42 @@ export default function App() {
       });
       if (!result.success) {
         markSessionDegraded(dbId, result.error, result.iscErrorCode, result.sqlState, sql);
-      } else {
-        if (result.statementType === 'DDL') await refreshMetadata(dbId);
-        if (!tx.autoCommit && result.statementType !== 'SELECT' && !options?.prepareOnly) {
-          setTxMap((prev) => {
-            const current = prev[dbId] || tx;
-            return { ...prev, [dbId]: { ...current, pendingOps: current.pendingOps + 1 } };
-          });
-        }
+        return result;
       }
-      return result;
+
+      if (result.statementType === 'DDL') await refreshMetadata(dbId);
+
+      const isWrite = result.statementType !== 'SELECT' && !options?.prepareOnly;
+      if (isWrite && !tx.autoCommit && !options?.commitAfter) {
+        setTxMap((prev) => {
+          const current = prev[dbId] || tx;
+          return { ...prev, [dbId]: { ...current, pendingOps: current.pendingOps + 1 } };
+        });
+        return { ...result, txPending: true, txId: tx.txId, txCommitted: false };
+      }
+
+      if (isWrite && options?.commitAfter && !tx.autoCommit) {
+        // Explicit commitAfter requested on proposal card while connection is in explicit tx mode
+        await desktopCommit(dbId);
+        setTxMap((prev) => {
+          const current = prev[dbId] || tx;
+          return {
+            ...prev,
+            [dbId]: {
+              ...current,
+              txId: current.txId + 1,
+              pendingOps: 0,
+              snapshot: undefined,
+            },
+          };
+        });
+        pushTrace(db.alias, tx.txId, 'TRANSACTION_COMMIT', 'COMMIT WORK (Assistente IA — confirmação automática)');
+        return { ...result, txPending: false, txId: tx.txId, txCommitted: true };
+      }
+
+      return { ...result, txPending: false, txId: tx.txId, txCommitted: isWrite && tx.autoCommit };
     },
-    [databases, getTxState, markSessionDegraded, refreshMetadata]
+    [databases, getTxState, markSessionDegraded, pushTrace, refreshMetadata]
   );
 
   const runScriptStatement = useCallback(
@@ -3957,13 +4033,143 @@ export default function App() {
                       setTabs((prev) =>
                         prev.map((t) => {
                           if (t.id !== activeTab.id || t.kind !== 'SQL') return t;
-                          const hasFile = Boolean(t.filePath || t.fileName);
-                          const isDirty = hasFile ? nextSql !== (t.savedSql ?? '') : t.dirty;
-                          return { ...t, sql: nextSql, dirty: isDirty };
+                          const ensured = ensureSqlSubTabs(t.sql, t.subTabs, t.activeSubTabId, {
+                            executedSql: t.executedSql,
+                            result: t.result,
+                            filePath: t.filePath,
+                            fileName: t.fileName,
+                            encoding: t.encoding,
+                            savedSql: t.savedSql,
+                            rawBase64: t.rawBase64,
+                            dirty: t.dirty,
+                          });
+                          const hasFile = Boolean(ensured.active.filePath || ensured.active.fileName);
+                          const isDirty = hasFile
+                            ? nextSql !== (ensured.active.savedSql ?? '')
+                            : ensured.active.dirty;
+                          const nextSubs = patchSqlSubTab(ensured.subTabs, ensured.activeSubTabId, {
+                            sql: nextSql,
+                            dirty: isDirty,
+                          });
+                          return {
+                            ...t,
+                            sql: nextSql,
+                            dirty: isDirty,
+                            subTabs: nextSubs,
+                            activeSubTabId: ensured.activeSubTabId,
+                          };
                         })
                       )
                     }
                     result={activeTab.result}
+                    subTabs={ensureSqlSubTabs(activeTab.sql, activeTab.subTabs, activeTab.activeSubTabId, {
+                      executedSql: activeTab.executedSql,
+                      result: activeTab.result,
+                      filePath: activeTab.filePath,
+                      fileName: activeTab.fileName,
+                      encoding: activeTab.encoding,
+                      savedSql: activeTab.savedSql,
+                      rawBase64: activeTab.rawBase64,
+                      dirty: activeTab.dirty,
+                    }).subTabs}
+                    activeSubTabId={ensureSqlSubTabs(activeTab.sql, activeTab.subTabs, activeTab.activeSubTabId).activeSubTabId}
+                    onSelectSubTab={(subId) =>
+                      setTabs((prev) =>
+                        prev.map((t) => {
+                          if (t.id !== activeTab.id || t.kind !== 'SQL') return t;
+                          const ensured = ensureSqlSubTabs(t.sql, t.subTabs, t.activeSubTabId, {
+                            executedSql: t.executedSql,
+                            result: t.result,
+                            filePath: t.filePath,
+                            fileName: t.fileName,
+                            encoding: t.encoding,
+                            savedSql: t.savedSql,
+                            rawBase64: t.rawBase64,
+                            dirty: t.dirty,
+                          });
+                          const target = ensured.subTabs.find((s) => s.id === subId);
+                          if (!target) return t;
+                          return {
+                            ...t,
+                            sql: target.sql,
+                            executedSql: target.executedSql,
+                            result: target.result ?? null,
+                            filePath: target.filePath,
+                            fileName: target.fileName,
+                            encoding: target.encoding,
+                            savedSql: target.savedSql,
+                            rawBase64: target.rawBase64,
+                            dirty: target.dirty,
+                            subTabs: ensured.subTabs,
+                            activeSubTabId: target.id,
+                          };
+                        })
+                      )
+                    }
+                    onAddSubTab={() =>
+                      setTabs((prev) =>
+                        prev.map((t) => {
+                          if (t.id !== activeTab.id || t.kind !== 'SQL') return t;
+                          const ensured = ensureSqlSubTabs(t.sql, t.subTabs, t.activeSubTabId, {
+                            executedSql: t.executedSql,
+                            result: t.result,
+                            filePath: t.filePath,
+                            fileName: t.fileName,
+                            encoding: t.encoding,
+                            savedSql: t.savedSql,
+                            rawBase64: t.rawBase64,
+                            dirty: t.dirty,
+                          });
+                          const added = addSqlSubTab(ensured.subTabs, '');
+                          return {
+                            ...t,
+                            sql: added.created.sql,
+                            executedSql: undefined,
+                            result: null,
+                            filePath: undefined,
+                            fileName: undefined,
+                            savedSql: undefined,
+                            rawBase64: undefined,
+                            dirty: false,
+                            subTabs: added.subTabs,
+                            activeSubTabId: added.activeSubTabId,
+                          };
+                        })
+                      )
+                    }
+                    onCloseSubTab={(subId) =>
+                      setTabs((prev) =>
+                        prev.map((t) => {
+                          if (t.id !== activeTab.id || t.kind !== 'SQL') return t;
+                          const ensured = ensureSqlSubTabs(t.sql, t.subTabs, t.activeSubTabId, {
+                            executedSql: t.executedSql,
+                            result: t.result,
+                            filePath: t.filePath,
+                            fileName: t.fileName,
+                            encoding: t.encoding,
+                            savedSql: t.savedSql,
+                            rawBase64: t.rawBase64,
+                            dirty: t.dirty,
+                          });
+                          const closed = closeSqlSubTab(ensured.subTabs, ensured.activeSubTabId, subId);
+                          const nextActive = closed.subTabs.find((s) => s.id === closed.activeSubTabId) || closed.subTabs[0];
+                          return {
+                            ...t,
+                            sql: nextActive.sql,
+                            executedSql: nextActive.executedSql,
+                            result: nextActive.result ?? null,
+                            filePath: nextActive.filePath,
+                            fileName: nextActive.fileName,
+                            encoding: nextActive.encoding,
+                            savedSql: nextActive.savedSql,
+                            rawBase64: nextActive.rawBase64,
+                            dirty: nextActive.dirty,
+                            subTabs: closed.subTabs,
+                            activeSubTabId: closed.activeSubTabId,
+                          };
+                        })
+                      )
+                    }
                     txState={tabTx}
                     history={sqlHistory}
                     isExecuting={Boolean(executingTabs[activeTab.id])}
@@ -4368,13 +4574,29 @@ export default function App() {
               <AiChatPanel
                 context={aiWorkspaceContext}
                 executeSql={executeAiSql}
+                txState={activeTx}
+                onCommit={(dbId) => handleCommit(dbId, false)}
+                onRollback={(dbId) => handleRollback(dbId, false)}
                 onApplySqlToEditor={(sql, target) => {
                   if (target === 'active' && activeTab?.kind === 'SQL') {
                     setTabs((prev) =>
                       prev.map((t) => {
                         if (t.id !== activeTab.id || t.kind !== 'SQL') return t;
                         const nextSql = t.sql.trim() ? `${t.sql.trimEnd()}\n\n${sql}` : sql;
-                        return { ...t, sql: nextSql, dirty: true };
+                        const ensured = ensureSqlSubTabs(t.sql, t.subTabs, t.activeSubTabId, {
+                          executedSql: t.executedSql,
+                          result: t.result,
+                        });
+                        return {
+                          ...t,
+                          sql: nextSql,
+                          dirty: true,
+                          subTabs: patchSqlSubTab(ensured.subTabs, ensured.activeSubTabId, {
+                            sql: nextSql,
+                            dirty: true,
+                          }),
+                          activeSubTabId: ensured.activeSubTabId,
+                        };
                       })
                     );
                   } else {
@@ -4404,11 +4626,29 @@ export default function App() {
             <span>Dialect {activeDb.dialect} · {activeDb.charset} · ODS {activeDb.odsVersion}</span>
             <span className="hidden md:inline">Usuário: {activeDb.username}</span>
           </div>
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             {activeTx.pendingOps > 0 ? (
-              <span className="text-amber-700 dark:text-amber-400 font-medium">
-                {activeTx.pendingOps} alteração(ões) pendente(s) na transação #{activeTx.txId}
-              </span>
+              <div className="flex items-center gap-2" data-testid="footer-pending-tx">
+                <span className="text-amber-700 dark:text-amber-400 font-medium">
+                  {activeTx.pendingOps} alteração(ões) pendente(s) na transação #{activeTx.txId}
+                </span>
+                <button
+                  type="button"
+                  data-testid="footer-rollback-btn"
+                  onClick={() => void handleRollback(activeDb.id, false)}
+                  className="px-1.5 py-0.5 rounded border border-red-300 dark:border-red-800 bg-white dark:bg-slate-950 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/60 font-semibold text-[10px] leading-none transition-colors"
+                >
+                  ROLLBACK
+                </button>
+                <button
+                  type="button"
+                  data-testid="footer-commit-btn"
+                  onClick={() => void handleCommit(activeDb.id, false)}
+                  className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[10px] leading-none transition-colors"
+                >
+                  COMMIT
+                </button>
+              </div>
             ) : (
               <span className="font-mono">Tx #{activeTx.txId} · {activeTx.autoCommit ? 'Auto-Commit' : 'Transação Explícita'}</span>
             )}

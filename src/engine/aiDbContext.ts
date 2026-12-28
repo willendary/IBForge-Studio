@@ -200,6 +200,50 @@ export const AI_AGENT_TOOLS: AiToolSchema[] = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'ask_user_options',
+      description:
+        'Apresenta opções clicáveis para o usuário responder uma pergunta ou tomar uma decisão dentro do chat (escolha única ou múltipla, mais campo opcional "Outro..."). Use SEMPRE que precisar de confirmação de escolha, escopo, abordagem ou próximo passo em vez de apenas listar opções em texto.',
+      parameters: {
+        type: 'object',
+        properties: {
+          question: {
+            type: 'string',
+            description: 'Pergunta curta e objetiva em Português.',
+          },
+          context: {
+            type: 'string',
+            description: 'Contexto opcional curto para ajudar o usuário a decidir.',
+          },
+          options: {
+            type: 'array',
+            description: 'Lista de 2 a 6 opções clicáveis.',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string', description: 'Identificador curto único.' },
+                label: { type: 'string', description: 'Rótulo curto exibido no botão.' },
+                description: { type: 'string', description: 'Descrição breve opcional.' },
+                recommended: { type: 'boolean', description: 'True se for a opção recomendada.' },
+              },
+              required: ['label'],
+            },
+          },
+          allow_multiple: {
+            type: 'boolean',
+            description: 'True se o usuário puder marcar mais de uma opção.',
+          },
+          allow_other: {
+            type: 'boolean',
+            description: 'True (padrão) para mostrar campo de resposta livre "Outro...".',
+          },
+        },
+        required: ['question', 'options'],
+      },
+    },
+  },
 ];
 
 export function buildCompactSystemPrompt(ctx: ActiveWorkspaceContext): string {
@@ -250,6 +294,7 @@ export function buildCompactSystemPrompt(ctx: ActiveWorkspaceContext): string {
     '4. Para QUALQUER comando que altere dados ou estrutura (INSERT, UPDATE, DELETE, CREATE, ALTER, RECREATE, DROP, EXECUTE PROCEDURE, scripts), SEMPRE use `propose_sql_operation`. Ele abrirá um card de confirmação explícita para o usuário aprovar.',
     '5. NUNCA afirme que uma operação foi executada com sucesso antes de receber o retorno real de sucesso da ferramenta.',
     '6. Em bancos de PRODUCAO, redobre o cuidado e alerte explicitamente sobre riscos de lock, performance e impacto em dados.',
+    '7. Sempre que precisar que o usuário responda uma pergunta ou escolha entre caminhos/opções, chame `ask_user_options` para renderizar botões clicáveis no chat em vez de listar opções apenas em texto.',
     '',
     'CONTEXTO ATUAL DO AMBIENTE:',
     activeDbBlock,

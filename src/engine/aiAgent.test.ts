@@ -533,4 +533,123 @@ describe('AI Database Agent & 3-Tier Execution Safeguards', () => {
     assert.equal(executed.status, 'EXECUTED');
     assert.equal(sqlExecutedCount, 1);
   });
+
+  it('renders interactive ask_user_options card without duplicating options in text', async () => {
+    const db = createSampleDb();
+    const aiClient = createMockAiClient([
+      {
+        ok: true,
+        message: {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            {
+              id: 'tc_opt',
+              type: 'function',
+              function: {
+                name: 'ask_user_options',
+                arguments: JSON.stringify({
+                  question: 'Como deseja proceder com a tabela CTRLDB?',
+                  context: 'Ambiente: DESENVOLVIMENTO',
+                  allow_multiple: false,
+                  options: [
+                    { id: 'backup', label: 'Consultar backup antes', recommended: true },
+                    { id: 'direct', label: 'Alterar apenas o marcador' },
+                  ],
+                }),
+              },
+            },
+          ],
+        },
+      },
+      {
+        ok: true,
+        message: { role: 'assistant', content: 'Aguardando sua escolha acima.' },
+      },
+    ]);
+
+    const msg = await runAiAgentTurn({
+      history: [],
+      userPrompt: 'Reverta a versão no CTRLDB',
+      context: { databases: [db], activeDb: db },
+      aiClient,
+      config: createBaseConfig(),
+      executeSql: async () => makeQueryResult({}),
+    });
+
+    assert.equal(msg.questions?.length, 1);
+    assert.equal(msg.questions![0].status, 'PENDING');
+    assert.equal(msg.questions![0].allowMultiple, false);
+    assert.equal(msg.questions![0].options.length, 2);
+    assert.equal(msg.questions![0].options[0].recommended, true);
+    assert.equal(msg.questions![0].allowOther, true);
+  });
+
+  it('tracks PENDING_COMMIT vs AUTO_COMMITTED on executed proposals', async () => {
+    const db = createSampleDb();
+    const baseProposal = await (async () => {
+      const aiClient = createMockAiClient([
+        {
+          ok: true,
+          message: {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              {
+                id: 'tc_upd',
+                type: 'function',
+                function: {
+                  name: 'propose_sql_operation',
+                  arguments: JSON.stringify({
+                    sql: "UPDATE CTRLDB SET VALOR = '1.0' WHERE SECAO = 'S' AND IDENTIFICADOR = 'V'",
+                    explanation: 'Atualiza marcador de versão.',
+                  }),
+                },
+              },
+            ],
+          },
+        },
+        { ok: true, message: { role: 'assistant', content: 'Revise e confirme.' } },
+      ]);
+      const msg = await runAiAgentTurn({
+        history: [],
+        userPrompt: 'Atualize CTRLDB',
+        context: { databases: [db], activeDb: db },
+        aiClient,
+        config: createBaseConfig(),
+        executeSql: async () => makeQueryResult({}),
+      });
+      return msg.proposals![0];
+    })();
+
+    const pendingRes = await executeApprovedProposal({
+      proposal: baseProposal,
+      commitAfter: false,
+      executeSql: async () => ({
+        ...makeQueryResult({ statementType: 'UPDATE', rowsAffected: 1, durationMs: 4 }),
+        txPending: true,
+        txId: 7,
+        txCommitted: false,
+      }),
+    });
+    assert.equal(pendingRes.status, 'EXECUTED');
+    assert.equal(pendingRes.executionResult?.txStatus, 'PENDING_COMMIT');
+    assert.equal(pendingRes.executionResult?.txId, 7);
+
+    const committedRes = await executeApprovedProposal({
+      proposal: baseProposal,
+      commitAfter: true,
+      executeSql: async (_dbId, _sql, opts) => {
+        assert.equal(opts?.commitAfter, true);
+        return {
+          ...makeQueryResult({ statementType: 'UPDATE', rowsAffected: 1, durationMs: 5 }),
+          txPending: false,
+          txId: 7,
+          txCommitted: true,
+        };
+      },
+    });
+    assert.equal(committedRes.status, 'EXECUTED');
+    assert.equal(committedRes.executionResult?.txStatus, 'AUTO_COMMITTED');
+  });
 });
