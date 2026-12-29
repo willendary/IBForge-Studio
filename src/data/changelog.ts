@@ -17,6 +17,38 @@ export const WHATS_NEW_STORAGE_KEY = 'ibforge_last_seen_version_v1';
 
 export const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '1.21.0',
+    date: '2026-12-29',
+    headline:
+      'Evolução completa do Assistente IA (anexo de scripts, artefatos completos com Diff, versionamento e etapas transparentes), Modo Tela Limpa no SELECT e navegação lateral por teclado nas grades',
+    items: [
+      {
+        kind: 'feature',
+        title: 'Anexo de arquivos e entrega de scripts completos com Comparar (Diff) no Assistente IA',
+        description:
+          'Agora é possível anexar ou arrastar arquivos (.sql, .psql, .prc, .trg, .ddl, .txt, .json, .csv) diretamente no chat com validação de tipo/tamanho e remoção antes do envio. Ao modificar scripts, o agente devolve o arquivo completo em um card dedicado com numeração de linhas, destaque de sintaxe Firebird, Copiar, Salvar arquivo (sem sobrescrever o original), Abrir no Editor SQL, Aplicar no Editor e visualizador de Diff (+add/-rem).',
+      },
+      {
+        kind: 'feature',
+        title: 'Comunicação transparente, versionamento contínuo e suporte a scripts grandes',
+        description:
+          'O assistente informa o que vai fazer antes das operações, mostra etapas em linguagem humana em tempo real (com detalhes técnicos expansíveis), mantém histórico versionado dos scripts entre turnos (v1 → v2 → v3) sem regredir ao original, lê scripts e procedures extensas por faixas de linhas sem corte silencioso, analisa dependências de objetos e nunca finaliza com "Concluído." vazio.',
+      },
+      {
+        kind: 'feature',
+        title: 'Modo Tela Limpa no SELECT (estilo IBExpert) e rolagem lateral por teclado',
+        description:
+          'Adicionada a opção "Tela limpa no SELECT" para expandir automaticamente o resultado da consulta em tela cheia (com alternância rápida para voltar ao editor), além de navegação por setas (esquerda, direita, cima, baixo, Home/End e Ctrl+Home/Ctrl+End) acompanhando o scroll horizontal e vertical nas grades de dados.',
+      },
+      {
+        kind: 'fix',
+        title: 'Recuperação automática quando o modelo retorna apenas raciocínio interno',
+        description:
+          'Quando um modelo com raciocínio interno encerra o turno sem texto final visível, o provedor tenta uma síntese limpa sem ferramentas e preserva o raciocínio em tool_calls, evitando falhas desnecessárias.',
+      },
+    ],
+  },
+  {
     version: '1.20.2',
     date: '2026-12-28',
     headline:
