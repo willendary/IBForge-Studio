@@ -30,6 +30,16 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
+      - name: Verify version synchronization
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        run: node scripts/release.mjs --verify
+
+      - name: Verify release tag matches version files
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: node scripts/release.mjs --verify --tag "$env:RELEASE_TAG"
+
       - name: Install project dependencies
         run: npm ci
 
@@ -56,50 +66,9 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: npx electron-builder --win --config electron-builder.json --publish never
 
-      - name: Check if GitHub Release should be published
-        id: release-check
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require('fs');
-            const path = require('path');
-            const pkgPath = path.join(process.env.GITHUB_WORKSPACE || process.cwd(), 'package.json');
-            const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-            const version = String(pkg.version || '').trim();
-            if (!version) {
-              core.setFailed('package.json does not define a valid version.');
-              return;
-            }
-            const tag = `v${version}`;
-            const commitMsg = String(context.payload?.head_commit?.message || '');
-            const isExplicitReleaseCommit = commitMsg.startsWith('release:');
-
-            let releaseExists = false;
-            try {
-              await github.rest.repos.getReleaseByTag({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                tag
-              });
-              releaseExists = true;
-            } catch (error) {
-              if (error && error.status === 404) {
-                releaseExists = false;
-              } else {
-                throw error;
-              }
-            }
-
-            const shouldPublish = !releaseExists || isExplicitReleaseCommit;
-            core.info(`Package version: ${version} (${tag}) | releaseExists=${releaseExists} | isExplicitReleaseCommit=${isExplicitReleaseCommit} | shouldPublish=${shouldPublish}`);
-            core.setOutput('version', version);
-            core.setOutput('tag', tag);
-            core.setOutput('should_publish', shouldPublish ? 'true' : 'false');
-
-      - name: Upload Windows EXE Artifact
+      - name: Upload Windows EXE Development Artifact
         id: upload-artifact
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && steps.release-check.outputs.should_publish != 'true'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
           name: IBForge-Studio-Windows-EXE
@@ -135,14 +104,5 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: release/*.exe
-          generate_release_notes: true
-
-      - name: Publish GitHub Release for new version
-        if: steps.release-check.outputs.should_publish == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.release-check.outputs.tag }}
-          target_commitish: main
           files: release/*.exe
           generate_release_notes: true
