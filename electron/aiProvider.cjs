@@ -143,6 +143,25 @@ function stripReasoning(text) {
     .trim();
 }
 
+function extractReasoningOnlyText(rawText, reasoningText) {
+  const fromField = extractMessageText(reasoningText).trim();
+  if (fromField) return fromField;
+  const text = extractMessageText(rawText);
+  const matches = [];
+  const regex = /<think>([\s\S]*?)<\/think>/gi;
+  let match;
+  while ((match = regex.exec(text)) !== null) {
+    if (match[1] && match[1].trim()) matches.push(match[1].trim());
+  }
+  if (matches.length > 0) return matches.join('\n\n');
+  const unclosed = text.match(/<think>([\s\S]*)$/i);
+  if (unclosed && unclosed[1] && unclosed[1].trim()) return unclosed[1].trim();
+  return '';
+}
+
+const REASONING_RETRY_PROMPT =
+  'Você concluiu o raciocínio interno mas não exibiu a resposta final. Apresente agora diretamente a resposta final objetiva em Português do Brasil com base nas informações já coletadas, sem chamar ferramentas.';
+
 function sanitizeToolContent(raw, maxLen = MAX_TOOL_CONTENT_LEN) {
   const redacted = redactSecrets(raw, Math.max(String(raw || '').length, maxLen));
   if (redacted.length <= maxLen) return redacted;
@@ -643,6 +662,10 @@ function createAiProvider({ configFile, safeStorage, allowLocalCipher = false, e
       }
       if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
         clean.tool_calls = msg.tool_calls;
+        // DeepSeek V3.2/R1/V4 thinking-with-tools expects reasoning_content echoed back on assistant tool_calls turns.
+        if (role === 'assistant' && typeof msg.reasoning_content === 'string' && msg.reasoning_content.trim()) {
+          clean.reasoning_content = redactSecrets(msg.reasoning_content, MAX_TOOL_CONTENT_LEN);
+        }
       }
       if (msg.tool_call_id) clean.tool_call_id = String(msg.tool_call_id);
       if (msg.name) clean.name = String(msg.name);
@@ -703,12 +726,51 @@ function createAiProvider({ configFile, safeStorage, allowLocalCipher = false, e
       const json = JSON.parse(res.data);
       const choice = json && Array.isArray(json.choices) ? json.choices[0] : null;
       const msg = (choice && choice.message) || json.message || {};
+      const finishReason = String((choice && choice.finish_reason) || (json && json.finish_reason) || '').toLowerCase();
       const rawText = extractMessageText(msg.content !== undefined && msg.content !== null ? msg.content : json.response);
       const reasoningText = extractMessageText(msg.reasoning_content || msg.reasoning || '');
       const content = stripReasoning(rawText);
       const toolCalls = extractNormalizedToolCalls(msg);
 
       if (!content && toolCalls.length === 0) {
+        const extractedReasoning = extractReasoningOnlyText(rawText, reasoningText);
+        // Recovery for reasoning models (e.g. DeepSeek/OpenCode Zen) that finish with stop + only reasoning_content/<think>.
+        if (
+          extractedReasoning &&
+          finishReason !== 'length' &&
+          finishReason !== 'content_filter'
+        ) {
+          if (!payload._isReasoningRetry) {
+            const retryMessages = [
+              ...rawMessages,
+              { role: 'user', content: REASONING_RETRY_PROMPT },
+            ];
+            const retryRes = await chat({
+              ...payload,
+              messages: retryMessages,
+              tools: [],
+              _isReasoningRetry: true,
+            });
+            if (retryRes && retryRes.canceled) return retryRes;
+            if (retryRes && retryRes.ok && retryRes.message && retryRes.message.content) {
+              return retryRes;
+            }
+          }
+          // Last-resort fallback: show the cleaned reasoning text instead of throwing away a completed answer.
+          return {
+            ok: true,
+            model: json.model || requestBody.model,
+            finishReason: finishReason || 'stop',
+            usage: json.usage || undefined,
+            reasoningFallback: true,
+            message: {
+              role: 'assistant',
+              content: `*(O modelo enviou a análise apenas no canal de raciocínio interno — exibindo o conteúdo recebido:)*\n\n${extractedReasoning}`,
+              tool_calls: [],
+            },
+          };
+        }
+
         return {
           ok: false,
           finishReason: (choice && choice.finish_reason) || undefined,
@@ -721,16 +783,21 @@ function createAiProvider({ configFile, safeStorage, allowLocalCipher = false, e
         };
       }
 
+      const assistantMsg = {
+        role: 'assistant',
+        content,
+        tool_calls: toolCalls,
+      };
+      if (toolCalls.length > 0 && reasoningText) {
+        assistantMsg.reasoning_content = reasoningText;
+      }
+
       return {
         ok: true,
         model: json.model || requestBody.model,
         finishReason: (choice && choice.finish_reason) || 'stop',
         usage: json.usage || undefined,
-        message: {
-          role: 'assistant',
-          content,
-          tool_calls: toolCalls,
-        },
+        message: assistantMsg,
       };
     } catch {
       return { ok: false, error: 'Resposta inválida (JSON) recebida do provedor de IA.' };
@@ -846,6 +913,7 @@ module.exports = {
   extractErrorMessage,
   extractMessageText,
   stripReasoning,
+  extractReasoningOnlyText,
   sanitizeToolContent,
   buildEmptyResponseError,
   sanitizePromptContext,

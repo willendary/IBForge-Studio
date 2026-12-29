@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
   Trash2,
@@ -65,6 +65,11 @@ import {
   DesktopBlobReadResponse,
 } from '../engine/desktopFirebird';
 import { sqlLiteral } from '../engine/sqlUtils';
+import {
+  computeNextGridPosition,
+  handleSimpleGridScrollKeyDown,
+  scrollCellIntoContainerView,
+} from '../engine/dataGridNavigation';
 
 interface TableEditorTabProps {
   db: FirebirdDatabase;
@@ -96,6 +101,10 @@ type TableSubTab =
 type ActiveCellEdit =
   | { kind: 'EXISTING'; rowIndex: number; colName: string; value: string }
   | { kind: 'DRAFT'; tempId: string; colName: string; value: string };
+
+type SelectedTableCell =
+  | { kind: 'EXISTING'; rowIndex: number; colName: string }
+  | { kind: 'DRAFT'; tempId: string; colName: string };
 
 export const TableEditorTab: React.FC<TableEditorTabProps> = ({
   db,
@@ -165,8 +174,13 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
   const [insertedRows, setInsertedRows] = useState<InsertedDraftRow[]>([]);
   const [deletedRowIndices, setDeletedRowIndices] = useState<Set<number>>(new Set());
   const [activeCell, setActiveCell] = useState<ActiveCellEdit | null>(null);
+  const [selectedCell, setSelectedCell] = useState<SelectedTableCell | null>(null);
   const [showDmlPreview, setShowDmlPreview] = useState(false);
   const [applyingDml, setApplyingDml] = useState(false);
+  const gridScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const tableCellKeyOf = (cell: SelectedTableCell) =>
+    cell.kind === 'DRAFT' ? `draft:${cell.tempId}:${cell.colName}` : `ex:${cell.rowIndex}:${cell.colName}`;
 
   const fkByColumn = useMemo(() => {
     const map = new Map<string, { refTable: string; refColumn: string }>();
@@ -204,6 +218,7 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
     setInsertedRows([]);
     setDeletedRowIndices(new Set());
     setActiveCell(null);
+    setSelectedCell(null);
     setShowDmlPreview(false);
     setActionError(null);
     setActionInfo(null);
@@ -626,11 +641,14 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
     if (e.key === 'Escape') {
       e.preventDefault();
       setActiveCell(null);
+      window.requestAnimationFrame(() => gridScrollRef.current?.focus({ preventScroll: true }));
       return;
     }
     if (e.key === 'Enter') {
       e.preventDefault();
-      commitActiveCellToStaging();
+      if (commitActiveCellToStaging()) {
+        window.requestAnimationFrame(() => gridScrollRef.current?.focus({ preventScroll: true }));
+      }
       return;
     }
     if (e.key === 'Tab') {
@@ -647,13 +665,123 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
             stagedUpdates[current.rowIndex]?.[nextCol] !== undefined
               ? stagedUpdates[current.rowIndex][nextCol]
               : loadedRows[current.rowIndex]?.[nextCol] ?? null;
+          setSelectedCell({ kind: 'EXISTING', rowIndex: current.rowIndex, colName: nextCol });
           openCellEditor('EXISTING', current.rowIndex, nextCol, val);
         } else {
           const draft = insertedRows.find((r) => r.tempId === current.tempId);
+          setSelectedCell({ kind: 'DRAFT', tempId: current.tempId, colName: nextCol });
           openCellEditor('DRAFT', current.tempId, nextCol, draft?.values[nextCol] ?? null);
         }
       }
     }
+  };
+
+  // Automatically scroll selected cell into horizontal & vertical view in Data tab
+  useEffect(() => {
+    if (!selectedCell || activeTab !== 'DATA') return;
+    const container = gridScrollRef.current;
+    if (!container) return;
+    const targetKey = tableCellKeyOf(selectedCell);
+    let cellEl: HTMLElement | null = null;
+    const cells = container.querySelectorAll<HTMLElement>('[data-table-grid-cell]');
+    for (let i = 0; i < cells.length; i++) {
+      if (cells[i].dataset.tableGridCell === targetKey) {
+        cellEl = cells[i];
+        break;
+      }
+    }
+    if (!cellEl) return;
+    const colIdx = table.columns.findIndex((c) => c.name === selectedCell.colName);
+    scrollCellIntoContainerView(container, cellEl, {
+      padding: 14,
+      snapToStartEdge: colIdx === 0,
+      snapToEndEdge: colIdx === table.columns.length - 1,
+    });
+  }, [selectedCell, activeTab, table.columns]);
+
+  const handleTableGridKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (activeCell) return;
+    const targetTag = (e.target as HTMLElement | null)?.tagName;
+    if (targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT') return;
+
+    const cols = table.columns.map((c) => c.name);
+    const flatRows: ({ kind: 'DRAFT'; tempId: string } | { kind: 'EXISTING'; rowIndex: number })[] = [
+      ...insertedRows.map((d) => ({ kind: 'DRAFT' as const, tempId: d.tempId })),
+      ...filteredRows.map((fr) => ({ kind: 'EXISTING' as const, rowIndex: fr.idx })),
+    ];
+
+    if (selectedCell && (e.key === 'F2' || e.key === 'Enter')) {
+      const colDef = table.columns.find((c) => c.name === selectedCell.colName);
+      if (colDef && !colDef.computedBy && !colDef.dataType.toUpperCase().includes('BLOB')) {
+        if (selectedCell.kind === 'EXISTING' && !deletedRowIndices.has(selectedCell.rowIndex)) {
+          e.preventDefault();
+          const rowPatch = stagedUpdates[selectedCell.rowIndex] || {};
+          const val = Object.prototype.hasOwnProperty.call(rowPatch, selectedCell.colName)
+            ? rowPatch[selectedCell.colName]
+            : loadedRows[selectedCell.rowIndex]?.[selectedCell.colName] ?? null;
+          openCellEditor('EXISTING', selectedCell.rowIndex, selectedCell.colName, val);
+          return;
+        }
+        if (selectedCell.kind === 'DRAFT') {
+          e.preventDefault();
+          const draft = insertedRows.find((d) => d.tempId === selectedCell.tempId);
+          openCellEditor('DRAFT', selectedCell.tempId, selectedCell.colName, draft?.values[selectedCell.colName] ?? null);
+          return;
+        }
+      }
+      return;
+    }
+
+    if (cols.length === 0 || flatRows.length === 0) {
+      handleSimpleGridScrollKeyDown(e, gridScrollRef.current);
+      return;
+    }
+
+    const curColIdx = selectedCell ? cols.indexOf(selectedCell.colName) : -1;
+    const curRowPos = selectedCell
+      ? flatRows.findIndex((r) =>
+          selectedCell.kind === 'DRAFT'
+            ? r.kind === 'DRAFT' && r.tempId === selectedCell.tempId
+            : r.kind === 'EXISTING' && r.rowIndex === selectedCell.rowIndex
+        )
+      : -1;
+
+    const nextPos = computeNextGridPosition({
+      rowIdx: curRowPos,
+      colIdx: curColIdx,
+      rowCount: flatRows.length,
+      colCount: cols.length,
+      key: e.key,
+      ctrlOrMeta: e.ctrlKey || e.metaKey,
+      shiftKey: e.shiftKey,
+      pageSize: 15,
+    });
+
+    if (!nextPos) return;
+    e.preventDefault();
+
+    const nr = flatRows[nextPos.rowIdx];
+    const nextColName = cols[nextPos.colIdx];
+    const sameCell =
+      curRowPos === nextPos.rowIdx && curColIdx === nextPos.colIdx && selectedCell !== null;
+
+    if (sameCell) {
+      const container = gridScrollRef.current;
+      if (container) {
+        if (e.key === 'ArrowLeft' || e.key === 'Home') {
+          container.scrollLeft = 0;
+        } else if (e.key === 'ArrowRight' || e.key === 'End') {
+          container.scrollLeft = Math.max(0, container.scrollWidth - container.clientWidth);
+        }
+      }
+      return;
+    }
+
+    setSelectedCell(
+      nr.kind === 'DRAFT'
+        ? { kind: 'DRAFT', tempId: nr.tempId, colName: nextColName }
+        : { kind: 'EXISTING', rowIndex: nr.rowIndex, colName: nextColName }
+    );
   };
 
   const handleAddDraftRow = (sourceRow?: RowRecord) => {
@@ -1764,7 +1892,13 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
             )}
 
             {/* Data Grid */}
-            <div className="border border-slate-200 dark:border-slate-800 rounded-md overflow-auto">
+            <div
+              ref={gridScrollRef}
+              tabIndex={0}
+              data-testid="table-data-grid-container"
+              onKeyDown={handleTableGridKeyDown}
+              className="border border-slate-200 dark:border-slate-800 rounded-md overflow-auto focus:outline-none focus-visible:ring-1 focus-visible:ring-blue-500/50"
+            >
               <table className="w-full text-left border-collapse text-xs">
                 <thead className="bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
                   <tr>
@@ -1824,15 +1958,26 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
                         const isComputed = Boolean(col.computedBy);
                         const val = draft.values[col.name] ?? null;
 
+                        const isSelected =
+                          selectedCell?.kind === 'DRAFT' &&
+                          selectedCell.tempId === draft.tempId &&
+                          selectedCell.colName === col.name;
+
                         return (
                           <td
                             key={col.name}
+                            data-table-grid-cell={tableCellKeyOf({ kind: 'DRAFT', tempId: draft.tempId, colName: col.name })}
                             onClick={() => {
+                              setSelectedCell({ kind: 'DRAFT', tempId: draft.tempId, colName: col.name });
                               if (!isComputed && !isEditing) {
                                 openCellEditor('DRAFT', draft.tempId, col.name, val);
+                              } else {
+                                gridScrollRef.current?.focus({ preventScroll: true });
                               }
                             }}
-                            className="px-3 py-1.5 border-r border-slate-200 dark:border-slate-800 whitespace-nowrap cursor-pointer"
+                            className={`px-3 py-1.5 border-r border-slate-200 dark:border-slate-800 whitespace-nowrap cursor-pointer ${
+                              isSelected ? 'ring-2 ring-inset ring-blue-500' : ''
+                            }`}
                           >
                             {isEditing ? (
                               <div className="flex items-center gap-1">
@@ -1933,11 +2078,24 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
                             const isBlob = col.dataType.toUpperCase().includes('BLOB');
                             const isComputed = Boolean(col.computedBy);
 
+                            const isSelected =
+                              selectedCell?.kind === 'EXISTING' &&
+                              selectedCell.rowIndex === idx &&
+                              selectedCell.colName === col.name;
+
                             return (
                               <td
                                 key={col.name}
                                 data-testid={`table-cell-${idx}-${col.name}`}
+                                data-table-grid-cell={tableCellKeyOf({ kind: 'EXISTING', rowIndex: idx, colName: col.name })}
+                                onClick={() => {
+                                  setSelectedCell({ kind: 'EXISTING', rowIndex: idx, colName: col.name });
+                                  if (!isEditing) {
+                                    gridScrollRef.current?.focus({ preventScroll: true });
+                                  }
+                                }}
                                 onDoubleClick={() => {
+                                  setSelectedCell({ kind: 'EXISTING', rowIndex: idx, colName: col.name });
                                   if (!isDeleted && !isBlob && !isComputed) {
                                     openCellEditor('EXISTING', idx, col.name, val);
                                   }
@@ -1947,11 +2105,15 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
                                     ? 'Coluna calculada (COMPUTED BY)'
                                     : isDeleted
                                       ? 'Linha marcada para exclusão'
-                                      : 'Duplo clique para editar'
+                                      : 'Clique para selecionar (setas navegam) · Duplo clique ou F2 para editar'
                                 }
                                 className={`px-3 py-1.5 border-r border-slate-100 dark:border-slate-800 whitespace-nowrap ${
                                   isModified && !isDeleted
                                     ? 'bg-amber-50 dark:bg-amber-950/50 ring-1 ring-inset ring-amber-300/70 dark:ring-amber-700/70'
+                                    : ''
+                                } ${
+                                  isSelected
+                                    ? 'ring-2 ring-inset ring-blue-500'
                                     : ''
                                 }`}
                               >
@@ -2080,7 +2242,7 @@ export const TableEditorTab: React.FC<TableEditorTabProps> = ({
               </table>
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Dica: Dê duplo clique em qualquer célula para editar (Tab navega entre colunas, Enter confirma no rascunho, Esc cancela). Revise o SQL gerado e aplique na transação ativa com Commit/Rollback explícitos.
+              Dica: Use as setas do teclado (← → ↑ ↓) para navegar e rolar pelas colunas. Dê duplo clique ou pressione F2/Enter na célula selecionada para editar (Tab avança, Enter confirma, Esc cancela).
             </p>
           </div>
         )}

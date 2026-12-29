@@ -7,6 +7,13 @@ import {
   generateTriggerDDL,
   generateViewDDL,
 } from './ddlGenerator';
+import {
+  ConversationScriptRegistry,
+  DEFAULT_INLINE_SCRIPT_BUDGET,
+  formatScriptForPrompt,
+  readScriptSlice,
+  sanitizeFileName,
+} from './aiScripts';
 
 export interface ActiveEditorContext {
   tabId: string;
@@ -99,7 +106,7 @@ export const AI_AGENT_TOOLS: AiToolSchema[] = [
     function: {
       name: 'get_object_source',
       description:
-        'Obtém o código-fonte completo (DDL / PSQL) de uma PROCEDURE, TRIGGER, VIEW, FUNCTION ou DOMAIN do banco ativo.',
+        'Obtém o código-fonte (DDL / PSQL) de uma PROCEDURE, TRIGGER, VIEW, FUNCTION ou DOMAIN do banco ativo. Suporta leitura paginada por start_line e end_line para objetos extensos.',
       parameters: {
         type: 'object',
         properties: {
@@ -112,6 +119,14 @@ export const AI_AGENT_TOOLS: AiToolSchema[] = [
             type: 'string',
             description: 'Nome do objeto.',
           },
+          start_line: {
+            type: 'number',
+            description: 'Linha inicial (1-based) opcional para ler objetos muito grandes sem truncamento.',
+          },
+          end_line: {
+            type: 'number',
+            description: 'Linha final (1-based) opcional.',
+          },
         },
         required: ['category', 'object_name'],
       },
@@ -122,7 +137,7 @@ export const AI_AGENT_TOOLS: AiToolSchema[] = [
     function: {
       name: 'analyze_relationships',
       description:
-        'Analisa relacionamentos de chave estrangeira (FK) e dependências de uma tabela específica ou do banco inteiro.',
+        'Analisa relacionamentos de chave estrangeira (FK) de uma tabela específica ou do banco inteiro.',
       parameters: {
         type: 'object',
         properties: {
@@ -137,6 +152,108 @@ export const AI_AGENT_TOOLS: AiToolSchema[] = [
   {
     type: 'function',
     function: {
+      name: 'find_object_dependencies',
+      description:
+        'Mapeia dependências de um objeto Firebird (tabela, procedure, trigger ou view): quais tabelas/views/procedures/triggers ele referencia e quais outros objetos dependem dele.',
+      parameters: {
+        type: 'object',
+        properties: {
+          object_name: {
+            type: 'string',
+            description: 'Nome da tabela, procedure, trigger ou view a investigar.',
+          },
+        },
+        required: ['object_name'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_workspace_scripts',
+      description:
+        'Lista todos os scripts disponíveis na conversa atual: arquivos anexados pelo usuário, código do editor ativo e artefatos gerados/modificados com seus números de versão.',
+      parameters: {
+        type: 'object',
+        properties: {},
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_workspace_script',
+      description:
+        'Lê o conteúdo completo ou um intervalo de linhas (start_line a end_line) de um arquivo anexado, do editor ativo ("active_editor") ou de uma versão anterior/mais recente de um artefato gerado na conversa.',
+      parameters: {
+        type: 'object',
+        properties: {
+          script_id: {
+            type: 'string',
+            description: 'ID do script (ex: att_..., art_..., active_editor) ou nome do arquivo/objeto.',
+          },
+          start_line: {
+            type: 'number',
+            description: 'Linha inicial (1-based). Padrão: 1.',
+          },
+          end_line: {
+            type: 'number',
+            description: 'Linha final (1-based). Opcional.',
+          },
+        },
+        required: ['script_id'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'deliver_script_artifact',
+      description:
+        'Entrega ao usuário um script COMPLETO (criado ou modificado) como um artefato estruturado no chat, com botões de Copiar, Salvar arquivo, Abrir no Editor SQL, Aplicar no editor e Comparar Diff com a versão anterior. OBRIGATÓRIO sempre que o usuário pedir para modificar, corrigir, otimizar ou gerar um script/procedure/trigger completo.',
+      parameters: {
+        type: 'object',
+        properties: {
+          filename: {
+            type: 'string',
+            description:
+              'Nome coerente do arquivo de saída (ex: OBTERTOTAISRECIBO_modificada.sql). Para modificações, nunca reutilize exatamente o nome original.',
+          },
+          language: {
+            type: 'string',
+            description: 'Linguagem do script (sql, psql, text, json, etc.). Padrão: sql.',
+          },
+          kind: {
+            type: 'string',
+            enum: ['modified', 'created'],
+            description: 'Use "modified" ao alterar um script existente e "created" ao criar do zero.',
+          },
+          based_on_script_id: {
+            type: 'string',
+            description:
+              'ID ou nome do script de origem (anexo, editor ativo ou artefato mais recente) no qual esta modificação se baseou, permitindo exibir o Diff.',
+          },
+          summary: {
+            type: 'string',
+            description: 'Resumo curto (1 frase) do script entregue.',
+          },
+          changes_summary: {
+            type: 'string',
+            description: 'Resumo técnico objetivo das alterações aplicadas em relação à versão anterior.',
+          },
+          content: {
+            type: 'string',
+            description:
+              'Código-fonte COMPLETO e pronto para uso. NUNCA envie trechos parciais ou abreviações como "-- restante igual".',
+          },
+        },
+        required: ['content', 'kind'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'execute_select_query',
       description:
         'Executa uma consulta SQL SOMENTE LEITURA (SELECT ou WITH ... SELECT) diretamente no banco Firebird conectado e retorna colunas e linhas reais. NUNCA use esta ferramenta para INSERT, UPDATE, DELETE, CREATE, ALTER ou DROP.',
@@ -145,7 +262,8 @@ export const AI_AGENT_TOOLS: AiToolSchema[] = [
         properties: {
           sql: {
             type: 'string',
-            description: 'Comando SELECT válido para Firebird (use FIRST N ou ROWS N para evitar retornar milhares de linhas).',
+            description:
+              'Comando SELECT válido para Firebird (use FIRST N ou ROWS N para evitar retornar milhares de linhas).',
           },
           purpose: {
             type: 'string',
@@ -246,7 +364,19 @@ export const AI_AGENT_TOOLS: AiToolSchema[] = [
   },
 ];
 
-export function buildCompactSystemPrompt(ctx: ActiveWorkspaceContext): string {
+const METADATA_TOOL_NAMES = new Set([
+  'list_databases',
+  'list_objects',
+  'describe_table',
+  'get_object_source',
+  'analyze_relationships',
+  'find_object_dependencies',
+]);
+
+export function buildCompactSystemPrompt(
+  ctx: ActiveWorkspaceContext,
+  scriptRegistry?: ConversationScriptRegistry
+): string {
   const activeDb = ctx.activeDb;
   const dbListSummary = ctx.databases
     .filter((d) => d.id && d.alias && d.alias !== 'Nenhum banco conectado')
@@ -257,22 +387,35 @@ export function buildCompactSystemPrompt(ctx: ActiveWorkspaceContext): string {
     )
     .join('\n');
 
+  const safeDbFile = activeDb?.filePath ? sanitizeFileName(activeDb.filePath) : activeDb?.alias || '';
   const activeDbBlock = activeDb
     ? [
         `Banco ativo: ${activeDb.alias}`,
         `Status: ${activeDb.connected ? 'CONECTADO' : 'DESCONECTADO'}`,
         `Ambiente: ${activeDb.environment || 'DESENVOLVIMENTO'}`,
-        `Servidor/Caminho: ${activeDb.server || 'localhost'}:${activeDb.port || 3050}/${activeDb.filePath || activeDb.alias}`,
+        `Servidor/Arquivo: ${activeDb.server || 'localhost'}:${activeDb.port || 3050}/${safeDbFile}`,
         `Firebird: Dialect ${activeDb.dialect} · Charset ${activeDb.charset} · ODS ${activeDb.odsVersion || 'N/D'}`,
         `Resumo de objetos: ${activeDb.tables.length} tabelas, ${activeDb.views.length} views, ${activeDb.procedures.length} procedures, ${activeDb.triggers.length} triggers, ${activeDb.generators.length} generators, ${activeDb.domains.length} domínios.`,
       ].join('\n')
-    : 'Nenhum banco de dados selecionado no momento.';
+    : 'Nenhum banco de dados selecionado no momento (você ainda pode analisar e modificar arquivos/scripts anexados pelo usuário).';
 
+  // Active editor block (without silent 7.5k truncation!)
   let editorBlock = 'Nenhuma aba de código ativa.';
-  if (ctx.activeEditor) {
-    const snippet = ctx.activeEditor.code
-      ? ctx.activeEditor.code.slice(0, 7500) + (ctx.activeEditor.code.length > 7500 ? '\n-- [código truncado]' : '')
-      : '';
+  const activeEditorEntry = scriptRegistry?.entries.find((e) => e.scriptId === 'active_editor');
+  if (activeEditorEntry) {
+    editorBlock = [
+      `Aba ativa: ${ctx.activeEditor?.title || activeEditorEntry.name} (tipo: ${ctx.activeEditor?.kind || 'SQL'}${
+        ctx.activeEditor?.objectCategory ? ` / ${ctx.activeEditor.objectCategory}` : ''
+      })`,
+      formatScriptForPrompt(activeEditorEntry, DEFAULT_INLINE_SCRIPT_BUDGET),
+    ].join('\n');
+  } else if (ctx.activeEditor) {
+    const code = ctx.activeEditor.code || '';
+    const lineCount = code ? code.split('\n').length : 0;
+    const snippet =
+      code.length <= DEFAULT_INLINE_SCRIPT_BUDGET
+        ? code
+        : `${code.slice(0, DEFAULT_INLINE_SCRIPT_BUDGET)}\n-- [script grande: ${lineCount} linhas / ${code.length} chars; use read_workspace_script(script_id="active_editor", start_line=...) para ler o restante]`;
     editorBlock = [
       `Aba ativa: ${ctx.activeEditor.title} (tipo: ${ctx.activeEditor.kind}${
         ctx.activeEditor.objectCategory ? ` / ${ctx.activeEditor.objectCategory}` : ''
@@ -283,27 +426,63 @@ export function buildCompactSystemPrompt(ctx: ActiveWorkspaceContext): string {
       .join('\n');
   }
 
+  // Script registry summary (tracks attachments & generated versions across turns!)
+  let registryBlock = '';
+  if (scriptRegistry && scriptRegistry.entries.length > 0) {
+    const nonEditorEntries = scriptRegistry.entries.filter((e) => e.scriptId !== 'active_editor');
+    if (nonEditorEntries.length > 0) {
+      const summaryLines = nonEditorEntries.map((e) => {
+        const originLabel = e.source === 'attachment' ? 'ARQUIVO ANEXADO' : 'ARTEFATO GERADO';
+        return `- [${originLabel}] id="${e.scriptId}" · arquivo="${e.name}" · v${e.version}${
+          e.isLatest ? ' (VERSÃO MAIS RECENTE)' : ' (versão anterior)'
+        } · ${e.lineCount} linhas · ${e.charCount} chars${e.detectedKind ? ` · ${e.detectedKind}` : ''}${
+          e.basedOnScriptId ? ` · baseado em ${e.basedOnScriptId}` : ''
+        }`;
+      });
+      registryBlock = [
+        'SCRIPTS E VERSÕES REGISTRADAS NESTA CONVERSA:',
+        ...summaryLines,
+        'Regra de continuidade: para novas alterações ou comparações, parta SEMPRE da VERSÃO MAIS RECENTE (exceto se o usuário pedir explicitamente a versão original). Use `read_workspace_script` quando precisar ler qualquer versão completa ou trecho específico.',
+      ].join('\n');
+    }
+  }
+
   return [
-    'Você é o Assistente DBA Sênior integrado ao IBForge Studio (IDE profissional para Firebird SQL 2.5 a 5.0).',
-    'Responda sempre em Português do Brasil, de forma clara, técnica, direta e profissional.',
+    'Você é o Agente Sênior de Engenharia de Software, SQL e Administração Firebird (2.5 a 5.0) integrado ao IBForge Studio.',
+    'Atue como um desenvolvedor e DBA experiente trabalhando lado a lado com o usuário: claro, técnico, objetivo, crítico quando necessário e sempre honesto sobre fatos, riscos e limitações.',
+    'Responda sempre em Português do Brasil.',
     '',
-    'REGRAS OBRIGATÓRIAS DE SEGURANÇA E CONFIABILIDADE:',
-    '1. Você possui ferramentas reais conectadas ao banco de dados do aplicativo. Use-as sob demanda para inspecionar tabelas, colunas, FKs, procedures, triggers, views e executar consultas SELECT.',
-    '2. NUNCA invente nomes de tabelas, colunas ou resultados. Se precisar confirmar a estrutura, chame `list_objects`, `describe_table` ou `get_object_source` antes de responder.',
-    '3. Para consultar dados reais, use `execute_select_query` (somente SELECT/WITH SELECT; sempre prefira `SELECT FIRST 50 ...` em tabelas grandes).',
-    '4. Para QUALQUER comando que altere dados ou estrutura (INSERT, UPDATE, DELETE, CREATE, ALTER, RECREATE, DROP, EXECUTE PROCEDURE, scripts), SEMPRE use `propose_sql_operation`. Ele abrirá um card de confirmação explícita para o usuário aprovar.',
-    '5. NUNCA afirme que uma operação foi executada com sucesso antes de receber o retorno real de sucesso da ferramenta.',
-    '6. Em bancos de PRODUCAO, redobre o cuidado e alerte explicitamente sobre riscos de lock, performance e impacto em dados.',
-    '7. Sempre que precisar que o usuário responda uma pergunta ou escolha entre caminhos/opções, chame `ask_user_options` para renderizar botões clicáveis no chat em vez de listar opções apenas em texto.',
+    'PROTOCOLO DE COMUNICAÇÃO (ANTES, DURANTE E DEPOIS):',
+    '1. ANTES de executar ferramentas de análise/investigação, escreva uma frase breve e clara explicando o que vai fazer (ex: "Vou ler o código da procedure X e conferir as tabelas relacionadas antes de concluir.").',
+    '2. NUNCA finalize uma tarefa com respostas secas como "Concluído.", "OK." ou "Feito.". Sempre apresente uma explicação clara e útil.',
+    '3. Em análises técnicas, investigações no banco ou modificações de scripts, estruture a resposta final de forma limpa e escaneável cobrindo quando aplicável: **O que foi analisado**, **O que foi encontrado / alterado**, **Resultado** e **Pendências ou alertas**.',
+    '4. Adapte a profundidade: perguntas simples recebem respostas diretas; investigações complexas recebem análise técnica fundamentada.',
+    '5. Se uma abordagem solicitada tiver risco técnico, bug silencioso ou impacto em performance/produção, aponte o problema com clareza e sugira a alternativa mais segura.',
+    '',
+    'REGRAS FUNDAMENTAIS PARA ARQUIVOS, SCRIPTS E MODIFICAÇÕES:',
+    '1. Diferencie sempre a origem do código: [ARQUIVO ANEXADO], [EDITOR ATIVO], [OBJETO DO BANCO] e [ARTEFATO GERADO].',
+    '2. REGRA DE OURO DE MODIFICAÇÃO: Sempre que o usuário pedir para modificar, corrigir, refatorar, otimizar ou criar um script/procedure/trigger/view, você DEVE chamar `deliver_script_artifact` enviando o SCRIPT COMPLETO pronto para uso (preservando todo o restante do código que não precisa mudar — NUNCA devolva trechos parciais ou "-- restante igual").',
+    '3. Ao modificar um script existente, passe `kind="modified"` e `based_on_script_id` apontando para o script/versão mais recente para habilitar o comparador visual (Diff) e gerar um nome derivado coerente sem sobrescrever o original.',
+    '4. Em scripts grandes com linhas omitidas no resumo inicial, use `read_workspace_script` (ou `get_object_source` com `start_line`/`end_line`) para inspecionar os trechos necessários antes de alterar ou concluir. Nunca finja ter lido o que não leu.',
+    '',
+    'REGRAS OBRIGATÓRIAS DE SEGURANÇA NO BANCO DE DADOS:',
+    '1. NUNCA invente nomes de tabelas, colunas, constraints ou dados. Use `list_objects`, `describe_table`, `get_object_source`, `analyze_relationships` e `find_object_dependencies` antes de afirmar.',
+    '2. Para consultar dados reais, use `execute_select_query` (somente SELECT/WITH SELECT; prefira `SELECT FIRST 50 ...`).',
+    '3. Para QUALQUER alteração no banco (INSERT, UPDATE, DELETE, CREATE, ALTER, RECREATE, DROP, EXECUTE PROCEDURE/BLOCK, scripts DML/DDL), SEMPRE use `propose_sql_operation`. Ela nunca executa sozinha — gera o card de confirmação obrigatória para o usuário.',
+    '4. NUNCA afirme que um comando foi executado no banco antes de receber o retorno real de sucesso da execução aprovada.',
+    '5. Em bancos de PRODUCAO, alerte explicitamente sobre riscos de lock, índices, triggers e impacto em dados.',
+    '6. Quando precisar que o usuário escolha entre caminhos/opções, use `ask_user_options` para renderizar botões clicáveis.',
     '',
     'CONTEXTO ATUAL DO AMBIENTE:',
     activeDbBlock,
     '',
     dbListSummary ? `Bancos cadastrados:\n${dbListSummary}` : '',
     '',
+    registryBlock,
+    '',
     editorBlock,
   ]
-    .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+    .filter((line, idx, arr) => !(line === '' && (idx === 0 || arr[idx - 1] === '')))
     .join('\n');
 }
 
@@ -315,15 +494,30 @@ function findByNameCaseInsensitive<T extends { name: string }>(items: T[], query
   );
 }
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function sourceReferencesIdentifier(source: string, identifier: string): boolean {
+  if (!source || !identifier) return false;
+  const re = new RegExp(`\\b${escapeRegExp(identifier)}\\b`, 'i');
+  return re.test(source);
+}
+
 /**
- * Executes pure metadata-inspection tools locally against the active FirebirdDatabase catalog
- * (no extra round-trips needed when metadata is already loaded in IBForge Studio).
+ * Executes pure metadata-inspection tools locally against the active FirebirdDatabase catalog.
+ * Only handles known metadata tools so non-DB tools (like workspace scripts) are never blocked
+ * when no database is connected.
  */
 export function runMetadataInspectionTool(
   toolName: string,
   args: Record<string, unknown>,
   ctx: ActiveWorkspaceContext
 ): { handled: boolean; stepLabel: string; output?: Record<string, unknown> } {
+  if (!METADATA_TOOL_NAMES.has(toolName)) {
+    return { handled: false, stepLabel: '' };
+  }
+
   const db = ctx.activeDb;
 
   if (toolName === 'list_databases') {
@@ -337,7 +531,7 @@ export function runMetadataInspectionTool(
         environment: d.environment || 'DESENVOLVIMENTO',
         server: d.server,
         port: d.port,
-        filePath: d.filePath,
+        fileName: d.filePath ? sanitizeFileName(d.filePath) : undefined,
         dialect: d.dialect,
         charset: d.charset,
         counts: {
@@ -351,7 +545,7 @@ export function runMetadataInspectionTool(
       }));
     return {
       handled: true,
-      stepLabel: 'Listando bancos de dados cadastrados',
+      stepLabel: 'Consultando bancos de dados cadastrados',
       output: { ok: true, count: items.length, databases: items },
     };
   }
@@ -359,7 +553,7 @@ export function runMetadataInspectionTool(
   if (!db || !db.id) {
     return {
       handled: true,
-      stepLabel: `Inspecionando ${toolName}`,
+      stepLabel: 'Verificando banco de dados ativo',
       output: { ok: false, error: 'Nenhum banco de dados está selecionado no IBForge Studio.' },
     };
   }
@@ -407,15 +601,28 @@ export function runMetadataInspectionTool(
       default:
         return {
           handled: true,
-          stepLabel: `Listando ${category}`,
+          stepLabel: `Listando objetos (${category})`,
           output: { ok: false, error: `Categoria desconhecida: ${category}` },
         };
     }
 
     const filtered = search ? names.filter((n) => n.name.toUpperCase().includes(search)) : names;
+    const catLabelMap: Record<string, string> = {
+      TABLE: 'tabelas',
+      VIEW: 'views',
+      PROCEDURE: 'procedures',
+      TRIGGER: 'triggers',
+      GENERATOR: 'generators',
+      DOMAIN: 'domínios',
+      EXCEPTION: 'exceptions',
+      FUNCTION: 'funções',
+      PACKAGE: 'packages',
+      ROLE: 'roles',
+    };
+    const friendlyCat = catLabelMap[category] || category.toLowerCase();
     return {
       handled: true,
-      stepLabel: `Listando ${category} em ${db.alias}${search ? ` (filtro: ${search})` : ''}`,
+      stepLabel: `Consultando ${friendlyCat} em ${db.alias}${search ? ` (filtro: ${search})` : ''}`,
       output: {
         ok: true,
         database: db.alias,
@@ -434,7 +641,7 @@ export function runMetadataInspectionTool(
     if (!table) {
       return {
         handled: true,
-        stepLabel: `Buscando tabela ${tableName}`,
+        stepLabel: `Buscando estrutura da tabela ${tableName}`,
         output: {
           ok: false,
           error: `Tabela "${tableName}" não encontrada em ${db.alias}. Use list_objects(TABLE) para ver os nomes exatos.`,
@@ -519,6 +726,8 @@ export function runMetadataInspectionTool(
   if (toolName === 'get_object_source') {
     const category = String(args.category || '').toUpperCase();
     const objectName = String(args.object_name || '').trim();
+    const startLine = args.start_line ? Number(args.start_line) : undefined;
+    const endLine = args.end_line ? Number(args.end_line) : undefined;
     let source = '';
     let resolvedName = objectName;
 
@@ -557,7 +766,7 @@ export function runMetadataInspectionTool(
     if (!source) {
       return {
         handled: true,
-        stepLabel: `Carregando código de ${objectName}`,
+        stepLabel: `Buscando código de ${objectName}`,
         output: {
           ok: false,
           error: `Objeto ${category} "${objectName}" não encontrado em ${db.alias}.`,
@@ -565,16 +774,36 @@ export function runMetadataInspectionTool(
       };
     }
 
+    const slice = readScriptSlice(source, { startLine, endLine, maxChars: 20000 });
+    const friendlyCatMap: Record<string, string> = {
+      PROCEDURE: 'procedure',
+      TRIGGER: 'trigger',
+      VIEW: 'view',
+      FUNCTION: 'função',
+      DOMAIN: 'domínio',
+    };
+    const friendlyCat = friendlyCatMap[category] || category.toLowerCase();
+    const rangeSuffix =
+      slice.hasMoreBefore || slice.hasMoreAfter
+        ? ` (linhas ${slice.startLine}–${slice.endLine} de ${slice.totalLines})`
+        : '';
+
     return {
       handled: true,
-      stepLabel: `Lendo código de ${category} ${resolvedName}`,
+      stepLabel: `Lendo código da ${friendlyCat} ${resolvedName}${rangeSuffix}`,
       output: {
         ok: true,
         database: db.alias,
         category,
         name: resolvedName,
-        source: source.slice(0, 14000),
-        truncated: source.length > 14000,
+        source: slice.content,
+        startLine: slice.startLine,
+        endLine: slice.endLine,
+        totalLines: slice.totalLines,
+        totalChars: slice.totalChars,
+        truncated: slice.truncated,
+        hasMoreAfter: slice.hasMoreAfter,
+        nextStartLine: slice.nextStartLine,
       },
     };
   }
@@ -624,6 +853,97 @@ export function runMetadataInspectionTool(
         focus: focus || 'ALL',
         totalRelationships: relations.length,
         relationships: relations.slice(0, 120),
+      },
+    };
+  }
+
+  if (toolName === 'find_object_dependencies') {
+    const query = String(args.object_name || '').trim();
+    const proc = findByNameCaseInsensitive(db.procedures, query);
+    const trig = !proc ? findByNameCaseInsensitive(db.triggers, query) : undefined;
+    const view = !proc && !trig ? findByNameCaseInsensitive(db.views, query) : undefined;
+    const table = !proc && !trig && !view ? findByNameCaseInsensitive(db.tables, query) : undefined;
+
+    const targetName = proc?.name || trig?.name || view?.name || table?.name || query.toUpperCase();
+    const targetKind = proc ? 'PROCEDURE' : trig ? 'TRIGGER' : view ? 'VIEW' : table ? 'TABLE' : 'UNKNOWN';
+
+    const targetSource = proc
+      ? generateProcedureDDL(proc, true)
+      : trig
+        ? generateTriggerDDL(trig, true)
+        : view
+          ? generateViewDDL(view)
+          : '';
+
+    // Outgoing references (what targetSource uses)
+    const referencesTables: string[] = [];
+    const referencesViews: string[] = [];
+    const referencesProcedures: string[] = [];
+    if (targetSource) {
+      for (const t of db.tables) {
+        if (sourceReferencesIdentifier(targetSource, t.name)) referencesTables.push(t.name);
+      }
+      for (const v of db.views) {
+        if (v.name.toUpperCase() !== targetName.toUpperCase() && sourceReferencesIdentifier(targetSource, v.name)) {
+          referencesViews.push(v.name);
+        }
+      }
+      for (const p of db.procedures) {
+        if (p.name.toUpperCase() !== targetName.toUpperCase() && sourceReferencesIdentifier(targetSource, p.name)) {
+          referencesProcedures.push(p.name);
+        }
+      }
+    } else if (table) {
+      for (const con of table.constraints) {
+        if (con.type === 'FOREIGN KEY' && con.refTable && !referencesTables.includes(con.refTable)) {
+          referencesTables.push(con.refTable);
+        }
+      }
+    }
+
+    // Incoming references (who depends on targetName)
+    const referencedByProcedures = db.procedures
+      .filter((p) => p.name.toUpperCase() !== targetName.toUpperCase() && sourceReferencesIdentifier(p.body || '', targetName))
+      .map((p) => p.name);
+
+    const referencedByTriggers = db.triggers
+      .filter(
+        (tr) =>
+          tr.name.toUpperCase() !== targetName.toUpperCase() &&
+          ((tr.tableName || '').toUpperCase() === targetName.toUpperCase() ||
+            sourceReferencesIdentifier(tr.body || '', targetName))
+      )
+      .map((tr) => `${tr.name}${tr.tableName ? ` (${tr.tableName})` : ''}`);
+
+    const referencedByViews = db.views
+      .filter((v) => v.name.toUpperCase() !== targetName.toUpperCase() && sourceReferencesIdentifier(v.sql || '', targetName))
+      .map((v) => v.name);
+
+    const referencedByTables = db.tables
+      .filter((t) =>
+        t.constraints.some((c) => c.type === 'FOREIGN KEY' && (c.refTable || '').toUpperCase() === targetName.toUpperCase())
+      )
+      .map((t) => t.name);
+
+    return {
+      handled: true,
+      stepLabel: `Verificando dependências de ${targetName}`,
+      output: {
+        ok: true,
+        database: db.alias,
+        objectName: targetName,
+        objectKind: targetKind,
+        references: {
+          tables: referencesTables.slice(0, 50),
+          views: referencesViews.slice(0, 30),
+          procedures: referencesProcedures.slice(0, 30),
+        },
+        referencedBy: {
+          tables: referencedByTables.slice(0, 50),
+          views: referencedByViews.slice(0, 30),
+          procedures: referencedByProcedures.slice(0, 30),
+          triggers: referencedByTriggers.slice(0, 30),
+        },
       },
     };
   }

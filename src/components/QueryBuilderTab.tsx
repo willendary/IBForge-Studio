@@ -23,6 +23,7 @@ import {
   QuerySelectColumn,
 } from '../engine/queryBuilder';
 import { SqlCodeEditor } from './SqlCodeEditor';
+import { handleSimpleGridScrollKeyDown } from '../engine/dataGridNavigation';
 
 interface QueryBuilderTabProps {
   db: FirebirdDatabase;
@@ -777,7 +778,11 @@ export const QueryBuilderTab: React.FC<QueryBuilderTabProps> = ({
 
       {/* Live Preview Table */}
       {previewRes && (
-        <div className="border border-slate-200 dark:border-slate-800 rounded-md overflow-auto max-h-60">
+        <div
+          tabIndex={0}
+          onKeyDown={(e) => handleSimpleGridScrollKeyDown(e, e.currentTarget)}
+          className="border border-slate-200 dark:border-slate-800 rounded-md overflow-auto max-h-60 focus:outline-none focus-visible:ring-1 focus-visible:ring-blue-500/50"
+        >
           {!previewRes.success ? (
             <div role="alert" className="p-3 text-xs text-red-700 dark:text-red-300 font-mono ibf-shake-error">
               {previewRes.error}

@@ -9,6 +9,7 @@ import {
 import { ActiveWorkspaceContext, runMetadataInspectionTool } from './aiDbContext';
 import { AiServiceClient } from './aiService';
 import { AiAuditEntry } from './aiSqlSafety';
+import { validateAndBuildAttachment } from './aiScripts';
 import { AiChatCompletionResponse, DesktopAiConfig } from './autoUpdater';
 import { FirebirdDatabase, QueryResult } from './types';
 
@@ -689,3 +690,601 @@ describe('AI Database Agent & 3-Tier Execution Safeguards', () => {
     assert.equal('defaultValue' in cols[1], false);
   });
 });
+
+describe('AI Agent Evolution — Mandatory Scenarios (A through H)', () => {
+  it('Scenario A: analyzes an attached SQL script even without an active DB and returns a structured conclusion', async () => {
+    const attRes = validateAndBuildAttachment({
+      id: 'att_a1',
+      name: 'C:\\secret\\local\\path\\CALCULA_IMPOSTO.sql',
+      content: [
+        'CREATE OR ALTER PROCEDURE CALCULA_IMPOSTO (P_VALOR NUMERIC(15,2))',
+        'RETURNS (R_TOTAL NUMERIC(15,2))',
+        'AS',
+        'BEGIN',
+        '  R_TOTAL = P_VALOR * 1.15;',
+        '  SUSPEND;',
+        'END',
+      ].join('\n'),
+    });
+    assert.equal(attRes.ok, true);
+    if (!attRes.ok) return;
+
+    const capturedCalls: Array<Parameters<AiServiceClient['chat']>[0]> = [];
+    const aiClient = createMockAiClient(
+      [
+        {
+          ok: true,
+          message: {
+            role: 'assistant',
+            content:
+              '### O que foi analisado\nAnalisei o arquivo `CALCULA_IMPOSTO.sql`.\n\n### O que foi encontrado\nFalta `COALESCE(:P_VALOR, 0)` caso o parâmetro seja NULL.\n\n### Resultado\nRecomendo tratar NULL antes da multiplicação.',
+          },
+        },
+      ],
+      capturedCalls
+    );
+
+    const msg = await runAiAgentTurn({
+      history: [],
+      userPrompt: 'Analise o script anexado e aponte riscos.',
+      attachments: [attRes.file],
+      context: { databases: [], activeDb: null },
+      aiClient,
+      config: createBaseConfig(),
+      executeSql: async () => {
+        throw new Error('Should not execute SQL for pure script analysis');
+      },
+    });
+
+    assert.equal(msg.error, undefined);
+    assert.match(msg.content, /CALCULA_IMPOSTO\.sql/);
+    assert.match(msg.content, /COALESCE/);
+    const userWire = String(capturedCalls[0].messages[capturedCalls[0].messages.length - 1].content);
+    assert.match(userWire, /CALCULA_IMPOSTO\.sql/);
+    assert.ok(!userWire.includes('C:\\secret\\local\\path'), 'Local filesystem path must never leak');
+  });
+
+  it('Scenario B: modifies an attached procedure and delivers the complete modified script artifact preserving original for Diff', async () => {
+    const originalSql = [
+      'CREATE OR ALTER PROCEDURE OBTERTOTAISRECIBO (P_ID INTEGER)',
+      'RETURNS (R_TOTAL NUMERIC(15,2))',
+      'AS',
+      'BEGIN',
+      '  SELECT SUM(VALOR) FROM ENCAMINHALANCAMENTOS WHERE NUMEROENCAMINHARECIBO = :P_ID INTO :R_TOTAL;',
+      '  SUSPEND;',
+      'END',
+    ].join('\n');
+
+    const modifiedSql = [
+      'CREATE OR ALTER PROCEDURE OBTERTOTAISRECIBO (P_ID INTEGER)',
+      'RETURNS (R_TOTAL NUMERIC(15,2))',
+      'AS',
+      'BEGIN',
+      '  SELECT COALESCE(SUM(VALOR), 0) FROM ENCAMINHALANCAMENTOS WHERE NUMEROENCAMINHARECIBO = :P_ID INTO :R_TOTAL;',
+      '  SUSPEND;',
+      'END',
+    ].join('\n');
+
+    const attRes = validateAndBuildAttachment({
+      id: 'att_recibo_v1',
+      name: 'OBTERTOTAISRECIBO.sql',
+      content: originalSql,
+    });
+    assert.equal(attRes.ok, true);
+    if (!attRes.ok) return;
+
+    const activityNotesLive: string[][] = [];
+    const aiClient = createMockAiClient([
+      {
+        ok: true,
+        message: {
+          role: 'assistant',
+          content: 'Vou aplicar o tratamento de NULL na soma da procedure OBTERTOTAISRECIBO e devolver o script completo.',
+          tool_calls: [
+            {
+              id: 'tc_deliver',
+              type: 'function',
+              function: {
+                name: 'deliver_script_artifact',
+                arguments: JSON.stringify({
+                  filename: 'OBTERTOTAISRECIBO_modificada.sql',
+                  language: 'psql',
+                  kind: 'modified',
+                  based_on_script_id: 'att_recibo_v1',
+                  summary: 'Adicionado COALESCE na soma de VALOR.',
+                  changes_summary: 'Substituído SUM(VALOR) por COALESCE(SUM(VALOR), 0) mantendo assinatura e SUSPEND.',
+                  content: modifiedSql,
+                }),
+              },
+            },
+          ],
+        },
+      },
+      {
+        ok: true,
+        message: {
+          role: 'assistant',
+          content:
+            '### Alterações realizadas\nAtualizei `OBTERTOTAISRECIBO` para garantir retorno `0` em vez de `NULL` quando não houver lançamentos. O script completo está disponível abaixo para copiar, salvar, abrir no editor ou comparar no Diff.',
+        },
+      },
+    ]);
+
+    const msg = await runAiAgentTurn({
+      history: [],
+      userPrompt: 'Modifique a procedure para não retornar NULL quando não houver lançamentos.',
+      attachments: [attRes.file],
+      context: { databases: [], activeDb: null },
+      aiClient,
+      config: createBaseConfig(),
+      executeSql: async () => makeQueryResult(),
+      onActivityNote: (notes) => activityNotesLive.push(notes),
+    });
+
+    assert.equal(activityNotesLive.length, 1);
+    assert.equal(msg.activityNotes?.length, 1);
+    assert.equal(msg.artifacts?.length, 1);
+    const art = msg.artifacts![0];
+    assert.equal(art.filename, 'OBTERTOTAISRECIBO_modificada.sql');
+    assert.equal(art.kind, 'modified');
+    assert.equal(art.version, 2);
+    assert.equal(art.content, modifiedSql);
+    assert.equal(art.originalContent, originalSql);
+    assert.equal(art.basedOnName, 'OBTERTOTAISRECIBO.sql');
+    assert.match(msg.content, /COALESCE|NULL|lançamentos/i);
+  });
+
+  it('Scenario C: handles large scripts (> 7,500 chars) without silent truncation via read_workspace_script pagination', async () => {
+    const bigLines = [
+      'CREATE OR ALTER PROCEDURE SP_GIGANTE',
+      'AS',
+      'BEGIN',
+      ...Array.from(
+        { length: 450 },
+        (_, i) => `  /* ETAPA_${i + 1} */ IF (1 = 1) THEN EXIT; -- padding_extra_linha_${String(i + 1).padStart(4, '0')}`
+      ),
+      '  /* MARCADOR_FINAL_CRITICO */',
+      'END',
+    ];
+    const bigSql = bigLines.join('\n');
+    assert.ok(bigSql.length > 25000, 'Test script should exceed 25k chars');
+
+    const attRes = validateAndBuildAttachment({
+      id: 'att_big_1',
+      name: 'SP_GIGANTE.sql',
+      content: bigSql,
+    });
+    assert.equal(attRes.ok, true);
+    if (!attRes.ok) return;
+
+    const capturedCalls: Array<Parameters<AiServiceClient['chat']>[0]> = [];
+    const aiClient = createMockAiClient(
+      [
+        {
+          ok: true,
+          message: {
+            role: 'assistant',
+            content: 'O script é extenso; vou ler o trecho intermediário antes de concluir.',
+            tool_calls: [
+              {
+                id: 'tc_read_mid',
+                type: 'function',
+                function: {
+                  name: 'read_workspace_script',
+                  arguments: JSON.stringify({
+                    script_id: 'att_big_1',
+                    start_line: 200,
+                    end_line: 240,
+                  }),
+                },
+              },
+            ],
+          },
+        },
+        {
+          ok: true,
+          message: {
+            role: 'assistant',
+            content: 'Inspecionei o trecho intermediário (ETAPA_200 a ETAPA_237) e o marcador final do script grande.',
+          },
+        },
+      ],
+      capturedCalls
+    );
+
+    const msg = await runAiAgentTurn({
+      history: [],
+      userPrompt: 'Analise toda a procedure anexada, inclusive o meio dela.',
+      attachments: [attRes.file],
+      context: { databases: [], activeDb: null },
+      aiClient,
+      config: createBaseConfig(),
+      executeSql: async () => makeQueryResult(),
+    });
+
+    // Prompt explicitly alerts about omitted range & tool command instead of silent slice
+    const firstUserWire = String(capturedCalls[0].messages[capturedCalls[0].messages.length - 1].content);
+    assert.match(firstUserWire, /SCRIPT GRANDE/);
+    assert.match(firstUserWire, /read_workspace_script/);
+
+    // Tool returned the exact requested middle lines
+    const toolMsg = capturedCalls[1].messages.find((m) => m.role === 'tool');
+    assert.ok(toolMsg);
+    const toolPayload = JSON.parse(String(toolMsg.content));
+    assert.equal(toolPayload.ok, true);
+    assert.equal(toolPayload.startLine, 200);
+    assert.equal(toolPayload.endLine, 240);
+    assert.match(toolPayload.content, /ETAPA_200/);
+    assert.match(msg.content, /ETAPA_200/);
+  });
+
+  it('Scenario D: performs multi-step database procedure investigation (source + dependencies + table) with human-readable steps', async () => {
+    const db = createSampleDb();
+    const liveStepsSnapshots: number[] = [];
+
+    const aiClient = createMockAiClient([
+      {
+        ok: true,
+        message: {
+          role: 'assistant',
+          content: 'Vou ler o código da procedure SP_CALCULAR_SALDO, mapear suas dependências e verificar a tabela PEDIDOS.',
+          tool_calls: [
+            {
+              id: 'tc_src',
+              type: 'function',
+              function: {
+                name: 'get_object_source',
+                arguments: JSON.stringify({ category: 'PROCEDURE', object_name: 'SP_CALCULAR_SALDO' }),
+              },
+            },
+            {
+              id: 'tc_dep',
+              type: 'function',
+              function: {
+                name: 'find_object_dependencies',
+                arguments: JSON.stringify({ object_name: 'SP_CALCULAR_SALDO' }),
+              },
+            },
+            {
+              id: 'tc_tbl',
+              type: 'function',
+              function: {
+                name: 'describe_table',
+                arguments: JSON.stringify({ table_name: 'PEDIDOS' }),
+              },
+            },
+          ],
+        },
+      },
+      {
+        ok: true,
+        message: {
+          role: 'assistant',
+          content:
+            '### O que foi analisado\nCódigo-fonte da procedure `SP_CALCULAR_SALDO`, dependências e estrutura de `PEDIDOS`.\n\n### Resultado\nA procedure consulta `PEDIDOS` por `CLIENTE_ID`, mas não há índice explícito em `CLIENTE_ID` além da FK.',
+        },
+      },
+    ]);
+
+    const msg = await runAiAgentTurn({
+      history: [],
+      userPrompt: 'Analise a procedure SP_CALCULAR_SALDO e verifique problemas.',
+      context: { databases: [db], activeDb: db },
+      aiClient,
+      config: createBaseConfig(),
+      executeSql: async () => makeQueryResult(),
+      onStepUpdate: (steps) => liveStepsSnapshots.push(steps.length),
+    });
+
+    assert.equal(msg.activityNotes?.length, 1);
+    assert.equal(msg.steps?.length, 3);
+    assert.ok(liveStepsSnapshots.length >= 3);
+    assert.match(msg.steps![0].label, /Lendo código da procedure SP_CALCULAR_SALDO/i);
+    assert.match(msg.steps![1].label, /Verificando dependências de SP_CALCULAR_SALDO/i);
+    assert.match(msg.steps![2].label, /Analisando estrutura da tabela PEDIDOS/i);
+    assert.match(msg.content, /SP_CALCULAR_SALDO/);
+  });
+
+  it('Scenario E: proposes UPDATE mutation with impacts, blocks execution until approval, and audits approval', async () => {
+    const db = createSampleDb();
+    let executedCount = 0;
+    const audits: AiAuditEntry[] = [];
+
+    const executeSql: ExecuteDbSqlFn = async () => {
+      executedCount++;
+      return makeQueryResult({ statementType: 'UPDATE', rowsAffected: 1, message: '1 registro atualizado.' });
+    };
+
+    const aiClient = createMockAiClient([
+      {
+        ok: true,
+        message: {
+          role: 'assistant',
+          content: 'Vou preparar o comando UPDATE com segurança para sua revisão antes de executar.',
+          tool_calls: [
+            {
+              id: 'tc_upd',
+              type: 'function',
+              function: {
+                name: 'propose_sql_operation',
+                arguments: JSON.stringify({
+                  sql: 'UPDATE CLIENTES SET SALDO = 0 WHERE ID = 10',
+                  explanation: 'Zera o saldo apenas do cliente ID = 10.',
+                  impacts: 'Altera 1 registro na tabela CLIENTES.',
+                }),
+              },
+            },
+          ],
+        },
+      },
+      {
+        ok: true,
+        message: {
+          role: 'assistant',
+          content: 'Preparei a atualização abaixo. Nenhum dado foi modificado ainda — revise e aprove para executar.',
+        },
+      },
+    ]);
+
+    const msg = await runAiAgentTurn({
+      history: [],
+      userPrompt: 'Zere o saldo do cliente 10',
+      context: { databases: [db], activeDb: db },
+      aiClient,
+      config: createBaseConfig(),
+      executeSql,
+    });
+
+    assert.equal(executedCount, 0, 'UPDATE must NEVER execute prior to explicit user approval');
+    assert.equal(msg.proposals?.length, 1);
+    assert.equal(msg.proposals![0].status, 'PENDING');
+    assert.equal(msg.proposals![0].classification.category, 'CATEGORY_2_MUTATE');
+    assert.match(msg.proposals![0].impactsText || '', /1 registro/);
+
+    const approved = await executeApprovedProposal({
+      proposal: msg.proposals![0],
+      executeSql,
+      onAuditRecorded: (a) => audits.push(a),
+    });
+    assert.equal(executedCount, 1);
+    assert.equal(approved.status, 'EXECUTED');
+    assert.equal(audits[0].status, 'APPROVED_EXECUTED');
+  });
+
+  it('Scenario F: handles provider errors and empty responses honestly without ever returning fake "Concluído."', async () => {
+    const db = createSampleDb();
+
+    // F1: Provider HTTP/API failure
+    const failingClient = createMockAiClient([
+      { ok: false, error: 'HTTP 503 — Provedor temporariamente indisponível.' },
+    ]);
+    const errMsg = await runAiAgentTurn({
+      history: [],
+      userPrompt: 'Liste as tabelas',
+      context: { databases: [db], activeDb: db },
+      aiClient: failingClient,
+      config: createBaseConfig(),
+      executeSql: async () => makeQueryResult(),
+    });
+    assert.ok(errMsg.error);
+    assert.match(errMsg.error!, /503/);
+    assert.notEqual(errMsg.content, 'Concluído.');
+
+    // F2: Empty response after tools + empty finalization -> explicit error, NEVER "Concluído."
+    const emptyAfterToolsClient = createMockAiClient([
+      {
+        ok: true,
+        message: {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            { id: 'tc1', type: 'function', function: { name: 'list_objects', arguments: '{"category":"TABLE"}' } },
+          ],
+        },
+      },
+      { ok: true, message: { role: 'assistant', content: '' } },
+      { ok: true, message: { role: 'assistant', content: '' } },
+    ]);
+    const emptyMsg = await runAiAgentTurn({
+      history: [],
+      userPrompt: 'Analise as tabelas',
+      context: { databases: [db], activeDb: db },
+      aiClient: emptyAfterToolsClient,
+      config: createBaseConfig(),
+      executeSql: async () => makeQueryResult(),
+    });
+    assert.ok(emptyMsg.error, 'Empty response must surface an explicit error');
+    assert.equal(emptyMsg.content, '');
+    assert.notEqual(emptyMsg.content, 'Concluído.');
+
+    // F3: Empty response after tools recovered by controlled finalization call
+    const recoveredClient = createMockAiClient([
+      {
+        ok: true,
+        message: {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            { id: 'tc1', type: 'function', function: { name: 'list_objects', arguments: '{"category":"TABLE"}' } },
+          ],
+        },
+      },
+      { ok: true, message: { role: 'assistant', content: '' } },
+      { ok: true, message: { role: 'assistant', content: 'Encontrei 2 tabelas: CLIENTES e PEDIDOS.' } },
+    ]);
+    const recoveredMsg = await runAiAgentTurn({
+      history: [],
+      userPrompt: 'Quais tabelas existem?',
+      context: { databases: [db], activeDb: db },
+      aiClient: recoveredClient,
+      config: createBaseConfig(),
+      executeSql: async () => makeQueryResult(),
+    });
+    assert.equal(recoveredMsg.error, undefined);
+    assert.match(recoveredMsg.content, /CLIENTES e PEDIDOS/);
+  });
+
+  it('Scenario G: preserves conversation continuity so a 2nd script edit builds on v2 modified, NOT v1 original', async () => {
+    const v1Sql = 'CREATE OR ALTER PROCEDURE SP_CONTA\nAS\nBEGIN\n  /* V1 */\nEND';
+    const v2Sql = 'CREATE OR ALTER PROCEDURE SP_CONTA\nAS\nBEGIN\n  /* V2: COALESCE */\nEND';
+    const v3Sql = 'CREATE OR ALTER PROCEDURE SP_CONTA\nAS\nBEGIN\n  /* V2: COALESCE */\n  /* V3: EXCEPTION */\nEND';
+
+    const attRes = validateAndBuildAttachment({
+      id: 'att_conta_v1',
+      name: 'SP_CONTA.sql',
+      content: v1Sql,
+    });
+    assert.equal(attRes.ok, true);
+    if (!attRes.ok) return;
+
+    // Turn 1 produces v2
+    const turn1Client = createMockAiClient([
+      {
+        ok: true,
+        message: {
+          role: 'assistant',
+          content: 'Aplicando primeiro ajuste na SP_CONTA.',
+          tool_calls: [
+            {
+              id: 'tc_v2',
+              type: 'function',
+              function: {
+                name: 'deliver_script_artifact',
+                arguments: JSON.stringify({
+                  kind: 'modified',
+                  based_on_script_id: 'att_conta_v1',
+                  content: v2Sql,
+                  changes_summary: 'Adicionado COALESCE.',
+                }),
+              },
+            },
+          ],
+        },
+      },
+      { ok: true, message: { role: 'assistant', content: 'Versão v2 entregue.' } },
+    ]);
+
+    const turn1Assistant = await runAiAgentTurn({
+      history: [],
+      userPrompt: 'Adicione COALESCE na SP_CONTA.',
+      attachments: [attRes.file],
+      context: { databases: [], activeDb: null },
+      aiClient: turn1Client,
+      config: createBaseConfig(),
+      executeSql: async () => makeQueryResult(),
+    });
+    assert.equal(turn1Assistant.artifacts?.[0].version, 2);
+
+    // Turn 2 asks for a second modification WITHOUT re-attaching the file
+    const historyAfterTurn1 = [
+      {
+        id: 'u1',
+        role: 'user' as const,
+        content: 'Adicione COALESCE na SP_CONTA.',
+        attachments: [attRes.file],
+        timestamp: new Date().toISOString(),
+      },
+      turn1Assistant,
+    ];
+
+    const capturedTurn2: Array<Parameters<AiServiceClient['chat']>[0]> = [];
+    const turn2Client = createMockAiClient(
+      [
+        {
+          ok: true,
+          message: {
+            role: 'assistant',
+            content: 'Vou partir da versão modificada (v2) e adicionar o bloco de exceção.',
+            tool_calls: [
+              {
+                id: 'tc_v3',
+                type: 'function',
+                function: {
+                  name: 'deliver_script_artifact',
+                  arguments: JSON.stringify({
+                    kind: 'modified',
+                    // Even if model refers to original filename, registry resolves to LATEST (v2)!
+                    based_on_script_id: 'SP_CONTA.sql',
+                    content: v3Sql,
+                    changes_summary: 'Adicionado tratamento de exceção mantendo COALESCE da v2.',
+                  }),
+                },
+              },
+            ],
+          },
+        },
+        { ok: true, message: { role: 'assistant', content: 'Versão v3 gerada sobre a v2.' } },
+      ],
+      capturedTurn2
+    );
+
+    const turn2Assistant = await runAiAgentTurn({
+      history: historyAfterTurn1,
+      userPrompt: 'Agora adicione tratamento de exceção nela.',
+      context: { databases: [], activeDb: null },
+      aiClient: turn2Client,
+      config: createBaseConfig(),
+      executeSql: async () => makeQueryResult(),
+    });
+
+    assert.equal(turn2Assistant.artifacts?.length, 1);
+    const artV3 = turn2Assistant.artifacts![0];
+    assert.equal(artV3.version, 3);
+    assert.equal(artV3.filename, 'SP_CONTA_v3.sql');
+    assert.equal(artV3.basedOnVersion, 2, 'Second edit MUST build on v2, never revert to v1');
+    assert.equal(artV3.originalContent, v2Sql, 'Diff base MUST be v2 content');
+    assert.match(String(capturedTurn2[0].messages[0].content), /VERSÃO MAIS RECENTE/);
+  });
+
+  it('Scenario H: cleanly interrupts operation on AbortController cancellation without claiming completion', async () => {
+    const db = createSampleDb();
+    const controller = new AbortController();
+
+    const slowClient: AiServiceClient = {
+      async getConfig() {
+        return { ok: true, config: createBaseConfig() };
+      },
+      async setConfig() {
+        return { ok: true, config: createBaseConfig() };
+      },
+      async testConnection() {
+        return { ok: true };
+      },
+      async listModels() {
+        return { ok: true, models: [] };
+      },
+      async cancelRequest() {
+        return { ok: true, canceled: true };
+      },
+      async chat(payload) {
+        return new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            resolve({ ok: true, message: { role: 'assistant', content: 'Resposta tardia' } });
+          }, 5000);
+          payload.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            resolve({ ok: false, canceled: true, error: 'Cancelado' });
+          });
+        });
+      },
+    };
+
+    const turnPromise = runAiAgentTurn({
+      history: [],
+      userPrompt: 'Faça uma análise pesada',
+      context: { databases: [db], activeDb: db },
+      aiClient: slowClient,
+      config: createBaseConfig(),
+      executeSql: async () => makeQueryResult(),
+      signal: controller.signal,
+    });
+
+    setTimeout(() => controller.abort(), 25);
+    const msg = await turnPromise;
+
+    assert.equal(msg.canceled, true);
+    assert.match(msg.content, /cancelada/i);
+    assert.ok(!/Concluído\./i.test(msg.content), 'Canceled turn must never claim completion');
+  });
+});
+

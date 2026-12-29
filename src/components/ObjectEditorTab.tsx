@@ -40,6 +40,7 @@ import {
 import { createPsqlDebugSessionAsync, formatParamDefaultForInput } from '../engine/psqlDebugger';
 import { trackTelemetryEvent } from '../engine/telemetry';
 import { quoteSqlIdentifier } from '../engine/databaseProfile';
+import { handleSimpleGridScrollKeyDown } from '../engine/dataGridNavigation';
 import {
   formatDebugVariableDisplay,
   isDateType,
@@ -1400,7 +1401,11 @@ export const ObjectEditorTab: React.FC<ObjectEditorTabProps> = ({
             </div>
           )}
           {viewTab === 'DATA' && viewData && (
-            <div className="border border-slate-200 dark:border-slate-800 rounded-md overflow-auto">
+            <div
+              tabIndex={0}
+              onKeyDown={(e) => handleSimpleGridScrollKeyDown(e, e.currentTarget)}
+              className="border border-slate-200 dark:border-slate-800 rounded-md overflow-auto focus:outline-none focus-visible:ring-1 focus-visible:ring-blue-500/50"
+            >
               <table className="w-full text-left border-collapse text-xs">
                 <thead className="bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 font-mono">
                   <tr>

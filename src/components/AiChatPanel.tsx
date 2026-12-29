@@ -9,10 +9,14 @@ import {
   Code2,
   Copy,
   Database,
+  Download,
+  FileCode2,
   History,
   Loader2,
+  Paperclip,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Send,
   Settings,
@@ -20,9 +24,9 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
-  Square,
   Table2,
   Trash2,
+  Upload,
   X,
   XCircle,
 } from 'lucide-react';
@@ -42,6 +46,13 @@ import {
   saveAiConversations,
 } from '../engine/aiAgent';
 import { ActiveWorkspaceContext } from '../engine/aiDbContext';
+import {
+  AiAttachedFile,
+  AiScriptArtifact,
+  formatBytesCompact,
+  SUPPORTED_SCRIPT_EXTENSIONS,
+  validateAttachmentBatch,
+} from '../engine/aiScripts';
 import { getAiService } from '../engine/aiService';
 import {
   AiAuditEntry,
@@ -53,6 +64,8 @@ import {
 import { DesktopAiConfig } from '../engine/autoUpdater';
 import { getSqlTokenClass, tokenizeSqlByLine } from '../engine/sqlHighlighter';
 import { TransactionState } from '../engine/types';
+import { AiActivityTracker } from './AiActivityTracker';
+import { AiScriptArtifactCard } from './AiScriptArtifactCard';
 
 interface AiChatPanelProps {
   context: ActiveWorkspaceContext;
@@ -60,7 +73,7 @@ interface AiChatPanelProps {
   txState?: TransactionState;
   onCommit?: (dbId: string) => void | Promise<void>;
   onRollback?: (dbId: string) => void | Promise<void>;
-  onApplySqlToEditor: (sql: string, target?: 'active' | 'new') => void;
+  onApplySqlToEditor: (sql: string, target?: 'active' | 'new' | 'replace', title?: string) => void;
   onRefreshMetadata: (dbId: string) => void;
   onOpenSettings: () => void;
   onClose: () => void;
@@ -83,16 +96,43 @@ const DEFAULT_FALLBACK_CONFIG: DesktopAiConfig = {
   autoExecuteReadOnly: true,
 };
 
+const FILE_INPUT_ACCEPT = SUPPORTED_SCRIPT_EXTENSIONS.join(',');
+
+function toUtf8Base64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+function triggerBrowserFileDownload(filename: string, content: string): void {
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function HighlightedSqlBlock({
   sql,
   onCopy,
   onApply,
   onRun,
+  onSave,
 }: {
   sql: string;
   onCopy: (text: string) => void;
   onApply?: (sql: string) => void;
   onRun?: (sql: string) => void;
+  onSave?: (sql: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const lines = useMemo(() => tokenizeSqlByLine(sql), [sql]);
@@ -107,24 +147,35 @@ function HighlightedSqlBlock({
   return (
     <div className="my-2 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 overflow-hidden">
       <div className="px-2 py-1 bg-slate-100/90 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-[10px]">
-        <span className="font-mono font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
-          SQL · {safety.operationType}
+        <span className="font-mono font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider truncate">
+          SQL · {safety.operationType} · {lines.length}L
         </span>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={handleCopy}
-            className="px-1.5 py-0.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center gap-1 transition-colors"
+            className="px-1.5 py-0.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center gap-1 whitespace-nowrap transition-colors"
             title="Copiar SQL"
           >
             {copied ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
             <span>{copied ? 'Copiado' : 'Copiar'}</span>
           </button>
+          {onSave && (
+            <button
+              type="button"
+              onClick={() => onSave(sql)}
+              className="px-1.5 py-0.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center gap-1 whitespace-nowrap transition-colors"
+              title="Salvar SQL em arquivo"
+            >
+              <Download className="w-3 h-3" />
+              <span>Salvar</span>
+            </button>
+          )}
           {onApply && (
             <button
               type="button"
               onClick={() => onApply(sql)}
-              className="px-1.5 py-0.5 rounded hover:bg-blue-100 dark:hover:bg-blue-950/60 text-blue-700 dark:text-blue-300 flex items-center gap-1 transition-colors"
+              className="px-1.5 py-0.5 rounded hover:bg-blue-100 dark:hover:bg-blue-950/60 text-blue-700 dark:text-blue-300 flex items-center gap-1 whitespace-nowrap transition-colors"
               title="Inserir no Editor SQL"
             >
               <Code2 className="w-3 h-3" />
@@ -135,12 +186,12 @@ function HighlightedSqlBlock({
             <button
               type="button"
               onClick={() => onRun(sql)}
-              className={`px-1.5 py-0.5 rounded flex items-center gap-1 font-medium transition-colors ${
+              className={`px-1.5 py-0.5 rounded flex items-center gap-1 font-medium whitespace-nowrap transition-colors ${
                 safety.category === 'CATEGORY_3_DESTRUCTIVE'
                   ? 'hover:bg-red-100 dark:hover:bg-red-950/60 text-red-700 dark:text-red-300'
                   : safety.category === 'CATEGORY_2_MUTATE'
-                  ? 'hover:bg-amber-100 dark:hover:bg-amber-950/60 text-amber-800 dark:text-amber-300'
-                  : 'hover:bg-emerald-100 dark:hover:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                    ? 'hover:bg-amber-100 dark:hover:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                    : 'hover:bg-emerald-100 dark:hover:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
               }`}
               title={
                 safety.category === 'CATEGORY_1_READ'
@@ -154,19 +205,24 @@ function HighlightedSqlBlock({
           )}
         </div>
       </div>
-      <pre className="p-2 overflow-x-auto text-[11px] leading-[1.45] font-mono text-slate-800 dark:text-slate-200">
+      <div className="py-1.5 overflow-x-auto max-h-64 text-[10.5px] leading-[1.45] font-mono text-slate-800 dark:text-slate-200">
         {lines.map((tokens, lineIdx) => (
-          <div key={lineIdx} className="whitespace-pre">
-            {tokens.length === 0
-              ? ' '
-              : tokens.map((tok, tokIdx) => (
-                  <span key={tokIdx} className={getSqlTokenClass(tok.type)}>
-                    {tok.value}
-                  </span>
-                ))}
+          <div key={lineIdx} className="flex whitespace-pre">
+            <span className="w-8 px-1.5 text-right select-none text-slate-400 dark:text-slate-600 tabular-nums shrink-0">
+              {lineIdx + 1}
+            </span>
+            <span className="pr-3">
+              {tokens.length === 0
+                ? ' '
+                : tokens.map((tok, tokIdx) => (
+                    <span key={tokIdx} className={getSqlTokenClass(tok.type)}>
+                      {tok.value}
+                    </span>
+                  ))}
+            </span>
           </div>
         ))}
-      </pre>
+      </div>
     </div>
   );
 }
@@ -211,11 +267,13 @@ function MessageMarkdownContent({
   onCopy,
   onApplySql,
   onRunSql,
+  onSaveSql,
 }: {
   content: string;
   onCopy: (text: string) => void;
   onApplySql: (sql: string) => void;
   onRunSql: (sql: string) => void;
+  onSaveSql: (sql: string) => void;
 }) {
   const segments = useMemo(() => {
     const out: Array<{ kind: 'text' | 'code'; lang?: string; body: string }> = [];
@@ -249,6 +307,7 @@ function MessageMarkdownContent({
                 onCopy={onCopy}
                 onApply={onApplySql}
                 onRun={onRunSql}
+                onSave={onSaveSql}
               />
             );
           }
@@ -268,6 +327,16 @@ function MessageMarkdownContent({
             {lines.map((line, lIdx) => {
               const trimmed = line.trim();
               if (!trimmed) return <div key={lIdx} className="h-1" />;
+              if (trimmed.startsWith('> ')) {
+                return (
+                  <div
+                    key={lIdx}
+                    className="px-2.5 py-1.5 rounded border border-amber-200 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/30 text-[11px] text-amber-950 dark:text-amber-200"
+                  >
+                    {renderInlineMarkdown(trimmed.slice(2))}
+                  </div>
+                );
+              }
               if (trimmed.startsWith('### ')) {
                 return (
                   <h4 key={lIdx} className="font-semibold text-[12px] text-slate-900 dark:text-slate-100 pt-1">
@@ -289,6 +358,19 @@ function MessageMarkdownContent({
                     <span>{renderInlineMarkdown(trimmed.replace(/^[-*]\s+/, ''))}</span>
                   </div>
                 );
+              }
+              if (/^\d+\.\s+/.test(trimmed)) {
+                const numMatch = trimmed.match(/^(\d+\.)\s+(.*)$/);
+                if (numMatch) {
+                  return (
+                    <div key={lIdx} className="flex items-start gap-1.5 pl-1">
+                      <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 shrink-0 tabular-nums">
+                        {numMatch[1]}
+                      </span>
+                      <span>{renderInlineMarkdown(numMatch[2])}</span>
+                    </div>
+                  );
+                }
               }
               return <p key={lIdx}>{renderInlineMarkdown(line)}</p>;
             })}
@@ -325,7 +407,7 @@ function InlineQueryResultCard({
         <button
           type="button"
           onClick={() => onOpenInEditor(res.sql)}
-          className="text-blue-700 dark:text-blue-400 hover:underline shrink-0"
+          className="text-blue-700 dark:text-blue-400 hover:underline shrink-0 whitespace-nowrap"
         >
           Abrir no SQL
         </button>
@@ -558,7 +640,7 @@ function QuestionOptionsCard({
           <div className="px-2 py-1.5 rounded bg-white/80 dark:bg-slate-900/70 border border-blue-200/80 dark:border-blue-800/60 text-slate-700 dark:text-slate-200 flex items-center gap-1.5 text-[11px]">
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
             <span>
-              Respondido: <strong>{prompt.answeredText || 'Concluído'}</strong>
+              Respondido: <strong>{prompt.answeredText || 'Confirmado'}</strong>
             </span>
           </div>
         )}
@@ -724,7 +806,7 @@ function SqlProposalCard({
                 data-testid="ai-proposal-cancel-btn"
                 onClick={() => onCancel(proposal)}
                 disabled={submitting}
-                className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium text-[11px]"
+                className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium text-[11px] whitespace-nowrap"
               >
                 Cancelar
               </button>
@@ -733,7 +815,7 @@ function SqlProposalCard({
                 data-testid="ai-proposal-approve-btn"
                 onClick={() => void handleConfirm()}
                 disabled={!canApprove}
-                className={`px-3 py-1 rounded font-semibold text-[11px] text-white flex items-center gap-1.5 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                className={`px-3 py-1 rounded font-semibold text-[11px] text-white flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                   isDestructive
                     ? 'bg-red-700 hover:bg-red-800'
                     : 'bg-amber-600 hover:bg-amber-700 dark:bg-amber-600 dark:hover:bg-amber-500'
@@ -869,16 +951,35 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
   const [auditEntries, setAuditEntries] = useState<AiAuditEntry[]>(() => loadAiAuditLog());
 
   const [input, setInput] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<AiAttachedFile[]>([]);
+  const [attachmentErrors, setAttachmentErrors] = useState<string[]>([]);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+
   const [isSending, setIsSending] = useState(false);
   const [liveSteps, setLiveSteps] = useState<AiToolStep[]>([]);
+  const [liveActivityNotes, setLiveActivityNotes] = useState<string[]>([]);
+  const [livePhase, setLivePhase] = useState<string>('');
+  const [liveArtifacts, setLiveArtifacts] = useState<AiScriptArtifact[]>([]);
+
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragCounterRef = useRef(0);
   const lastProcessedQueuedIdRef = useRef<string | null>(null);
 
   const activeConversation = useMemo(
     () => conversations.find((c) => c.id === activeConvId) || conversations[0],
     [conversations, activeConvId]
   );
+
+  const trackedScriptCount = useMemo(() => {
+    if (!activeConversation) return 0;
+    let count = 0;
+    for (const m of activeConversation.messages) {
+      count += (m.attachments?.length || 0) + (m.artifacts?.length || 0);
+    }
+    return count;
+  }, [activeConversation]);
 
   // Sync AI config on mount and whenever settings modal saves
   useEffect(() => {
@@ -903,7 +1004,14 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     if (viewMode === 'chat' && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [activeConversation?.messages.length, liveSteps.length, isSending, viewMode]);
+  }, [
+    activeConversation?.messages.length,
+    liveSteps.length,
+    liveActivityNotes.length,
+    liveArtifacts.length,
+    isSending,
+    viewMode,
+  ]);
 
   const copyText = useCallback((text: string) => {
     try {
@@ -930,6 +1038,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     const fresh = createEmptyConversation(context.activeDb?.alias);
     setConversations((prev) => [fresh, ...prev]);
     setActiveConvId(fresh.id);
+    setPendingAttachments([]);
+    setAttachmentErrors([]);
     setShowConvDropdown(false);
     setViewMode('chat');
   };
@@ -950,27 +1060,161 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     });
   };
 
+  const ingestFiles = useCallback(
+    async (fileList: FileList | File[]) => {
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+
+      const loaded: Array<{ name: string; content: string; sizeBytes: number }> = [];
+      const readErrors: string[] = [];
+
+      for (const file of files) {
+        try {
+          const content = await file.text();
+          loaded.push({ name: file.name, content, sizeBytes: file.size });
+        } catch {
+          readErrors.push(`Não foi possível ler o arquivo "${file.name}".`);
+        }
+      }
+
+      const { accepted, errors } = validateAttachmentBatch(pendingAttachments, loaded);
+      if (accepted.length > 0) {
+        setPendingAttachments((prev) => [...prev, ...accepted]);
+      }
+      const allErrors = [...readErrors, ...errors];
+      setAttachmentErrors(allErrors);
+    },
+    [pendingAttachments]
+  );
+
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files.length > 0) {
+      void ingestFiles(e.target.files);
+    }
+    e.target.value = '';
+  };
+
+  const handleDragEnter = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current += 1;
+    if (e.dataTransfer?.types?.includes('Files')) {
+      setIsDraggingOver(true);
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+    if (dragCounterRef.current === 0) {
+      setIsDraggingOver(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current = 0;
+    setIsDraggingOver(false);
+    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      void ingestFiles(e.dataTransfer.files);
+    }
+  };
+
+  const handleRemovePendingAttachment = (id: string) => {
+    setPendingAttachments((prev) => prev.filter((a) => a.id !== id));
+  };
+
+  const saveScriptToDisk = useCallback(
+    async (filename: string, content: string): Promise<{ saved: boolean; savedFileName?: string }> => {
+      try {
+        if (window.ibforgeDesktop?.files?.saveSqlAs) {
+          const res = await window.ibforgeDesktop.files.saveSqlAs(filename, toUtf8Base64(content));
+          if (res?.ok && !res.canceled) {
+            return { saved: true, savedFileName: res.fileName || filename };
+          }
+          return { saved: false };
+        }
+        triggerBrowserFileDownload(filename, content);
+        return { saved: true, savedFileName: filename };
+      } catch {
+        triggerBrowserFileDownload(filename, content);
+        return { saved: true, savedFileName: filename };
+      }
+    },
+    []
+  );
+
+  const handleSaveArtifact = useCallback(
+    async (artifact: AiScriptArtifact) => {
+      const outcome = await saveScriptToDisk(artifact.filename, artifact.content);
+      if (!outcome.saved) return;
+      updateActiveConversation((conv) => ({
+        ...conv,
+        messages: conv.messages.map((m) =>
+          m.artifacts?.some((a) => a.id === artifact.id)
+            ? {
+                ...m,
+                artifacts: m.artifacts.map((a) =>
+                  a.id === artifact.id
+                    ? { ...a, savedToDisk: true, savedFileName: outcome.savedFileName }
+                    : a
+                ),
+              }
+            : m
+        ),
+      }));
+    },
+    [saveScriptToDisk, updateActiveConversation]
+  );
+
   const handleSendMessage = useCallback(
-    async (promptOverride?: string) => {
-      const text = (promptOverride ?? input).trim();
-      if (!text || isSending) return;
+    async (promptOverride?: string, attachmentsOverride?: AiAttachedFile[]) => {
+      const attachmentsToSend = attachmentsOverride ?? pendingAttachments;
+      const rawText = (promptOverride ?? input).trim();
+      if ((!rawText && attachmentsToSend.length === 0) || isSending) return;
+
+      const effectiveText =
+        rawText ||
+        (attachmentsToSend.length === 1
+          ? `Analise o script anexado (${attachmentsToSend[0].name}).`
+          : `Analise os ${attachmentsToSend.length} arquivos anexados.`);
 
       setViewMode('chat');
-      if (!promptOverride) setInput('');
+      if (promptOverride === undefined) {
+        setInput('');
+      }
+      if (attachmentsOverride === undefined) {
+        setPendingAttachments([]);
+        setAttachmentErrors([]);
+      }
       setIsSending(true);
       setLiveSteps([]);
+      setLiveActivityNotes([]);
+      setLiveArtifacts([]);
+      setLivePhase('Analisando solicitação...');
 
       const userMsg: AiChatUiMessage = {
         id: `u_${Date.now().toString(36)}`,
         role: 'user',
-        content: text,
+        content: effectiveText,
+        attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
         timestamp: new Date().toISOString(),
       };
 
       const prevHistory = activeConversation?.messages || [];
+      const convTitleCandidate =
+        rawText || attachmentsToSend[0]?.name || 'Nova conversa';
+
       updateActiveConversation((conv) => ({
         ...conv,
-        title: conv.messages.length === 0 ? text.slice(0, 44) : conv.title,
+        title: conv.messages.length === 0 ? convTitleCandidate.slice(0, 44) : conv.title,
         updatedAt: new Date().toISOString(),
         databaseAlias: context.activeDb?.alias || conv.databaseAlias,
         messages: [...conv.messages, userMsg],
@@ -982,12 +1226,16 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       try {
         const assistantMsg = await runAiAgentTurn({
           history: prevHistory,
-          userPrompt: text,
+          userPrompt: effectiveText,
+          attachments: attachmentsToSend,
           context,
           aiClient: aiService,
           config,
           executeSql,
           onStepUpdate: (steps) => setLiveSteps(steps),
+          onActivityNote: (notes) => setLiveActivityNotes(notes),
+          onArtifactReady: (arts) => setLiveArtifacts(arts),
+          onPhaseChange: (phase) => setLivePhase(phase),
           onAuditRecorded: handleAuditRecorded,
           signal: controller.signal,
         });
@@ -1017,6 +1265,9 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         abortRef.current = null;
         setIsSending(false);
         setLiveSteps([]);
+        setLiveActivityNotes([]);
+        setLiveArtifacts([]);
+        setLivePhase('');
       }
     },
     [
@@ -1028,6 +1279,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
       handleAuditRecorded,
       input,
       isSending,
+      pendingAttachments,
       updateActiveConversation,
     ]
   );
@@ -1037,13 +1289,27 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     if (queuedPrompt && queuedPrompt.id !== lastProcessedQueuedIdRef.current && !isSending) {
       lastProcessedQueuedIdRef.current = queuedPrompt.id;
       onConsumeQueuedPrompt?.();
-      void handleSendMessage(queuedPrompt.text);
+      void handleSendMessage(queuedPrompt.text, []);
     }
   }, [queuedPrompt, isSending, onConsumeQueuedPrompt, handleSendMessage]);
 
   const handleCancelGeneration = () => {
     abortRef.current?.abort();
   };
+
+  const handleRetryFromMessage = useCallback(
+    (msgIndex: number) => {
+      if (isSending || !activeConversation) return;
+      for (let i = msgIndex - 1; i >= 0; i--) {
+        const prev = activeConversation.messages[i];
+        if (prev.role === 'user') {
+          void handleSendMessage(prev.content, prev.attachments || []);
+          return;
+        }
+      }
+    },
+    [activeConversation, handleSendMessage, isSending]
+  );
 
   // Run SQL directly clicked on a markdown SQL code block (always passes through 3-tier safety!)
   const handleRunSqlFromCodeBlock = useCallback(
@@ -1259,7 +1525,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             : m
         ),
       }));
-      void handleSendMessage(formattedReply);
+      void handleSendMessage(formattedReply, []);
     },
     [handleSendMessage, updateActiveConversation]
   );
@@ -1295,8 +1561,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
     const items: Array<{ label: string; prompt: string }> = [];
     if (context.activeEditor?.code && context.activeEditor.title) {
       items.push({
-        label: `Explicar ${context.activeEditor.title}`,
-        prompt: `Analise e explique o código atualmente aberto (${context.activeEditor.title}), apontando possíveis bugs ou melhorias de performance no Firebird.`,
+        label: `Analisar ${context.activeEditor.title}`,
+        prompt: `Analise tecnicamente o código atualmente aberto (${context.activeEditor.title}), identifique riscos, bugs silenciosos ou gargalos no Firebird e sugira melhorias.`,
       });
     }
     items.push(
@@ -1309,7 +1575,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
         prompt: 'Consulte a primeira tabela disponível com SELECT FIRST 10 e mostre um resumo dos dados retornados.',
       },
       {
-        label: 'Sugerir índices e otimização',
+        label: 'Revisar índices e performance',
         prompt: 'Analise a estrutura de tabelas e índices do banco ativo e sugira melhorias de performance Firebird.',
       }
     );
@@ -1318,13 +1584,45 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
   const activeDbLabel = context.activeDb?.alias || 'Sem banco ativo';
   const isProd = context.activeDb?.environment === 'PRODUCAO';
+  const canApplyToActiveSql = context.activeEditor?.kind === 'SQL';
 
   return (
     <aside
       data-testid="ai-chat-panel"
       aria-label="Assistente IA Firebird"
-      className="h-full flex flex-col bg-white dark:bg-slate-950 border-l border-slate-200 dark:border-slate-800 select-text overflow-hidden"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className="relative h-full flex flex-col bg-white dark:bg-slate-950 border-l border-slate-200 dark:border-slate-800 select-text overflow-hidden"
     >
+      {/* Drag-and-Drop Overlay */}
+      {isDraggingOver && (
+        <div
+          data-testid="ai-drop-overlay"
+          className="absolute inset-0 z-50 bg-blue-50/95 dark:bg-slate-900/95 border-2 border-dashed border-blue-500 flex flex-col items-center justify-center p-6 text-center pointer-events-none"
+        >
+          <Upload className="w-8 h-8 text-blue-600 dark:text-blue-400 mb-2" />
+          <div className="font-semibold text-sm text-blue-950 dark:text-blue-100">
+            Solte seus scripts aqui
+          </div>
+          <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-1 max-w-xs">
+            Suporte a .sql, .psql, .prc, .trg, .ddl, .vw, .txt, .json e .csv (até 512 KB por arquivo)
+          </p>
+        </div>
+      )}
+
+      {/* Hidden File Input */}
+      <input
+        ref={fileInputRef}
+        data-testid="ai-file-input"
+        type="file"
+        multiple
+        accept={FILE_INPUT_ACCEPT}
+        onChange={handleFileInputChange}
+        className="hidden"
+      />
+
       {/* Top Panel Header */}
       <div className="h-9 px-2.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-1.5 shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
@@ -1377,7 +1675,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                       <div className="truncate text-[11.5px] text-slate-800 dark:text-slate-200">
                         {conv.title}
                       </div>
-                      <div className="text-[10px] text-slate-400">
+                      <div className="text-[10px] text-slate-400 font-mono tabular-nums">
                         {conv.messages.length} msg · {conv.databaseAlias || 'Geral'}
                       </div>
                     </div>
@@ -1445,7 +1743,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
 
       {/* Compact Context Bar */}
       <div className="px-2.5 py-1 bg-slate-50/70 dark:bg-slate-900/60 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-[10.5px] shrink-0">
-        <div className="flex items-center gap-1.5 min-w-0">
+        <div className="flex items-center gap-1.5 min-w-0 font-mono">
           <Database
             className={`w-3 h-3 shrink-0 ${
               context.activeDb?.connected
@@ -1454,12 +1752,12 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             }`}
           />
           <span
-            className={`font-mono font-semibold truncate ${
+            className={`font-semibold truncate ${
               isProd ? 'text-red-700 dark:text-red-400' : 'text-slate-700 dark:text-slate-200'
             }`}
             title={
               context.activeDb
-                ? `${context.activeDb.alias} (${context.activeDb.filePath})`
+                ? `${context.activeDb.alias}`
                 : 'Nenhum banco ativo'
             }
           >
@@ -1468,8 +1766,16 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           {context.activeEditor?.title && (
             <>
               <span className="text-slate-400">·</span>
-              <span className="font-mono text-slate-500 dark:text-slate-400 truncate">
+              <span className="text-slate-500 dark:text-slate-400 truncate">
                 {context.activeEditor.title}
+              </span>
+            </>
+          )}
+          {trackedScriptCount > 0 && (
+            <>
+              <span className="text-slate-400">·</span>
+              <span className="text-blue-700 dark:text-blue-400 shrink-0 tabular-nums">
+                {trackedScriptCount} script{trackedScriptCount > 1 ? 's' : ''}
               </span>
             </>
           )}
@@ -1478,7 +1784,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
           <button
             type="button"
             onClick={onOpenSettings}
-            className="text-[10px] font-semibold text-amber-700 dark:text-amber-400 hover:underline shrink-0"
+            className="text-[10px] font-semibold text-amber-700 dark:text-amber-400 hover:underline shrink-0 whitespace-nowrap"
           >
             Configurar API Key
           </button>
@@ -1535,8 +1841,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                         entry.status === 'APPROVED_EXECUTED' || entry.status === 'AUTO_EXECUTED'
                           ? 'text-emerald-700 dark:text-emerald-400'
                           : entry.status === 'CANCELLED'
-                          ? 'text-slate-500'
-                          : 'text-red-600 dark:text-red-400'
+                            ? 'text-slate-500'
+                            : 'text-red-600 dark:text-red-400'
                       }`}
                     >
                       {entry.status}
@@ -1551,8 +1857,8 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                       {entry.category === 'CATEGORY_3_DESTRUCTIVE'
                         ? 'Cat. 3 (Destrutiva)'
                         : entry.category === 'CATEGORY_2_MUTATE'
-                        ? 'Cat. 2 (Alteração)'
-                        : 'Cat. 1 (Leitura)'}
+                          ? 'Cat. 2 (Alteração)'
+                          : 'Cat. 1 (Leitura)'}
                     </span>
                   </div>
                   {entry.error && (
@@ -1573,11 +1879,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               <div className="py-4 space-y-3">
                 <div className="space-y-1">
                   <h3 className="font-semibold text-[13px] text-slate-900 dark:text-slate-100">
-                    Agente DBA Firebird
+                    Agente de Desenvolvimento &amp; DBA Firebird
                   </h3>
                   <p className="text-[11.5px] text-slate-600 dark:text-slate-400 leading-relaxed">
-                    Inspeciona tabelas, procedures, triggers, views e executa SELECTs reais no banco ativo.
-                    Alterações e comandos destrutivos sempre exigem sua confirmação explícita.
+                    Inspeciona tabelas, procedures, triggers e dependências, analisa ou modifica scripts anexados com comparação (Diff) e executa SELECTs reais. Alterações no banco sempre exigem sua confirmação.
                   </p>
                 </div>
 
@@ -1589,57 +1894,66 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                     <button
                       key={qp.label}
                       type="button"
-                      onClick={() => void handleSendMessage(qp.prompt)}
+                      onClick={() => void handleSendMessage(qp.prompt, [])}
                       className="w-full text-left px-2.5 py-2 rounded border border-slate-200 dark:border-slate-800 hover:border-blue-400 dark:hover:border-blue-700 hover:bg-blue-50/50 dark:hover:bg-blue-950/30 text-[11.5px] text-slate-700 dark:text-slate-200 transition-colors"
                     >
                       {qp.label}
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="w-full text-left px-2.5 py-2 rounded border border-dashed border-slate-300 dark:border-slate-700 hover:border-blue-400 dark:hover:border-blue-600 hover:bg-blue-50/40 dark:hover:bg-blue-950/25 text-[11.5px] text-slate-600 dark:text-slate-300 flex items-center gap-2 transition-colors"
+                  >
+                    <Paperclip className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                    <span>Anexar ou arrastar arquivo .sql / .psql para analisar ou modificar</span>
+                  </button>
                 </div>
               </div>
             )}
 
-            {activeConversation?.messages.map((msg) => (
+            {activeConversation?.messages.map((msg, msgIndex) => (
               <div
                 key={msg.id}
                 data-testid={msg.role === 'user' ? 'ai-msg-user' : 'ai-msg-assistant'}
                 className={
                   msg.role === 'user'
-                    ? 'ml-6 p-2.5 rounded-md bg-blue-600 text-white text-[12px] leading-relaxed'
-                    : 'p-2.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 text-slate-800 dark:text-slate-200 text-[12px] leading-relaxed space-y-2'
+                    ? 'ml-6 p-2.5 rounded-md bg-blue-600 text-white text-[12px] leading-relaxed space-y-2'
+                    : 'p-2.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 text-slate-800 dark:text-slate-200 text-[12px] leading-relaxed space-y-2.5'
                 }
               >
                 {msg.role === 'user' ? (
-                  <div className="whitespace-pre-wrap break-words">{msg.content}</div>
-                ) : (
                   <>
-                    {/* Tool execution steps */}
-                    {msg.steps && msg.steps.length > 0 && (
-                      <div className="space-y-1 pb-1.5 border-b border-slate-200/80 dark:border-slate-800">
-                        {msg.steps.map((st) => (
+                    <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+                    {msg.attachments && msg.attachments.length > 0 && (
+                      <div className="pt-1.5 border-t border-blue-500/70 space-y-1">
+                        {msg.attachments.map((att) => (
                           <div
-                            key={st.id}
-                            className="flex items-center gap-1.5 text-[10.5px] text-slate-600 dark:text-slate-400"
+                            key={att.id}
+                            data-testid="ai-sent-attachment"
+                            className="px-2 py-1 rounded bg-blue-700/70 flex items-center justify-between gap-2 text-[10.5px] font-mono"
                           >
-                            {st.status === 'done' ? (
-                              <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                            ) : st.status === 'blocked' ? (
-                              <ShieldAlert className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
-                            ) : st.status === 'error' ? (
-                              <XCircle className="w-3 h-3 text-red-600 dark:text-red-400 shrink-0" />
-                            ) : (
-                              <Loader2 className="w-3 h-3 animate-spin text-blue-600 shrink-0" />
-                            )}
-                            <span className="truncate">{st.label}</span>
-                            {st.detail && (
-                              <span className="font-mono text-[10px] text-slate-400 truncate">
-                                — {st.detail}
-                              </span>
-                            )}
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <FileCode2 className="w-3.5 h-3.5 shrink-0 text-blue-100" />
+                              <span className="truncate font-medium text-white">{att.name}</span>
+                            </div>
+                            <span className="text-blue-100/90 tabular-nums shrink-0 text-[10px]">
+                              {att.detectedKind ? `${att.detectedKind} · ` : ''}
+                              {att.lineCount}L · {formatBytesCompact(att.sizeBytes)}
+                            </span>
                           </div>
                         ))}
                       </div>
                     )}
+                  </>
+                ) : (
+                  <>
+                    {/* Upfront activity notes & collapsible execution steps */}
+                    <AiActivityTracker
+                      isRunning={false}
+                      steps={msg.steps || []}
+                      activityNotes={msg.activityNotes || []}
+                    />
 
                     {/* Assistant markdown & SQL blocks */}
                     {msg.content && (
@@ -1648,25 +1962,79 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                         onCopy={copyText}
                         onApplySql={(sql) => onApplySqlToEditor(sql, 'active')}
                         onRunSql={(sql) => void handleRunSqlFromCodeBlock(sql)}
+                        onSaveSql={(sql) => void saveScriptToDisk('consulta_ia.sql', sql)}
                       />
                     )}
 
-                    {/* Error notice */}
+                    {/* Delivered Script Artifacts (Copy / Save / Open / Apply / Diff) */}
+                    {msg.artifacts && msg.artifacts.length > 0 && (
+                      <div className="space-y-2">
+                        {msg.artifacts.map((artifact) => (
+                          <AiScriptArtifactCard
+                            key={artifact.id}
+                            artifact={artifact}
+                            canApplyToActiveEditor={canApplyToActiveSql}
+                            onCopy={copyText}
+                            onSaveFile={handleSaveArtifact}
+                            onOpenInNewEditor={(sql, filename) =>
+                              onApplySqlToEditor(sql, 'new', filename)
+                            }
+                            onApplyToActiveEditor={(sql) => onApplySqlToEditor(sql, 'replace')}
+                          />
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Error or Cancellation Notice with Retry */}
                     {msg.error && (
-                      <div className="p-2 rounded bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-red-800 dark:text-red-200 text-[11px] flex items-start gap-1.5">
+                      <div
+                        data-testid="ai-error-banner"
+                        className="p-2 rounded bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-red-800 dark:text-red-200 text-[11px] flex items-start gap-2"
+                      >
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                        <div className="min-w-0 space-y-1">
+                        <div className="min-w-0 flex-1 space-y-1.5">
                           <div className="break-words">{msg.error}</div>
-                          {msg.error.toLowerCase().includes('chave') && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            {msg.error.toLowerCase().includes('chave') && (
+                              <button
+                                type="button"
+                                onClick={onOpenSettings}
+                                className="underline font-semibold text-red-900 dark:text-red-100"
+                              >
+                                Abrir configurações da API Key
+                              </button>
+                            )}
                             <button
                               type="button"
-                              onClick={onOpenSettings}
-                              className="underline font-semibold text-red-900 dark:text-red-100"
+                              data-testid="ai-retry-btn"
+                              disabled={isSending}
+                              onClick={() => handleRetryFromMessage(msgIndex)}
+                              className="px-2 py-0.5 rounded border border-red-300 dark:border-red-700 bg-white dark:bg-slate-900 text-red-800 dark:text-red-200 hover:bg-red-100/60 dark:hover:bg-red-950/60 font-medium inline-flex items-center gap-1 disabled:opacity-50"
                             >
-                              Abrir configurações da API Key
+                              <RefreshCw className="w-3 h-3" />
+                              <span>Tentar novamente</span>
                             </button>
-                          )}
+                          </div>
                         </div>
+                      </div>
+                    )}
+
+                    {msg.canceled && !msg.error && (
+                      <div
+                        data-testid="ai-canceled-banner"
+                        className="px-2 py-1.5 rounded bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-[11px] flex items-center justify-between gap-2"
+                      >
+                        <span>Execução interrompida antes da conclusão.</span>
+                        <button
+                          type="button"
+                          data-testid="ai-retry-btn"
+                          disabled={isSending}
+                          onClick={() => handleRetryFromMessage(msgIndex)}
+                          className="text-blue-700 dark:text-blue-400 hover:underline font-medium inline-flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>Repetir</span>
+                        </button>
                       </div>
                     )}
 
@@ -1704,7 +2072,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                       />
                     ))}
 
-                    <div className="flex items-center justify-between pt-0.5 text-[10px] text-slate-400 font-mono">
+                    <div className="flex items-center justify-between pt-0.5 text-[10px] text-slate-400 font-mono tabular-nums">
                       <span>{msg.model || ''}</span>
                       <span className="flex items-center gap-1">
                         <Clock className="w-2.5 h-2.5" />
@@ -1719,39 +2087,29 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               </div>
             ))}
 
-            {/* Live in-flight processing indicator */}
+            {/* Live in-flight activity indicator + streaming artifacts */}
             {isSending && (
-              <div className="p-2.5 rounded-md border border-blue-200 dark:border-blue-900 bg-blue-50/50 dark:bg-blue-950/30 space-y-1.5 text-[11.5px]">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-blue-800 dark:text-blue-200 font-medium">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                    <span>Consultando IA e contexto Firebird...</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleCancelGeneration}
-                    className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[10.5px] text-slate-700 dark:text-slate-200 hover:bg-slate-100 flex items-center gap-1"
-                  >
-                    <Square className="w-2.5 h-2.5 fill-current" />
-                    Cancelar
-                  </button>
-                </div>
-                {liveSteps.length > 0 && (
-                  <div className="space-y-1 pl-1">
-                    {liveSteps.map((st) => (
-                      <div key={st.id} className="flex items-center gap-1.5 text-[10.5px] text-slate-600 dark:text-slate-300">
-                        {st.status === 'running' ? (
-                          <Loader2 className="w-3 h-3 animate-spin text-blue-600 shrink-0" />
-                        ) : st.status === 'done' ? (
-                          <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
-                        ) : (
-                          <ShieldAlert className="w-3 h-3 text-amber-600 shrink-0" />
-                        )}
-                        <span className="truncate">{st.label}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
+              <div className="space-y-2">
+                <AiActivityTracker
+                  isRunning
+                  phaseLabel={livePhase}
+                  steps={liveSteps}
+                  activityNotes={liveActivityNotes}
+                  onCancel={handleCancelGeneration}
+                />
+                {liveArtifacts.map((artifact) => (
+                  <AiScriptArtifactCard
+                    key={artifact.id}
+                    artifact={artifact}
+                    canApplyToActiveEditor={canApplyToActiveSql}
+                    onCopy={copyText}
+                    onSaveFile={handleSaveArtifact}
+                    onOpenInNewEditor={(sql, filename) =>
+                      onApplySqlToEditor(sql, 'new', filename)
+                    }
+                    onApplyToActiveEditor={(sql) => onApplySqlToEditor(sql, 'replace')}
+                  />
+                ))}
               </div>
             )}
           </div>
@@ -1764,7 +2122,7 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             >
               <div className="flex items-center gap-1.5 min-w-0 text-amber-950 dark:text-amber-200 font-medium">
                 <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-                <span className="truncate">
+                <span className="truncate font-mono tabular-nums">
                   {txState.pendingOps} alteração(ões) pendente(s) · Tx #{txState.txId}
                 </span>
               </div>
@@ -1795,9 +2153,82 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
             </div>
           )}
 
-          {/* Composer */}
+          {/* Composer with File Attachments */}
           <div className="p-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 shrink-0 space-y-1.5">
+            {/* Validation Errors for Rejected Files */}
+            {attachmentErrors.length > 0 && (
+              <div
+                data-testid="ai-attachment-error"
+                className="px-2 py-1.5 rounded border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-200 text-[10.5px] flex items-start justify-between gap-2"
+              >
+                <div className="space-y-0.5 min-w-0">
+                  {attachmentErrors.map((err, i) => (
+                    <div key={i} className="break-words">
+                      {err}
+                    </div>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAttachmentErrors([])}
+                  aria-label="Fechar aviso de anexo"
+                  className="p-0.5 text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 rounded shrink-0"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            )}
+
+            {/* Pending Attached Files Strip */}
+            {pendingAttachments.length > 0 && (
+              <div
+                data-testid="ai-pending-attachments"
+                className="space-y-1 max-h-28 overflow-y-auto"
+              >
+                {pendingAttachments.map((att) => (
+                  <div
+                    key={att.id}
+                    data-testid="ai-pending-attachment-item"
+                    className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 flex items-center justify-between gap-2 text-[10.5px]"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0 font-mono">
+                      <FileCode2 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                      <span className="font-medium text-slate-800 dark:text-slate-100 truncate">
+                        {att.name}
+                      </span>
+                      <span className="text-slate-400 dark:text-slate-500 tabular-nums shrink-0 text-[10px]">
+                        · {att.detectedKind ? `${att.detectedKind} · ` : ''}
+                        {att.lineCount}L · {formatBytesCompact(att.sizeBytes)}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="ai-remove-attachment-btn"
+                      onClick={() => handleRemovePendingAttachment(att.id)}
+                      title={`Remover ${att.name}`}
+                      aria-label={`Remover ${att.name}`}
+                      className="p-0.5 rounded text-slate-400 hover:text-red-600 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
             <div className="flex items-end gap-1.5">
+              <button
+                type="button"
+                data-testid="ai-attach-file-btn"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isSending}
+                title="Anexar arquivo de script (.sql, .psql, .prc, .trg, .txt...)"
+                aria-label="Anexar arquivo de script"
+                className="h-[52px] px-2.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 text-slate-600 dark:text-slate-300 flex items-center justify-center transition-colors shrink-0"
+              >
+                <Paperclip className="w-3.5 h-3.5" />
+              </button>
+
               <textarea
                 data-testid="ai-chat-input"
                 value={input}
@@ -1809,14 +2240,15 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
                   }
                 }}
                 rows={2}
-                placeholder="Pergunte sobre tabelas, procedures, SQL ou peça consultas..."
+                placeholder="Pergunte sobre tabelas, procedures, anexe scripts ou peça consultas..."
                 className="flex-1 min-w-0 resize-none px-2.5 py-1.5 text-xs rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-500"
               />
+
               <button
                 type="button"
                 data-testid="ai-chat-send-btn"
                 onClick={() => void handleSendMessage()}
-                disabled={!input.trim() || isSending}
+                disabled={(!input.trim() && pendingAttachments.length === 0) || isSending}
                 title="Enviar mensagem (Enter)"
                 aria-label="Enviar mensagem"
                 className="h-[52px] px-3 rounded bg-blue-600 hover:bg-blue-700 disabled:opacity-45 text-white flex items-center justify-center transition-colors shrink-0"
@@ -1825,10 +2257,10 @@ export const AiChatPanel: React.FC<AiChatPanelProps> = ({
               </button>
             </div>
             <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400">
-              <span>Enter envia · Shift+Enter quebra linha</span>
+              <span>Enter envia · Arraste arquivos .sql aqui</span>
               <span className="flex items-center gap-1">
                 <ShieldCheck className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
-                Cat. 2/3 sempre exigem confirmação
+                Cat. 2/3 exigem confirmação
               </span>
             </div>
           </div>

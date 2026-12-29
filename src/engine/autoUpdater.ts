@@ -229,6 +229,7 @@ export interface AiChatMessagePayload {
   tool_calls?: AiToolCall[];
   tool_call_id?: string;
   name?: string;
+  reasoning_content?: string;
 }
 
 export interface AiToolSchema {
@@ -250,6 +251,7 @@ export interface AiChatCompletionResponse {
     role: 'assistant';
     content: string;
     tool_calls?: AiToolCall[];
+    reasoning_content?: string;
   };
   error?: string;
 }

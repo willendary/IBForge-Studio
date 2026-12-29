@@ -12,6 +12,7 @@ const {
   extractErrorMessage,
   extractMessageText,
   stripReasoning,
+  extractReasoningOnlyText,
   sanitizeToolContent,
   buildEmptyResponseError,
   DEFAULT_CONFIG,
@@ -416,6 +417,136 @@ describe('electron/aiProvider OpenCode Zen provider', () => {
       // Manual high limit above old 16384 cap is honored
       await ai.chat({ maxTokens: 32768, messages: [{ role: 'user', content: 'oi' }] });
       assert.equal(capturedBody.max_tokens, 32768);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('retries once without tools on stop+reasoning-only, falls back to cleaned reasoning text, and echoes reasoning_content on tool_calls', async () => {
+    assert.equal(
+      extractReasoningOnlyText('<think>Passo 1</think>', ''),
+      'Passo 1'
+    );
+    assert.equal(
+      extractReasoningOnlyText('<think>Incompleto', ''),
+      'Incompleto'
+    );
+
+    const http = require('http');
+    let calls = [];
+    let scenario = 'retry-succeeds';
+    const server = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (c) => (raw += c));
+      req.on('end', () => {
+        const body = JSON.parse(raw);
+        calls.push(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (scenario === 'retry-succeeds') {
+          if (calls.length === 1) {
+            res.end(
+              JSON.stringify({
+                choices: [
+                  {
+                    finish_reason: 'stop',
+                    message: { role: 'assistant', content: '', reasoning_content: 'TOTALSELO esta NULL na posicao 32.' },
+                  },
+                ],
+              })
+            );
+            return;
+          }
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  message: { role: 'assistant', content: 'A coluna TOTALSELO esta sendo enviada como NULL.' },
+                },
+              ],
+            })
+          );
+          return;
+        }
+        if (scenario === 'always-reasoning') {
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  message: { role: 'assistant', content: '', reasoning_content: 'Defina TOTALSELO como 0 em vez de NULL.' },
+                },
+              ],
+            })
+          );
+          return;
+        }
+        // scenario === 'echo-reasoning-tool'
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'tool_calls',
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  reasoning_content: 'Preciso ler ENCAMINHARECIBOS.',
+                  tool_calls: [
+                    { id: 'tc_1', type: 'function', function: { name: 'describe_table', arguments: '{"table_name":"ENCAMINHARECIBOS"}' } },
+                  ],
+                },
+              },
+            ],
+          })
+        );
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    try {
+      const ai = createAiProvider({ configFile: tempConfigFile(), safeStorage: fakeSafeStorage });
+      ai.setConfig({
+        enabled: true,
+        provider: 'ollama',
+        endpoint: `http://127.0.0.1:${port}/v1/chat/completions`,
+        model: 'deepseek-v4.1-flash',
+      });
+
+      // 1) First call returns only reasoning_content -> automatic retry without tools succeeds
+      calls = [];
+      scenario = 'retry-succeeds';
+      const r1 = await ai.chat({
+        messages: [{ role: 'user', content: 'Analise' }],
+        tools: [{ type: 'function', function: { name: 'describe_table', parameters: { type: 'object' } } }],
+      });
+      assert.equal(r1.ok, true);
+      assert.equal(calls.length, 2);
+      assert.equal(calls[1].tools, undefined);
+      assert.equal(r1.message.content, 'A coluna TOTALSELO esta sendo enviada como NULL.');
+
+      // 2) Both calls return only reasoning_content -> safe fallback displays cleaned reasoning text
+      calls = [];
+      scenario = 'always-reasoning';
+      const r2 = await ai.chat({ messages: [{ role: 'user', content: 'Analise' }] });
+      assert.equal(r2.ok, true);
+      assert.equal(r2.reasoningFallback, true);
+      assert.match(r2.message.content, /Defina TOTALSELO como 0/);
+
+      // 3) Tool call response preserves reasoning_content and forwards it on next turn
+      calls = [];
+      scenario = 'echo-reasoning-tool';
+      const r3 = await ai.chat({ messages: [{ role: 'user', content: 'Analise' }] });
+      assert.equal(r3.ok, true);
+      assert.equal(r3.message.reasoning_content, 'Preciso ler ENCAMINHARECIBOS.');
+      await ai.chat({
+        messages: [
+          { role: 'user', content: 'Analise' },
+          r3.message,
+          { role: 'tool', tool_call_id: 'tc_1', name: 'describe_table', content: '{"ok":true}' },
+        ],
+      });
+      assert.equal(calls[1].messages[1].reasoning_content, 'Preciso ler ENCAMINHARECIBOS.');
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }

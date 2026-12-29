@@ -2403,7 +2403,7 @@ export default function App() {
   );
 
   const openNewSqlTab = useCallback(
-    (dbId: string, initialSql = '', autoRun = false) => {
+    (dbId: string, initialSql = '', autoRun = false, customTitle?: string) => {
       const db = databases.find((d) => d.id === dbId) || activeDb;
       const count = tabs.filter((t) => t.kind === 'SQL').length + 1;
       const id = `tab-sql-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -2411,7 +2411,7 @@ export default function App() {
       openOrFocusTab({
         id,
         kind: 'SQL',
-        title: `SQL #${count} (${db.alias})`,
+        title: customTitle?.trim() || `SQL #${count} (${db.alias})`,
         dbId: db.id,
         sql:
           initialSql ||
@@ -4577,12 +4577,17 @@ export default function App() {
                 txState={activeTx}
                 onCommit={(dbId) => handleCommit(dbId, false)}
                 onRollback={(dbId) => handleRollback(dbId, false)}
-                onApplySqlToEditor={(sql, target) => {
-                  if (target === 'active' && activeTab?.kind === 'SQL') {
+                onApplySqlToEditor={(sql, target, title) => {
+                  if ((target === 'active' || target === 'replace') && activeTab?.kind === 'SQL') {
                     setTabs((prev) =>
                       prev.map((t) => {
                         if (t.id !== activeTab.id || t.kind !== 'SQL') return t;
-                        const nextSql = t.sql.trim() ? `${t.sql.trimEnd()}\n\n${sql}` : sql;
+                        const nextSql =
+                          target === 'replace'
+                            ? sql
+                            : t.sql.trim()
+                              ? `${t.sql.trimEnd()}\n\n${sql}`
+                              : sql;
                         const ensured = ensureSqlSubTabs(t.sql, t.subTabs, t.activeSubTabId, {
                           executedSql: t.executedSql,
                           result: t.result,
@@ -4600,7 +4605,7 @@ export default function App() {
                       })
                     );
                   } else {
-                    openNewSqlTab(activeDb.id, sql, false);
+                    openNewSqlTab(activeDb.id, sql, false, title);
                   }
                 }}
                 onRefreshMetadata={(dbId) => {

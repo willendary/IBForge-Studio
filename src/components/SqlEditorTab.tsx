@@ -35,6 +35,10 @@ import {
   Star,
   Search,
   ExternalLink,
+  Maximize2,
+  Minimize2,
+  ArrowLeft,
+  Eraser,
 } from 'lucide-react';
 import {
   FirebirdDatabase,
@@ -86,6 +90,15 @@ import { clampSqlEditorHeightPct, DEFAULT_SQL_EDITOR_HEIGHT_PCT } from '../engin
 import { lintFirebirdSql } from '../engine/sqlDiagnostics';
 import { diagnoseFirebirdError } from '../engine/firebirdErrorCatalog';
 import { SqlSubTab } from '../engine/sqlSubTabs';
+import {
+  computeNextGridPosition,
+  formatCompactSqlPreview,
+  handleSimpleGridScrollKeyDown,
+  loadSqlResultViewPrefs,
+  saveSqlResultViewPrefs,
+  scrollCellIntoContainerView,
+  shouldAutoExpandSqlResult,
+} from '../engine/dataGridNavigation';
 
 export interface GridApplyOutcome {
   ok: boolean;
@@ -295,10 +308,29 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
   const [aiPlanLoading, setAiPlanLoading] = useState(false);
   const [aiPlanText, setAiPlanText] = useState<string | null>(null);
   const [aiPlanError, setAiPlanError] = useState<string | null>(null);
+  // IBExpert-style clean / expanded SQL results view
+  const [resultViewMode, setResultViewMode] = useState<'SPLIT' | 'RESULTS_ONLY'>('SPLIT');
+  const [autoExpandOnSelect, setAutoExpandOnSelect] = useState<boolean>(
+    () => loadSqlResultViewPrefs().autoExpandOnSelect
+  );
+  const [isResultCleared, setIsResultCleared] = useState(false);
 
-  const effectiveResult = batchResults.length > 0 ? (batchResults[activeBatchIdx] ?? result) : result;
+  const toggleAutoExpandOnSelect = useCallback(() => {
+    setAutoExpandOnSelect((prev) => {
+      const next = !prev;
+      saveSqlResultViewPrefs({ autoExpandOnSelect: next });
+      return next;
+    });
+  }, []);
+
+  const effectiveResult = isResultCleared
+    ? null
+    : batchResults.length > 0
+      ? (batchResults[activeBatchIdx] ?? result)
+      : result;
 
   useEffect(() => {
+    setIsResultCleared(false);
     setBatchResults([]);
     setActiveBatchIdx(0);
     setAiExplainText(null);
@@ -336,11 +368,20 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
     if (result && result !== lastResultRef.current) {
       lastResultRef.current = result;
       setExecFeedback(result.success ? 'success' : 'error');
+      if (result.success && result.columns.length > 0) {
+        setSubTab('DATA');
+      }
+      if (shouldAutoExpandSqlResult(result, autoExpandOnSelect)) {
+        setResultViewMode('RESULTS_ONLY');
+        window.requestAnimationFrame(() => {
+          gridContainerRef.current?.focus({ preventScroll: true });
+        });
+      }
       const timer = window.setTimeout(() => setExecFeedback('idle'), 900);
       return () => window.clearTimeout(timer);
     }
     lastResultRef.current = result;
-  }, [result]);
+  }, [result, autoExpandOnSelect]);
 
   useEffect(() => {
     return () => {
@@ -951,59 +992,170 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
     });
   };
 
+  const handleClearResults = useCallback(() => {
+    setIsResultCleared(true);
+    setBatchResults([]);
+    setActiveBatchIdx(0);
+    setGridFilter('');
+    setSelectedCell(null);
+    setEditingCell(null);
+    setGridNotice(null);
+    setShowSqlPreview(false);
+    setResultViewMode('SPLIT');
+  }, []);
+
+  // Ensure keyboard-selected cell is always scrolled cleanly into horizontal & vertical view
+  useEffect(() => {
+    if (!selectedCell || !effectiveResult || subTab !== 'DATA') return;
+    const container = gridContainerRef.current;
+    if (!container) return;
+    const targetKey = cellKeyOf(selectedCell);
+    let cellEl: HTMLElement | null = null;
+    const cells = container.querySelectorAll<HTMLElement>('[data-grid-cell]');
+    for (let i = 0; i < cells.length; i++) {
+      if (cells[i].dataset.gridCell === targetKey) {
+        cellEl = cells[i];
+        break;
+      }
+    }
+    if (!cellEl) return;
+    const colIdx = effectiveResult.columns.findIndex((c) => c.name === selectedCell.colName);
+    scrollCellIntoContainerView(container, cellEl, {
+      padding: 14,
+      snapToStartEdge: colIdx === 0,
+      snapToEndEdge: colIdx === effectiveResult.columns.length - 1,
+    });
+  }, [selectedCell, effectiveResult, subTab]);
+
+  // Global Alt+M / Escape shortcuts for IBExpert clean results mode
+  useEffect(() => {
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && (e.key === 'm' || e.key === 'M')) {
+        if (effectiveResult && effectiveResult.success && effectiveResult.columns.length > 0) {
+          e.preventDefault();
+          setResultViewMode((prev) => {
+            const next = prev === 'RESULTS_ONLY' ? 'SPLIT' : 'RESULTS_ONLY';
+            if (next === 'RESULTS_ONLY') {
+              setSubTab('DATA');
+              window.requestAnimationFrame(() => gridContainerRef.current?.focus({ preventScroll: true }));
+            }
+            return next;
+          });
+        }
+        return;
+      }
+      if (e.key === 'Escape' && resultViewMode === 'RESULTS_ONLY') {
+        if (editingCell || cellContextMenu || pendingDangerSql || pendingProdGridCommit) return;
+        const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
+        if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return;
+        e.preventDefault();
+        setResultViewMode('SPLIT');
+      }
+    };
+    window.addEventListener('keydown', onWindowKeyDown);
+    return () => window.removeEventListener('keydown', onWindowKeyDown);
+  }, [
+    cellContextMenu,
+    editingCell,
+    effectiveResult,
+    pendingDangerSql,
+    pendingProdGridCommit,
+    resultViewMode,
+  ]);
+
   const handleGridKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (editingCell || !selectedCell || !result) return;
-    if (e.key === 'F2' || e.key === 'Enter') {
+    if (editingCell) return;
+    const targetTag = (e.target as HTMLElement | null)?.tagName;
+    if (targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT') return;
+
+    if (e.key === 'Escape' && resultViewMode === 'RESULTS_ONLY' && !cellContextMenu) {
+      e.preventDefault();
+      setResultViewMode('SPLIT');
+      return;
+    }
+
+    if (!effectiveResult || subTab !== 'DATA') {
+      handleSimpleGridScrollKeyDown(e, gridContainerRef.current);
+      return;
+    }
+
+    if (selectedCell && (e.key === 'F2' || e.key === 'Enter')) {
       if (isColEditable(selectedCell.colName)) {
         e.preventDefault();
         beginEditCell(selectedCell);
       }
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && (e.key === 'Delete' || e.key === '0')) {
+    if (selectedCell && (e.ctrlKey || e.metaKey) && (e.key === 'Delete' || e.key === '0')) {
       if (isColEditable(selectedCell.colName)) {
         e.preventDefault();
         stageCellValue(selectedCell, null);
       }
       return;
     }
-    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
-      e.preventDefault();
-      const cols = result.columns.map((c) => c.name);
-      const colIdx = cols.indexOf(selectedCell.colName);
-      if (e.key === 'ArrowLeft' && colIdx > 0) {
-        setSelectedCell({ ...selectedCell, colName: cols[colIdx - 1] });
-        return;
-      }
-      if (e.key === 'ArrowRight' && colIdx >= 0 && colIdx < cols.length - 1) {
-        setSelectedCell({ ...selectedCell, colName: cols[colIdx + 1] });
-        return;
-      }
-      const flatRows: ({ kind: 'INSERTED'; tempId: string } | { kind: 'EXISTING'; origIdx: number })[] = [
-        ...insertedRows.map((r) => ({ kind: 'INSERTED' as const, tempId: r.tempId })),
-        ...displayRows.map((r) => ({ kind: 'EXISTING' as const, origIdx: r.origIdx })),
-      ];
-      const curRowPos = flatRows.findIndex((r) =>
-        selectedCell.kind === 'INSERTED'
-          ? r.kind === 'INSERTED' && r.tempId === selectedCell.tempId
-          : r.kind === 'EXISTING' && r.origIdx === selectedCell.origIdx
-      );
-      if (curRowPos < 0) return;
-      const nextRowPos = e.key === 'ArrowUp' ? curRowPos - 1 : curRowPos + 1;
-      if (nextRowPos >= 0 && nextRowPos < flatRows.length) {
-        const nr = flatRows[nextRowPos];
-        setSelectedCell(
-          nr.kind === 'INSERTED'
-            ? { kind: 'INSERTED', tempId: nr.tempId, colName: selectedCell.colName }
-            : { kind: 'EXISTING', origIdx: nr.origIdx, colName: selectedCell.colName }
-        );
-      }
+
+    const cols = effectiveResult.columns.map((c) => c.name);
+    const flatRows: ({ kind: 'INSERTED'; tempId: string } | { kind: 'EXISTING'; origIdx: number })[] = [
+      ...insertedRows.map((r) => ({ kind: 'INSERTED' as const, tempId: r.tempId })),
+      ...displayRows.map((r) => ({ kind: 'EXISTING' as const, origIdx: r.origIdx })),
+    ];
+
+    if (cols.length === 0 || flatRows.length === 0) {
+      handleSimpleGridScrollKeyDown(e, gridContainerRef.current);
+      return;
     }
+
+    const curColIdx = selectedCell ? cols.indexOf(selectedCell.colName) : -1;
+    const curRowPos = selectedCell
+      ? flatRows.findIndex((r) =>
+          selectedCell.kind === 'INSERTED'
+            ? r.kind === 'INSERTED' && r.tempId === selectedCell.tempId
+            : r.kind === 'EXISTING' && r.origIdx === selectedCell.origIdx
+        )
+      : -1;
+
+    const nextPos = computeNextGridPosition({
+      rowIdx: curRowPos,
+      colIdx: curColIdx,
+      rowCount: flatRows.length,
+      colCount: cols.length,
+      key: e.key,
+      ctrlOrMeta: e.ctrlKey || e.metaKey,
+      shiftKey: e.shiftKey,
+      pageSize: 15,
+    });
+
+    if (!nextPos) return;
+    e.preventDefault();
+
+    const nr = flatRows[nextPos.rowIdx];
+    const nextColName = cols[nextPos.colIdx];
+    const sameCell =
+      curRowPos === nextPos.rowIdx && curColIdx === nextPos.colIdx && selectedCell !== null;
+
+    if (sameCell) {
+      // Already at edge column: still ensure container scrolls fully to the start/end edge
+      const container = gridContainerRef.current;
+      if (container) {
+        if (e.key === 'ArrowLeft' || e.key === 'Home') {
+          container.scrollLeft = 0;
+        } else if (e.key === 'ArrowRight' || e.key === 'End') {
+          container.scrollLeft = Math.max(0, container.scrollWidth - container.clientWidth);
+        }
+      }
+      return;
+    }
+
+    setSelectedCell(
+      nr.kind === 'INSERTED'
+        ? { kind: 'INSERTED', tempId: nr.tempId, colName: nextColName }
+        : { kind: 'EXISTING', origIdx: nr.origIdx, colName: nextColName }
+    );
   };
 
   const handleExport = () => {
-    if (!result || result.columns.length === 0) return;
-    const cols = result.columns.map((c) => c.name);
+    if (!effectiveResult || effectiveResult.columns.length === 0) return;
+    const cols = effectiveResult.columns.map((c) => c.name);
     const exportRows = displayRows.map((d) => d.row);
     const stamp = new Date().toISOString().slice(0, 10);
     const tableName = editableTarget?.tableName || 'RESULTADO';
@@ -1015,7 +1167,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
       downloadTextFile(`consulta_${stamp}.json`, JSON.stringify(exportRows, null, 2), 'application/json');
     } else if (exportFormat === 'SQL') {
       const colTypes: Record<string, string> = {};
-      for (const c of result.columns) colTypes[c.name] = colTypeOf(c.name);
+      for (const c of result?.columns || []) colTypes[c.name] = colTypeOf(c.name);
       downloadTextFile(
         `consulta_${stamp}.sql`,
         rowsToSqlInserts(tableName, cols, exportRows, colTypes),
@@ -1176,7 +1328,93 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      {/* SQL Execution & Transaction Bar */}
+      {/* IBExpert-style Clean Full-Screen Results Header Bar */}
+      {resultViewMode === 'RESULTS_ONLY' && (
+        <div
+          data-testid="sql-results-focus-bar"
+          className="px-3 py-1.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0"
+        >
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <button
+              type="button"
+              data-testid="sql-results-back-btn"
+              onClick={() => setResultViewMode('SPLIT')}
+              title="Voltar ao editor SQL (Esc ou Alt+M)"
+              className="px-2.5 py-1 text-xs font-semibold text-white ibf-accent-btn rounded flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+              Voltar ao SQL
+              <span className="font-mono text-[10px] opacity-80 ml-0.5">Esc</span>
+            </button>
+
+            <div className="h-4 w-px bg-slate-200 dark:bg-slate-700 shrink-0" aria-hidden="true" />
+
+            <button
+              type="button"
+              onClick={() => setResultViewMode('SPLIT')}
+              title={`${effectiveSelectSql}\n\nClique para voltar e editar o SQL`}
+              className="font-mono text-[11px] text-slate-700 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400 truncate text-left min-w-0"
+            >
+              {formatCompactSqlPreview(effectiveSelectSql, 110)}
+            </button>
+
+            {effectiveResult && effectiveResult.success && (
+              <span className="hidden lg:inline text-[11px] font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
+                · {displayRows.length.toLocaleString('pt-BR')} {displayRows.length === 1 ? 'linha' : 'linhas'} · {effectiveResult.durationMs} ms · Tx #{txState.txId}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {txState.pendingOps > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleCommitClick(false)}
+                  title="Confirmar transação ativa (COMMIT)"
+                  className="px-2 py-1 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded flex items-center gap-1 whitespace-nowrap"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  Commit ({txState.pendingOps})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleRollbackClick()}
+                  title="Desfazer transação ativa (ROLLBACK)"
+                  className="px-2 py-1 text-xs font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 hover:bg-red-100 rounded flex items-center gap-1 whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                  Rollback
+                </button>
+                <div className="h-4 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" aria-hidden="true" />
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={handleClearResults}
+              title="Limpar resultado e voltar ao editor"
+              className="px-2 py-1 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded flex items-center gap-1 whitespace-nowrap"
+            >
+              <Eraser className="w-3.5 h-3.5" aria-hidden="true" />
+              Limpar
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setResultViewMode('SPLIT')}
+              title="Mostrar editor SQL e resultados divididos (Esc ou Alt+M)"
+              className="px-2 py-1 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded flex items-center gap-1 whitespace-nowrap"
+            >
+              <Minimize2 className="w-3.5 h-3.5" aria-hidden="true" />
+              Dividido
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* SQL Execution & Transaction Bar (hidden in clean full-screen Results view) */}
+      {resultViewMode === 'SPLIT' && (
       <div className="px-3 py-2 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 flex-wrap">
           <button
@@ -1525,6 +1763,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
           </select>
         </div>
       </div>
+      )}
 
       {/* Open-transaction long duration warning (#63) */}
       {txOpenSeconds >= 120 && txState.pendingOps > 0 && (
@@ -1543,7 +1782,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
       )}
 
       {/* Pre-execution SQL Diagnostics strip (#66) */}
-      {sqlDiagnostics.length > 0 && (
+      {resultViewMode === 'SPLIT' && sqlDiagnostics.length > 0 && (
         <div
           data-testid="sql-lint-bar"
           className="px-3 py-1 bg-amber-50/70 dark:bg-amber-950/30 border-b border-amber-200/80 dark:border-amber-900/60 flex items-center gap-2 overflow-x-auto text-[11px]"
@@ -1565,7 +1804,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
       )}
 
       {/* Active local .SQL file strip */}
-      {(filePath || fileName) && (
+      {resultViewMode === 'SPLIT' && (filePath || fileName) && (
         <div className="px-3 py-1 bg-slate-100/70 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
           <div className="flex items-center gap-2 min-w-0">
             <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
@@ -1622,7 +1861,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
       )}
 
       {/* Named Parameter Bar (:PARAM / EXECUTE BLOCK) */}
-      {detectedParams.length > 0 && (
+      {resultViewMode === 'SPLIT' && detectedParams.length > 0 && (
         <div className="mx-3 mt-2 px-2.5 py-1.5 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 rounded flex flex-wrap items-center gap-3 text-xs">
           <span className="font-semibold text-blue-900 dark:text-blue-200">Parâmetros detectados:</span>
           {detectedParams.map((p) => {
@@ -1672,55 +1911,59 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
 
       {/* Resizable Split Workspace: SQL Editor (Top) + Results/History (Bottom) */}
       <div ref={splitContainerRef} className="flex-1 min-h-0 flex flex-col">
-        {/* Top Pane: SQL Code Editor */}
-        <div
-          style={{ height: `${clampSqlEditorHeightPct(editorHeightPct)}%` }}
-          className="min-h-[120px] p-3 pb-1 flex flex-col shrink-0"
-        >
-          <SqlCodeEditor
-            value={sql}
-            onChange={onChangeSql}
-            onSelectionChange={setEditorSelection}
-            onExecuteShortcut={(sel) => runActiveSql(sel)}
-            onFormatShortcut={() => onChangeSql(formatFirebirdSql(sql))}
-            database={db}
-            documentKey={tabId ? `sql:${tabId}` : undefined}
-            onNavigateToDefinition={onNavigateToDefinition}
-            ariaLabel="Editor de comando SQL Firebird"
-            placeholder="Digite uma ou mais consultas SQL Firebird (Ctrl+Espaço para sugestões, F9 para executar, Shift+Alt+F para formatar)..."
-            suggestions={suggestions}
-          />
-        </div>
+        {/* Top Pane: SQL Code Editor (hidden in IBExpert Clean Full-Screen Results mode) */}
+        {resultViewMode === 'SPLIT' && (
+          <>
+            <div
+              style={{ height: `${clampSqlEditorHeightPct(editorHeightPct)}%` }}
+              className="min-h-[120px] p-3 pb-1 flex flex-col shrink-0"
+            >
+              <SqlCodeEditor
+                value={sql}
+                onChange={onChangeSql}
+                onSelectionChange={setEditorSelection}
+                onExecuteShortcut={(sel) => runActiveSql(sel)}
+                onFormatShortcut={() => onChangeSql(formatFirebirdSql(sql))}
+                database={db}
+                documentKey={tabId ? `sql:${tabId}` : undefined}
+                onNavigateToDefinition={onNavigateToDefinition}
+                ariaLabel="Editor de comando SQL Firebird"
+                placeholder="Digite uma ou mais consultas SQL Firebird (Ctrl+Espaço para sugestões, F9 para executar, Shift+Alt+F para formatar)..."
+                suggestions={suggestions}
+              />
+            </div>
 
-        {/* Draggable Horizontal Splitter (#9) */}
-        <div
-          role="separator"
-          aria-orientation="horizontal"
-          aria-label="Redimensionar altura do editor SQL e grade de resultados"
-          data-testid="sql-editor-splitter"
-          onMouseDown={handleSplitterMouseDown}
-          onDoubleClick={() => onChangeEditorHeightPct?.(DEFAULT_SQL_EDITOR_HEIGHT_PCT)}
-          title="Arraste para redimensionar Editor / Resultados (duplo clique restaura padrão)"
-          className={`h-2 shrink-0 cursor-row-resize flex items-center justify-center group select-none ${
-            isDraggingSplitter ? 'bg-blue-500/20' : 'hover:bg-blue-500/10'
-          }`}
-        >
-          <div
-            className={`w-14 h-1 rounded-full transition-colors ${
-              isDraggingSplitter
-                ? 'bg-blue-600'
-                : 'bg-slate-200 dark:bg-slate-700 group-hover:bg-blue-500'
-            }`}
-          />
-        </div>
+            {/* Draggable Horizontal Splitter (#9) */}
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="Redimensionar altura do editor SQL e grade de resultados"
+              data-testid="sql-editor-splitter"
+              onMouseDown={handleSplitterMouseDown}
+              onDoubleClick={() => onChangeEditorHeightPct?.(DEFAULT_SQL_EDITOR_HEIGHT_PCT)}
+              title="Arraste para redimensionar Editor / Resultados (duplo clique restaura padrão)"
+              className={`h-2 shrink-0 cursor-row-resize flex items-center justify-center group select-none ${
+                isDraggingSplitter ? 'bg-blue-500/20' : 'hover:bg-blue-500/10'
+              }`}
+            >
+              <div
+                className={`w-14 h-1 rounded-full transition-colors ${
+                  isDraggingSplitter
+                    ? 'bg-blue-600'
+                    : 'bg-slate-200 dark:bg-slate-700 group-hover:bg-blue-500'
+                }`}
+              />
+            </div>
+          </>
+        )}
 
         {/* Bottom Pane: Results / Plan / Performance / Messages / History */}
-        <div className="flex-1 min-h-0 flex flex-col px-3 pt-1 pb-3">
+        <div className={`flex-1 min-h-0 flex flex-col px-3 pb-3 ${resultViewMode === 'RESULTS_ONLY' ? 'pt-2' : 'pt-1'}`}>
         <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 mb-2 gap-2">
           <div role="tablist" aria-label="Abas de resultado SQL" className="flex items-center gap-1 overflow-x-auto">
             {(
               [
-                { id: 'DATA', label: 'Dados', icon: <Table2 className="w-3.5 h-3.5" />, count: result?.rows.length },
+                { id: 'DATA', label: 'Dados', icon: <Table2 className="w-3.5 h-3.5" />, count: effectiveResult?.rows.length },
                 { id: 'PLAN', label: 'Plano de Execução', icon: <FileSearch className="w-3.5 h-3.5" /> },
                 { id: 'PERF', label: 'Performance', icon: <BarChart3 className="w-3.5 h-3.5" /> },
                 { id: 'MSG', label: 'Mensagens', icon: <MessageSquare className="w-3.5 h-3.5" /> },
@@ -1748,52 +1991,122 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
             ))}
           </div>
 
-          {subTab === 'DATA' && result && result.success && result.columns.length > 0 && (
-            <div className="flex items-center gap-1.5 pb-1 shrink-0">
-              <button
-                type="button"
-                disabled={isExecuting || gridBusy}
-                onClick={() => onExecute(effectiveSelectSql)}
-                title="Recarregar consulta atual"
-                className="p-1 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isExecuting ? 'animate-spin' : ''}`} />
-              </button>
+          <div className="flex items-center gap-1.5 pb-1 shrink-0">
+            <label
+              className="inline-flex items-center gap-1.5 px-2 py-1 text-[11px] text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer select-none whitespace-nowrap"
+              title="Estilo IBExpert: ao executar um SELECT, oculta o editor SQL e abre os resultados em tela cheia automaticamente"
+            >
               <input
-                type="text"
-                value={gridFilter}
-                onChange={(e) => setGridFilter(e.target.value)}
-                placeholder="Filtrar linhas..."
-                aria-label="Filtrar linhas do resultado"
-                className="px-2 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded w-36 text-slate-800 dark:text-slate-200"
+                type="checkbox"
+                data-testid="sql-auto-expand-toggle"
+                checked={autoExpandOnSelect}
+                onChange={toggleAutoExpandOnSelect}
+                className="rounded border-slate-300 dark:border-slate-600 text-blue-700 focus:ring-blue-600 w-3.5 h-3.5"
               />
-              <select
-                aria-label="Formato de exportação"
-                value={exportFormat}
-                onChange={(e) => setExportFormat(e.target.value as 'CSV' | 'XLS' | 'JSON' | 'SQL' | 'HTML' | 'MD')}
-                className="px-1.5 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-700 dark:text-slate-300"
-              >
-                <option value="CSV">CSV</option>
-                <option value="XLS">Excel (.xls)</option>
-                <option value="JSON">JSON</option>
-                <option value="SQL">SQL INSERT</option>
-                <option value="HTML">HTML</option>
-                <option value="MD">Markdown</option>
-              </select>
-              <button
-                type="button"
-                onClick={handleExport}
-                className="px-2 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded flex items-center gap-1 whitespace-nowrap"
-              >
-                <Download className="w-3 h-3" aria-hidden="true" />
-                Exportar
-              </button>
-            </div>
-          )}
+              <span>Tela limpa no SELECT</span>
+            </label>
+
+            {subTab === 'DATA' && effectiveResult && effectiveResult.success && effectiveResult.columns.length > 0 && (
+              <>
+                <div className="h-4 w-px bg-slate-200 dark:bg-slate-700" aria-hidden="true" />
+                <button
+                  type="button"
+                  disabled={isExecuting || gridBusy}
+                  onClick={() => onExecute(effectiveSelectSql)}
+                  title="Recarregar consulta atual"
+                  aria-label="Recarregar consulta atual"
+                  className="p-1 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isExecuting ? 'animate-spin' : ''}`} />
+                </button>
+                <input
+                  type="text"
+                  value={gridFilter}
+                  onChange={(e) => setGridFilter(e.target.value)}
+                  placeholder="Filtrar linhas..."
+                  aria-label="Filtrar linhas do resultado"
+                  className="px-2 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded w-36 text-slate-800 dark:text-slate-200"
+                />
+                <select
+                  aria-label="Formato de exportação"
+                  value={exportFormat}
+                  onChange={(e) => setExportFormat(e.target.value as 'CSV' | 'XLS' | 'JSON' | 'SQL' | 'HTML' | 'MD')}
+                  className="px-1.5 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-700 dark:text-slate-300"
+                >
+                  <option value="CSV">CSV</option>
+                  <option value="XLS">Excel (.xls)</option>
+                  <option value="JSON">JSON</option>
+                  <option value="SQL">SQL INSERT</option>
+                  <option value="HTML">HTML</option>
+                  <option value="MD">Markdown</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={handleExport}
+                  className="px-2 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded flex items-center gap-1 whitespace-nowrap"
+                >
+                  <Download className="w-3 h-3" aria-hidden="true" />
+                  Exportar
+                </button>
+                {resultViewMode === 'SPLIT' && (
+                  <button
+                    type="button"
+                    data-testid="sql-clear-result-btn"
+                    onClick={handleClearResults}
+                    title="Limpar resultado atual da tela"
+                    aria-label="Limpar resultado"
+                    className="p-1 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
+                  >
+                    <Eraser className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="sql-toggle-fullscreen-results-btn"
+                  onClick={() => {
+                    setResultViewMode((prev) => {
+                      const next = prev === 'RESULTS_ONLY' ? 'SPLIT' : 'RESULTS_ONLY';
+                      if (next === 'RESULTS_ONLY') {
+                        window.requestAnimationFrame(() => gridContainerRef.current?.focus({ preventScroll: true }));
+                      }
+                      return next;
+                    });
+                  }}
+                  title={
+                    resultViewMode === 'RESULTS_ONLY'
+                      ? 'Voltar ao editor SQL dividido (Esc ou Alt+M)'
+                      : 'Expandir resultado em tela limpa (Alt+M)'
+                  }
+                  aria-label={
+                    resultViewMode === 'RESULTS_ONLY'
+                      ? 'Voltar ao editor dividido'
+                      : 'Expandir resultados em tela cheia'
+                  }
+                  className={`px-2 py-1 text-xs font-medium rounded flex items-center gap-1 whitespace-nowrap border transition-colors ${
+                    resultViewMode === 'RESULTS_ONLY'
+                      ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-200 border-blue-200 dark:border-blue-800'
+                      : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {resultViewMode === 'RESULTS_ONLY' ? (
+                    <>
+                      <Minimize2 className="w-3 h-3" aria-hidden="true" />
+                      <span>Dividido</span>
+                    </>
+                  ) : (
+                    <>
+                      <Maximize2 className="w-3 h-3" aria-hidden="true" />
+                      <span>Tela Cheia</span>
+                    </>
+                  )}
+                </button>
+              </>
+            )}
+          </div>
         </div>
 
         {/* Editable Data Grid Action Bar */}
-        {subTab === 'DATA' && result && result.success && result.columns.length > 0 && (
+        {subTab === 'DATA' && effectiveResult && effectiveResult.success && effectiveResult.columns.length > 0 && (
           <div className="mb-1.5 px-2.5 py-1.5 bg-slate-50 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 rounded-md flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-1.5 flex-wrap">
               {canEditGrid && editableTarget ? (
@@ -1841,7 +2154,7 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
                         selectedCell.kind === 'INSERTED'
                           ? insertedRows.find((r) => r.tempId === selectedCell.tempId)?.values
                           : {
-                              ...(result.rows[selectedCell.origIdx] || {}),
+                              ...(result?.rows?.[selectedCell.origIdx] || {}),
                               ...(stagedUpdates[selectedCell.origIdx] || {}),
                             };
                       if (src) handleInsertNewRow(src);
@@ -2076,8 +2389,9 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
         <div
           ref={gridContainerRef}
           tabIndex={0}
+          data-testid="sql-result-grid-container"
           onKeyDown={handleGridKeyDown}
-          className="flex-1 min-h-0 overflow-auto border border-slate-200 dark:border-slate-800 rounded-md bg-white dark:bg-slate-950 focus:outline-none"
+          className="flex-1 min-h-0 overflow-auto border border-slate-200 dark:border-slate-800 rounded-md bg-white dark:bg-slate-950 focus:outline-none focus-visible:ring-1 focus-visible:ring-blue-500/50"
         >
           {/* Cinematic SQL Execution Light Beam */}
           {isExecuting && (
@@ -2292,11 +2606,18 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
                           return (
                             <td
                               key={col.name}
-                              onClick={() => setSelectedCell(cellRef)}
+                              data-grid-cell={cellKeyOf(cellRef)}
+                              onClick={() => {
+                                setSelectedCell(cellRef);
+                                if (!isEditing) {
+                                  gridContainerRef.current?.focus({ preventScroll: true });
+                                }
+                              }}
                               onDoubleClick={() => beginEditCell(cellRef)}
                               onContextMenu={(e) => {
                                 e.preventDefault();
                                 setSelectedCell(cellRef);
+                                gridContainerRef.current?.focus({ preventScroll: true });
                                 setCellContextMenu({
                                   x: Math.max(8, Math.min(e.clientX, window.innerWidth - 230)),
                                   y: Math.max(8, Math.min(e.clientY, window.innerHeight - 280)),
@@ -2368,11 +2689,18 @@ export const SqlEditorTab: React.FC<SqlEditorTabProps> = ({
                             return (
                               <td
                                 key={col.name}
-                                onClick={() => setSelectedCell(cellRef)}
+                                data-grid-cell={cellKeyOf(cellRef)}
+                                onClick={() => {
+                                  setSelectedCell(cellRef);
+                                  if (!isEditing) {
+                                    gridContainerRef.current?.focus({ preventScroll: true });
+                                  }
+                                }}
                                 onDoubleClick={() => beginEditCell(cellRef)}
                                 onContextMenu={(e) => {
                                   e.preventDefault();
                                   setSelectedCell(cellRef);
+                                  gridContainerRef.current?.focus({ preventScroll: true });
                                   setCellContextMenu({
                                     x: Math.max(8, Math.min(e.clientX, window.innerWidth - 230)),
                                     y: Math.max(8, Math.min(e.clientY, window.innerHeight - 280)),
