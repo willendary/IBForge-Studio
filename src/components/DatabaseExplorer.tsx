@@ -1,3 +1,4 @@
+import { resolveTypeAheadTarget } from '../engine/explorerNavigation';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
@@ -642,7 +643,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
     [onOpenObject, onOpenSystemQuery]
   );
 
-  const startTypeAheadWithValue = useCallback((nextValue: string) => {
+  const focusFilterWithValue = useCallback((nextValue: string) => {
     const input = filterInputRef.current;
     if (input) {
       input.value = nextValue;
@@ -654,7 +655,72 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
     setActiveMatchIndex(0);
   }, []);
 
-  // Type-ahead anywhere outside editable controls/modals + Ctrl+E shortcut from anywhere in IDE
+  const [prefix, setPrefix] = useState('');
+  const lastKeyAt = useRef(0);
+  const prefixTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(prefixTimer.current), []);
+
+  const handleTreeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented || e.nativeEvent.isComposing || e.ctrlKey || e.metaKey || e.altKey ||
+        contextMenu || isEditableElement(e.target) || document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
+    const tree = e.currentTarget;
+    const current = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-explorer-key]');
+    // Não tomar as teclas dos botões auxiliares da árvore.
+    if (!current && e.target !== tree) return;
+    if (e.key === 'Escape' && prefix) {
+      e.preventDefault();
+      setPrefix('');
+      return;
+    }
+    const moveTo = (item?: HTMLButtonElement) => {
+      item?.focus({ preventScroll: true });
+      item?.scrollIntoView({ block: 'nearest' });
+    };
+    // O DOM já segue a ordem das pastas e exclui nós recolhidos e objetos filtrados.
+    if (e.key.startsWith('Arrow')) {
+      e.preventDefault();
+      setPrefix('');
+      const rows = Array.from(tree.querySelectorAll<HTMLButtonElement>('[data-explorer-key]'));
+      const index = current ? rows.indexOf(current) : -1;
+      if (e.key === 'ArrowDown') return moveTo(rows[index + 1]);
+      if (e.key === 'ArrowUp') return moveTo(rows[index < 0 ? rows.length - 1 : index - 1]);
+      if (!current) return moveTo(rows[0]);
+      const expanded = current.getAttribute('aria-expanded');
+      const right = e.key === 'ArrowRight';
+      if (expanded === (right ? 'false' : 'true')) {
+        if (current.dataset.object) {
+          const key = current.dataset.explorerKey!;
+          setExpandedTables((prev) => ({ ...prev, [key]: right }));
+        } else {
+          current.click();
+        }
+      } else if (!right) {
+        moveTo(rows.find((row) => row.dataset.explorerKey === current.dataset.parent));
+      } else if (rows[index + 1]?.dataset.parent === current.dataset.explorerKey) {
+        moveTo(rows[index + 1]);
+      }
+      return;
+    }
+    // Enter mantém a ação nativa do botão em foco.
+    if (e.key.length !== 1 || e.key === ' ') return;
+    e.preventDefault();
+    const category = current?.dataset.category;
+    const objects = Array.from(tree.querySelectorAll<HTMLButtonElement>('[data-object]')).filter(
+      (item) => category ? item.dataset.category === category : item.dataset.db === (current?.dataset.db ?? activeDbId)
+    );
+    const now = performance.now();
+    const result = resolveTypeAheadTarget(
+      objects.map((item) => item.dataset.object!),
+      current ? objects.indexOf(current) : -1,
+      e.key, { buffer: prefix, lastKeyAt: lastKeyAt.current }, now
+    );
+    lastKeyAt.current = now;
+    window.clearTimeout(prefixTimer.current);
+    prefixTimer.current = window.setTimeout(() => setPrefix(''), 1000);
+    setPrefix(result.nextBuffer);
+    if (result.matched) moveTo(objects[result.nextIndex]);
+  };
+
   useEffect(() => {
     const onWindowKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
@@ -700,27 +766,14 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
 
       if (e.key === 'Backspace' && filter && isInsideSidebar && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        startTypeAheadWithValue(filter.slice(0, -1));
+        focusFilterWithValue(filter.slice(0, -1));
         return;
-      }
-
-      if (
-        e.key.length === 1 &&
-        e.key !== ' ' &&
-        !e.ctrlKey &&
-        !e.metaKey &&
-        !e.altKey
-      ) {
-        const hasConnectedDb = databases.some((db) => db.connected);
-        if (!isInsideSidebar && !hasConnectedDb) return;
-        e.preventDefault();
-        startTypeAheadWithValue(e.key);
       }
     };
 
     window.addEventListener('keydown', onWindowKeyDown);
     return () => window.removeEventListener('keydown', onWindowKeyDown);
-  }, [activeDbId, contextMenu, databases, filter, onRefreshMetadata, startTypeAheadWithValue]);
+  }, [activeDbId, contextMenu, databases, filter, onRefreshMetadata, focusFilterWithValue]);
 
   const handleFilterInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Escape') {
@@ -901,6 +954,11 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
           </button>
           <button
             type="button"
+            role="treeitem"
+            data-explorer-key={`db:${db.id}`}
+            data-parent={db.folderId ? `folder:${db.folderId}` : undefined}
+            data-db={db.id}
+            aria-expanded={db.connected ? isOpen : undefined}
             onClick={() => {
               if (db.connected) {
                 toggleDb(db.id);
@@ -1056,6 +1114,11 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                   <div className="group flex items-center justify-between px-1 py-[2px] rounded text-[11px] leading-[15px] text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/60">
                     <button
                       type="button"
+                      role="treeitem"
+                      data-explorer-key={nodeKey}
+                      data-category={nodeKey}
+                      data-parent={`db:${db.id}`}
+                      aria-expanded={nodeOpen}
                       onClick={() => toggleNode(nodeKey)}
                       title={`${cat.label} (${filteredItems.length})`}
                       className="flex items-center gap-1 flex-1 min-w-0 text-left"
@@ -1160,6 +1223,13 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
                                     else itemRefs.current.delete(itemKey);
                                   }}
                                   type="button"
+                                  role="treeitem"
+                                  data-explorer-key={itemKey}
+                                  data-parent={nodeKey}
+                                  data-category={nodeKey}
+                                  data-db={db.id}
+                                  data-object={it.name}
+                                  aria-expanded={isTable ? tableExpanded : undefined}
                                   title={itemTooltip}
                                   onClick={() => openMatchItem(db.id, cat.key, it.name)}
                                   onDoubleClick={() => openMatchItem(db.id, cat.key, it.name)}
@@ -1377,6 +1447,10 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
             <>
               <button
                 type="button"
+                role="treeitem"
+                data-explorer-key={`folder:${folder.id}`}
+                data-parent={folder.parentId ? `folder:${folder.parentId}` : undefined}
+                aria-expanded={isOpen}
                 onClick={() => toggleFolder(folder.id)}
                 className="flex items-center gap-1 min-w-0 flex-1 text-left"
               >
@@ -1620,8 +1694,8 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             onKeyDown={handleFilterInputKeyDown}
-            placeholder="Filtrar ou digite na árvore..."
-            title="Digite diretamente na árvore ou pressione Ctrl+E para buscar objetos"
+            placeholder="Filtrar objetos (Ctrl+E)..."
+            title="Digite na árvore para saltar por prefixo ou pressione Ctrl+E para filtrar"
             aria-label="Filtrar objetos no Database Explorer"
             className="w-full pl-6.5 pr-11 py-1 text-[11px] bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-600"
           />
@@ -1668,15 +1742,26 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({
         </label>
       </div>
 
+      {prefix && (
+        <div role="status" className="px-2 py-1 text-xs text-blue-700 dark:text-blue-300">
+          Ir para: {prefix}
+        </div>
+      )}
       {/* Tree Content */}
       <div
+        role="tree"
+        aria-label="Objetos do banco"
+        onKeyDown={handleTreeKeyDown}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget)) setPrefix('');
+        }}
         tabIndex={0}
         onContextMenu={(e) => {
           if (e.target === e.currentTarget) {
             openPositionedMenu(e, 200, 100, (x, y) => ({ kind: 'ROOT', x, y }));
           }
         }}
-        className="flex-1 overflow-y-auto px-1 py-1 space-y-0.5 focus:outline-none"
+        className="flex-1 overflow-y-auto px-1 py-1 space-y-0.5 [&_[data-explorer-key]:focus]:ring-2 [&_[data-explorer-key]:focus]:ring-inset [&_[data-explorer-key]:focus]:ring-blue-500"
       >
         {/* Root drop-zone banner when dragging a DB currently inside a folder */}
         {draggedDb && draggedDb.folderId && (
